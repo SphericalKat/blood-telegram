@@ -1,0 +1,733 @@
+namespace blood_telegram
+
+/// Raw 24-bit sRGB color tokens for dark and light themes on each platform.
+/// Kept as `u32` constants so contrast tests can verify every pair directly.
+pub struct PaletteHex {
+    window_bg: u32 = 0x0d141bu32
+    folder_rail_bg: u32 = 0x19212au32
+    canvas: u32
+    sidebar: u32
+    surface: u32
+    surface_elevated: u32
+    glass_pill_bg: u32 = 0x1d2631u32
+    surface_hover: u32
+    surface_pressed: u32
+    surface_selected: u32
+    selected_text: u32
+    selected_meta: u32
+
+    border: u32
+    border_strong: u32
+    border_focus: u32
+
+    text_primary: u32
+    text_secondary: u32
+    text_muted: u32
+    text_on_accent: u32
+
+    accent: u32
+    accent_hover: u32
+    accent_pressed: u32
+    accent_subtle: u32
+
+    danger: u32
+    danger_subtle: u32
+    success: u32
+    warning: u32
+
+    bubble_out_bg: u32
+    bubble_out_text: u32
+    bubble_out_meta: u32
+    bubble_in_bg: u32
+    bubble_in_text: u32
+    bubble_in_meta: u32
+    bubble_in_border: u32
+
+    unread_bg: u32
+    unread_text: u32
+    unread_selected_bg: u32
+    unread_selected_text: u32
+}
+
+/// Semantic color roles for the desktop Telegram client (non-`Copy`, borrowed by default).
+pub struct Palette {
+    window_bg: ui.Color
+    folder_rail_bg: ui.Color
+    canvas: ui.Color
+    sidebar: ui.Color
+    surface: ui.Color
+    surface_elevated: ui.Color
+    glass_pill_bg: ui.Color
+    surface_hover: ui.Color
+    surface_pressed: ui.Color
+    surface_selected: ui.Color
+    selected_text: ui.Color
+    selected_meta: ui.Color
+
+    border: ui.Color
+    border_strong: ui.Color
+    border_focus: ui.Color
+
+    text_primary: ui.Color
+    text_secondary: ui.Color
+    text_muted: ui.Color
+    text_on_accent: ui.Color
+
+    accent: ui.Color
+    accent_hover: ui.Color
+    accent_pressed: ui.Color
+    accent_subtle: ui.Color
+
+    danger: ui.Color
+    danger_subtle: ui.Color
+    success: ui.Color
+    warning: ui.Color
+
+    bubble_out_bg: ui.Color
+    bubble_out_text: ui.Color
+    bubble_out_meta: ui.Color
+    bubble_in_bg: ui.Color
+    bubble_in_text: ui.Color
+    bubble_in_meta: ui.Color
+    bubble_in_border: ui.Color
+
+    unread_bg: ui.Color
+    unread_text: ui.Color
+    unread_selected_bg: ui.Color
+    unread_selected_text: ui.Color
+}
+
+/// Complete platform-native design tokens (palette + geometry + typography + chrome cues).
+pub struct DesignTokens {
+    platform: PlatformStyle
+    dark: bool
+    colors: Palette
+    corner_shape: ui.CornerShape
+    row_radius: f32
+    control_radius: f32
+    card_radius: f32
+    card_outer_radius: f32 = 0.0
+    bubble_outer_radius: f32
+    bubble_inner_radius: f32
+    search_radius: f32
+    composer_radius: f32
+    folder_rail_w: f32 = 0.0
+    sidebar_w: f32
+    header_h: f32
+    row_h: f32
+    avatar_row: f32
+    avatar_msg: f32 = 30.0
+    avatar_header: f32
+    button_h: f32
+    font_title: f32
+    font_headline: f32
+    font_body: f32
+    font_meta: f32
+    use_vibrancy: bool
+    selected_row_accent_fill: bool
+    selected_row_left_bar: bool
+    shortcut_label: str
+}
+
+/// Shared 4px-grid spacing constants.
+pub const SPACE_XS: f32 = 4.0
+pub const SPACE_SM: f32 = 8.0
+pub const SPACE_MD: f32 = 12.0
+pub const SPACE_LG: f32 = 16.0
+pub const SPACE_XL: f32 = 24.0
+pub const HAIRLINE: f32 = 1.0
+pub const BUBBLE_MAX_WIDTH: f32 = 520.0
+
+// --- macOS (Apple HIG + Telegram macOS Tahoe) ---
+pub const MACOS_DARK_HEX: PaletteHex = PaletteHex {
+    window_bg: 0x0d141bu32
+    folder_rail_bg: 0x19212au32
+    canvas: 0x0d141bu32
+    sidebar: 0x131b24u32
+    surface: 0x1d2631u32
+    surface_elevated: 0x232e3bu32
+    glass_pill_bg: 0x1d2631u32
+    surface_hover: 0x1b2633u32
+    surface_pressed: 0x243242u32
+    surface_selected: 0x3b679eu32
+    selected_text: 0xffffffu32
+    selected_meta: 0xeaf2ffu32
+
+    border: 0x273341u32
+    border_strong: 0x334254u32
+    border_focus: 0x3898ffu32
+
+    text_primary: 0xf5f7fau32
+    text_secondary: 0x8e9aa6u32
+    // Nudged slightly lighter than #6E7B88 so muted text stays >= 4.5:1 on rail/sidebar.
+    text_muted: 0x7c8997u32
+    text_on_accent: 0x0d141bu32
+
+    accent: 0x3898ffu32
+    accent_hover: 0x52a7ffu32
+    accent_pressed: 0x2584ebu32
+    accent_subtle: 0x142c47u32
+
+    danger: 0xff6961u32
+    danger_subtle: 0x3a1f24u32
+    success: 0x4cd964u32
+    warning: 0xffb340u32
+
+    bubble_out_bg: 0x3f72afu32
+    bubble_out_text: 0xffffffu32
+    bubble_out_meta: 0xf2f7ffu32
+    bubble_in_bg: 0x1c2632u32
+    bubble_in_text: 0xf5f7fau32
+    bubble_in_meta: 0x8e9aa6u32
+    bubble_in_border: 0x253241u32
+
+    unread_bg: 0x3898ffu32
+    unread_text: 0x0d141bu32
+    unread_selected_bg: 0xffffffu32
+    unread_selected_text: 0x246fc4u32
+}
+
+pub const MACOS_LIGHT_HEX: PaletteHex = PaletteHex {
+    window_bg: 0xf2f4f7u32
+    folder_rail_bg: 0xeaecefu32
+    canvas: 0xebf0f5u32
+    sidebar: 0xffffffu32
+    surface: 0xf6f8fau32
+    surface_elevated: 0xffffffu32
+    glass_pill_bg: 0xffffffu32
+    surface_hover: 0xf0f3f7u32
+    surface_pressed: 0xe4e9efu32
+    // Deepened slightly from #3390EC/#2B7CD3 so white text meets WCAG AA (>= 4.5:1).
+    surface_selected: 0x246fc4u32
+    selected_text: 0xffffffu32
+    selected_meta: 0xf2f7ffu32
+
+    border: 0xdce1e8u32
+    border_strong: 0xc5cdd7u32
+    border_focus: 0x3390ecu32
+
+    text_primary: 0x1a1d21u32
+    text_secondary: 0x535f6cu32
+    text_muted: 0x5c6875u32
+    text_on_accent: 0xffffffu32
+
+    accent: 0x246fc4u32
+    accent_hover: 0x1e5ea8u32
+    accent_pressed: 0x184f8fu32
+    accent_subtle: 0xe3f0ffu32
+
+    danger: 0xd70015u32
+    danger_subtle: 0xfdececu32
+    success: 0x1e7e34u32
+    warning: 0x9a5800u32
+
+    bubble_out_bg: 0x246fc4u32
+    bubble_out_text: 0xffffffu32
+    bubble_out_meta: 0xf2f7ffu32
+    bubble_in_bg: 0xffffffu32
+    bubble_in_text: 0x1a1d21u32
+    bubble_in_meta: 0x5c6875u32
+    bubble_in_border: 0xdce1e8u32
+
+    unread_bg: 0x246fc4u32
+    unread_text: 0xffffffu32
+    unread_selected_bg: 0xffffffu32
+    unread_selected_text: 0x246fc4u32
+}
+
+// --- Windows 11 (Fluent 2 / WinUI 3 + Unigram) ---
+pub const WINDOWS_DARK_HEX: PaletteHex = PaletteHex {
+    window_bg: 0x1c1c1cu32
+    folder_rail_bg: 0x1c1c1cu32
+    canvas: 0x202020u32
+    sidebar: 0x1c1c1cu32
+    surface: 0x2c2c2cu32
+    surface_elevated: 0x323232u32
+    glass_pill_bg: 0x2c2c2cu32
+    surface_hover: 0x2b2b2bu32
+    surface_pressed: 0x353535u32
+    surface_selected: 0x2d2d2du32
+    selected_text: 0xf3f3f3u32
+    selected_meta: 0xb8b8b8u32
+
+    border: 0x3a3a3au32
+    border_strong: 0x4a4a4au32
+    border_focus: 0x60cdffu32
+
+    text_primary: 0xf3f3f3u32
+    text_secondary: 0xb8b8b8u32
+    text_muted: 0xa6a6a6u32
+    text_on_accent: 0x000000u32
+
+    accent: 0x60cdffu32
+    accent_hover: 0x73d3ffu32
+    accent_pressed: 0x47b8f0u32
+    accent_subtle: 0x1b3a4au32
+
+    danger: 0xff99a4u32
+    danger_subtle: 0x442726u32
+    success: 0x6ccb5fu32
+    warning: 0xfce100u32
+
+    bubble_out_bg: 0x005fb8u32
+    bubble_out_text: 0xffffffu32
+    bubble_out_meta: 0xcce4fau32
+    bubble_in_bg: 0x2c2c2cu32
+    bubble_in_text: 0xf3f3f3u32
+    bubble_in_meta: 0xa6a6a6u32
+    bubble_in_border: 0x3d3d3du32
+
+    unread_bg: 0x60cdffu32
+    unread_text: 0x000000u32
+    unread_selected_bg: 0x60cdffu32
+    unread_selected_text: 0x000000u32
+}
+
+pub const WINDOWS_LIGHT_HEX: PaletteHex = PaletteHex {
+    window_bg: 0xefefefu32
+    folder_rail_bg: 0xefefefu32
+    canvas: 0xf3f3f3u32
+    sidebar: 0xefefefu32
+    surface: 0xffffffu32
+    surface_elevated: 0xffffffu32
+    glass_pill_bg: 0xffffffu32
+    surface_hover: 0xe6e6e6u32
+    surface_pressed: 0xdcdcdcu32
+    surface_selected: 0xe5e5e5u32
+    selected_text: 0x1b1b1bu32
+    selected_meta: 0x5c5c5cu32
+
+    border: 0xe0e0e0u32
+    border_strong: 0xc7c7c7u32
+    border_focus: 0x005fb8u32
+
+    text_primary: 0x1b1b1bu32
+    text_secondary: 0x5c5c5cu32
+    text_muted: 0x616161u32
+    text_on_accent: 0xffffffu32
+
+    accent: 0x005fb8u32
+    accent_hover: 0x0052a3u32
+    accent_pressed: 0x004488u32
+    accent_subtle: 0xdceeffu32
+
+    danger: 0xc42b1cu32
+    danger_subtle: 0xfde7e9u32
+    success: 0x0f7b0fu32
+    warning: 0x9d5d00u32
+
+    bubble_out_bg: 0xdceeffu32
+    bubble_out_text: 0x0f1419u32
+    bubble_out_meta: 0x3b536bu32
+    bubble_in_bg: 0xffffffu32
+    bubble_in_text: 0x1b1b1bu32
+    bubble_in_meta: 0x616161u32
+    bubble_in_border: 0xdfdfdfu32
+
+    unread_bg: 0x005fb8u32
+    unread_text: 0xffffffu32
+    unread_selected_bg: 0x005fb8u32
+    unread_selected_text: 0xffffffu32
+}
+
+// --- Linux (GNOME HIG / libadwaita 1.6+ + Paper Plane) ---
+pub const LINUX_DARK_HEX: PaletteHex = PaletteHex {
+    window_bg: 0x1d1d20u32
+    folder_rail_bg: 0x2e2e32u32
+    canvas: 0x1d1d20u32
+    sidebar: 0x2e2e32u32
+    surface: 0x2e2e32u32
+    surface_elevated: 0x35353au32
+    glass_pill_bg: 0x35353au32
+    surface_hover: 0x37373cu32
+    surface_pressed: 0x424248u32
+    surface_selected: 0x3d3d43u32
+    selected_text: 0xf5f5f7u32
+    selected_meta: 0xb8b8c0u32
+
+    border: 0x424247u32
+    border_strong: 0x55555cu32
+    border_focus: 0x62a0eau32
+
+    text_primary: 0xf5f5f7u32
+    text_secondary: 0xb8b8c0u32
+    text_muted: 0xa0a0a8u32
+    text_on_accent: 0xffffffu32
+
+    accent: 0x1f6fd4u32
+    accent_hover: 0x1b62bcu32
+    accent_pressed: 0x1653a1u32
+    accent_subtle: 0x26384fu32
+
+    danger: 0xff7b63u32
+    danger_subtle: 0x422624u32
+    success: 0x57e389u32
+    warning: 0xf8e45cu32
+
+    bubble_out_bg: 0x26538au32
+    bubble_out_text: 0xffffffu32
+    bubble_out_meta: 0xc6dcf5u32
+    bubble_in_bg: 0x303034u32
+    bubble_in_text: 0xf5f5f7u32
+    bubble_in_meta: 0xb0b0b8u32
+    bubble_in_border: 0x404045u32
+
+    unread_bg: 0x1f6fd4u32
+    unread_text: 0xffffffu32
+    unread_selected_bg: 0x1f6fd4u32
+    unread_selected_text: 0xffffffu32
+}
+
+pub const LINUX_LIGHT_HEX: PaletteHex = PaletteHex {
+    window_bg: 0xffffffu32
+    folder_rail_bg: 0xebebedu32
+    canvas: 0xffffffu32
+    sidebar: 0xebebedu32
+    surface: 0xebebedu32
+    surface_elevated: 0xffffffu32
+    glass_pill_bg: 0xffffffu32
+    surface_hover: 0xe0e0e4u32
+    surface_pressed: 0xd5d5dau32
+    surface_selected: 0xdcdce0u32
+    selected_text: 0x1a1a1eu32
+    selected_meta: 0x55555cu32
+
+    border: 0xd2d2d6u32
+    border_strong: 0xbcbcc2u32
+    border_focus: 0x3584e4u32
+
+    text_primary: 0x1a1a1eu32
+    text_secondary: 0x55555cu32
+    text_muted: 0x595960u32
+    text_on_accent: 0xffffffu32
+
+    accent: 0x1c71d8u32
+    accent_hover: 0x1861bcu32
+    accent_pressed: 0x13519eu32
+    accent_subtle: 0xd6e7fcu32
+
+    danger: 0xc01c28u32
+    danger_subtle: 0xf9e3e5u32
+    success: 0x26a269u32
+    warning: 0x9c6500u32
+
+    bubble_out_bg: 0xd6e7fcu32
+    bubble_out_text: 0x1a1a1eu32
+    bubble_out_meta: 0x3b526du32
+    bubble_in_bg: 0xf2f2f4u32
+    bubble_in_text: 0x1a1a1eu32
+    bubble_in_meta: 0x595960u32
+    bubble_in_border: 0xdddddfu32
+
+    unread_bg: 0x1c71d8u32
+    unread_text: 0xffffffu32
+    unread_selected_bg: 0x1c71d8u32
+    unread_selected_text: 0xffffffu32
+}
+
+priv fn rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+pub fn palette_hex_for(platform: PlatformStyle, dark: bool) -> PaletteHex {
+    match platform {
+        .MacOs => if dark { MACOS_DARK_HEX } else { MACOS_LIGHT_HEX }
+        .Windows => if dark { WINDOWS_DARK_HEX } else { WINDOWS_LIGHT_HEX }
+        .Linux => if dark { LINUX_DARK_HEX } else { LINUX_LIGHT_HEX }
+    }
+}
+
+priv fn palette_from_hex(h: PaletteHex, dark: bool) -> Palette {
+    let pill_alpha: f32 = if dark { 0.80 } else { 0.82 }
+    Palette {
+        window_bg: rgb(h.window_bg)
+        folder_rail_bg: rgb(h.folder_rail_bg)
+        canvas: rgb(h.canvas)
+        sidebar: rgb(h.sidebar)
+        surface: rgb(h.surface)
+        surface_elevated: rgb(h.surface_elevated)
+        glass_pill_bg: ui.Color.from_rgb(h.glass_pill_bg, pill_alpha)
+        surface_hover: rgb(h.surface_hover)
+        surface_pressed: rgb(h.surface_pressed)
+        surface_selected: rgb(h.surface_selected)
+        selected_text: rgb(h.selected_text)
+        selected_meta: rgb(h.selected_meta)
+
+        border: rgb(h.border)
+        border_strong: rgb(h.border_strong)
+        border_focus: rgb(h.border_focus)
+
+        text_primary: rgb(h.text_primary)
+        text_secondary: rgb(h.text_secondary)
+        text_muted: rgb(h.text_muted)
+        text_on_accent: rgb(h.text_on_accent)
+
+        accent: rgb(h.accent)
+        accent_hover: rgb(h.accent_hover)
+        accent_pressed: rgb(h.accent_pressed)
+        accent_subtle: rgb(h.accent_subtle)
+
+        danger: rgb(h.danger)
+        danger_subtle: rgb(h.danger_subtle)
+        success: rgb(h.success)
+        warning: rgb(h.warning)
+
+        bubble_out_bg: rgb(h.bubble_out_bg)
+        bubble_out_text: rgb(h.bubble_out_text)
+        bubble_out_meta: rgb(h.bubble_out_meta)
+        bubble_in_bg: rgb(h.bubble_in_bg)
+        bubble_in_text: rgb(h.bubble_in_text)
+        bubble_in_meta: rgb(h.bubble_in_meta)
+        bubble_in_border: rgb(h.bubble_in_border)
+
+        unread_bg: rgb(h.unread_bg)
+        unread_text: rgb(h.unread_text)
+        unread_selected_bg: rgb(h.unread_selected_bg)
+        unread_selected_text: rgb(h.unread_selected_text)
+    }
+}
+
+pub fn design_tokens(platform: PlatformStyle, dark: bool) -> DesignTokens {
+    let colors = palette_from_hex(palette_hex_for(platform, dark), dark)
+    match platform {
+        .MacOs => DesignTokens {
+            platform: .MacOs
+            dark
+            colors
+            corner_shape: ui.CornerShape.Squircle
+            row_radius: 12.0
+            control_radius: 8.0
+            card_radius: 14.0
+            card_outer_radius: 18.0
+            bubble_outer_radius: 16.0
+            bubble_inner_radius: 5.0
+            search_radius: 10.0
+            composer_radius: 18.0
+            folder_rail_w: 82.0
+            sidebar_w: 292.0
+            header_h: 52.0
+            row_h: 70.0
+            avatar_row: 48.0
+            avatar_msg: 30.0
+            avatar_header: 34.0
+            button_h: 32.0
+            font_title: 22.0
+            font_headline: 13.0
+            font_body: 13.0
+            font_meta: 11.0
+            use_vibrancy: false
+            selected_row_accent_fill: true
+            selected_row_left_bar: false
+            shortcut_label: "Cmd+K"
+        }
+        .Windows => DesignTokens {
+            platform: .Windows
+            dark
+            colors
+            corner_shape: ui.CornerShape.Rounded
+            row_radius: 4.0
+            control_radius: 4.0
+            card_radius: 8.0
+            card_outer_radius: 0.0
+            bubble_outer_radius: 8.0
+            bubble_inner_radius: 4.0
+            search_radius: 4.0
+            composer_radius: 4.0
+            folder_rail_w: 0.0
+            sidebar_w: 300.0
+            header_h: 48.0
+            row_h: 60.0
+            avatar_row: 42.0
+            avatar_msg: 30.0
+            avatar_header: 34.0
+            button_h: 32.0
+            font_title: 22.0
+            font_headline: 14.0
+            font_body: 14.0
+            font_meta: 12.0
+            use_vibrancy: false
+            selected_row_accent_fill: false
+            selected_row_left_bar: true
+            shortcut_label: "Ctrl+K"
+        }
+        .Linux => DesignTokens {
+            platform: .Linux
+            dark
+            colors
+            corner_shape: ui.CornerShape.Rounded
+            row_radius: 6.0
+            control_radius: 6.0
+            card_radius: 12.0
+            card_outer_radius: 0.0
+            bubble_outer_radius: 12.0
+            bubble_inner_radius: 4.0
+            search_radius: 8.0
+            composer_radius: 8.0
+            folder_rail_w: 0.0
+            sidebar_w: 290.0
+            header_h: 47.0
+            row_h: 62.0
+            avatar_row: 42.0
+            avatar_msg: 30.0
+            avatar_header: 34.0
+            button_h: 34.0
+            font_title: 22.0
+            font_headline: 14.0
+            font_body: 14.5
+            font_meta: 12.0
+            use_vibrancy: false
+            selected_row_accent_fill: false
+            selected_row_left_bar: false
+            shortcut_label: "Ctrl+K"
+        }
+    }
+}
+
+pub fn palette(dark: bool) -> Palette {
+    palette_from_hex(palette_hex_for(host_platform(), dark), dark)
+}
+
+/// Converts the active design palette into a `ui.Theme` for `ui.kit` interop.
+pub fn ui_theme(dark: bool) -> ui.Theme {
+    let p = palette(dark)
+    ui.Theme {
+        bg: p.canvas
+        surface: p.surface
+        border: p.border
+        text: p.text_primary
+        muted: p.text_secondary
+        subtle: p.text_muted
+        accent: p.accent
+    }
+}
+
+/// Deterministic avatar palette tuned for readable white initials in both themes.
+priv const AVATAR_COLORS_DARK: [u32; 8] = [
+    0xc94a4au32,
+    0xba581cu32,
+    0x6f55c8u32,
+    0x247f4bu32,
+    0x1d7f8cu32,
+    0x236eb8u32,
+    0xb53c76u32,
+    0x4c6278u32,
+]
+
+priv const AVATAR_COLORS_LIGHT: [u32; 8] = [
+    0xc23f3fu32,
+    0xba581cu32,
+    0x6348b8u32,
+    0x227947u32,
+    0x17707du32,
+    0x1e63a8u32,
+    0xa53268u32,
+    0x43576bu32,
+]
+
+pub fn avatar_color_hex(seed: i64, dark: bool) -> u32 {
+    let idx = abs_seed(seed) % 8
+    if dark { AVATAR_COLORS_DARK[idx] } else { AVATAR_COLORS_LIGHT[idx] }
+}
+
+pub fn avatar_color(seed: i64, dark: bool) -> ui.Color {
+    rgb(avatar_color_hex(seed, dark))
+}
+
+/// Deterministic per-sender quote palette (rose, emerald, sky, amber, violet, teal)
+/// tuned for readable accent names on dark and light incoming bubbles.
+priv const QUOTE_ACCENTS_DARK: [u32; 6] = [
+    0xff86b0u32,
+    0x4cd964u32,
+    0x5ac8fau32,
+    0xffb340u32,
+    0xd49cffu32,
+    0x40d9c8u32,
+]
+
+priv const QUOTE_ACCENTS_LIGHT: [u32; 6] = [
+    0xb51650u32,
+    0x147032u32,
+    0x0b64a0u32,
+    0x8f5000u32,
+    0x722cadu32,
+    0x0c6b62u32,
+]
+
+pub fn sender_quote_accent_hex(seed: i64, dark: bool) -> u32 {
+    let idx = abs_seed(seed) % 6
+    if dark { QUOTE_ACCENTS_DARK[idx] } else { QUOTE_ACCENTS_LIGHT[idx] }
+}
+
+pub fn sender_quote_accent(seed: i64, dark: bool) -> ui.Color {
+    rgb(sender_quote_accent_hex(seed, dark))
+}
+
+pub fn sender_quote_bg(seed: i64, dark: bool) -> ui.Color {
+    let alpha: f32 = if dark { 0.14 } else { 0.11 }
+    ui.Color.from_rgb(sender_quote_accent_hex(seed, dark), alpha)
+}
+
+priv fn abs_seed(seed: i64) -> u64 {
+    if seed < 0 {
+        (0 - (seed + 1)).to_u64() + 1
+    } else {
+        seed.to_u64()
+    }
+}
+
+/// Extracts 1-2 uppercase alphanumeric initials from a chat title.
+/// Skips leading punctuation and emoji when letters/digits exist, falling back to first char only if none exist.
+pub fn chat_initials(title: str) -> str {
+    let trimmed = title.trim()
+    if trimmed.is_empty() {
+        return "?"
+    }
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let in_word = false
+    let pos: u64 = 0
+    let total = trimmed.len()
+    while pos < total && count < 2 {
+        let dec = std.text.decode_char(trimmed, pos)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        let cp = dec.c
+        if is_ws(cp) {
+            in_word = false
+        } else if !in_word && is_ascii_alnum(cp) {
+            push_initial(mut out, trimmed, pos, step, cp)
+            count += 1
+            in_word = true
+        }
+        pos += step
+    }
+    if out.is_empty() {
+        let dec = std.text.decode_char(trimmed, 0)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        push_initial(mut out, trimmed, 0, step, dec.c)
+    }
+    if out.is_empty() {
+        return "?"
+    }
+    out.to_str() ?? "?"
+}
+
+priv fn is_ascii_alnum(cp: u32) -> bool {
+    (cp >= 65u32 && cp <= 90u32)
+        || (cp >= 97u32 && cp <= 122u32)
+        || (cp >= 48u32 && cp <= 57u32)
+}
+
+priv fn is_ws(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32
+}
+
+priv fn push_initial(mut out: std.bytes.Bytes, s: str, pos: u64, step: u64, cp: u32) {
+    if cp >= 97u32 && cp <= 122u32 {
+        out.push_byte((cp - 32u32).to_u8())
+        return
+    }
+    let end = if pos + step <= s.len() { pos + step } else { s.len() }
+    for i in pos..end {
+        out.push_byte(s.byte(i))
+    }
+}

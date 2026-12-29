@@ -1,0 +1,178 @@
+namespace blood_telegram
+
+// Self-contained WCAG 2.1 contrast check so theme tests pass without
+// requiring `package.blood` to declare a separate `ui.tokens` dep.
+priv fn srgb_channel_linear(byte: u32) -> f64 {
+    let c = byte.to_f64() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn relative_luminance(rgb: u32) -> f64 {
+    let r = (rgb >> 16) & 0xffu32
+    let g = (rgb >> 8) & 0xffu32
+    let b = rgb & 0xffu32
+    0.2126 * srgb_channel_linear(r)
+        + 0.7152 * srgb_channel_linear(g)
+        + 0.0722 * srgb_channel_linear(b)
+}
+
+priv fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let la = relative_luminance(a)
+    let lb = relative_luminance(b)
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la >= lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+priv fn meets_aa(fg: u32, bg: u32) -> bool {
+    contrast_ratio(fg, bg) >= 4.5
+}
+
+priv fn assert_palette_aa(h: PaletteHex) {
+    assert meets_aa(h.text_primary, h.window_bg)
+    assert meets_aa(h.text_primary, h.folder_rail_bg)
+    assert meets_aa(h.text_primary, h.canvas)
+    assert meets_aa(h.text_primary, h.sidebar)
+    assert meets_aa(h.text_primary, h.surface)
+    assert meets_aa(h.text_primary, h.surface_elevated)
+    assert meets_aa(h.text_secondary, h.folder_rail_bg)
+    assert meets_aa(h.text_secondary, h.canvas)
+    assert meets_aa(h.text_secondary, h.sidebar)
+    assert meets_aa(h.text_muted, h.sidebar)
+
+    assert meets_aa(h.selected_text, h.surface_selected)
+    assert meets_aa(h.selected_meta, h.surface_selected)
+
+    assert meets_aa(h.bubble_out_text, h.bubble_out_bg)
+    assert meets_aa(h.bubble_out_meta, h.bubble_out_bg)
+    assert meets_aa(h.bubble_in_text, h.bubble_in_bg)
+    assert meets_aa(h.bubble_in_meta, h.bubble_in_bg)
+
+    assert meets_aa(h.text_on_accent, h.accent)
+    assert meets_aa(h.text_on_accent, h.accent_hover)
+    assert meets_aa(h.text_on_accent, h.accent_pressed)
+    assert meets_aa(h.unread_text, h.unread_bg)
+    assert meets_aa(h.unread_selected_text, h.unread_selected_bg)
+}
+
+priv fn blend_over(fg: u32, bg: u32, alpha: f64) -> u32 {
+    let inv = 1.0 - alpha
+    let r = (((fg >> 16) & 0xffu32).to_f64() * alpha + ((bg >> 16) & 0xffu32).to_f64() * inv).to_u32()
+    let g = (((fg >> 8) & 0xffu32).to_f64() * alpha + ((bg >> 8) & 0xffu32).to_f64() * inv).to_u32()
+    let b = ((fg & 0xffu32).to_f64() * alpha + (bg & 0xffu32).to_f64() * inv).to_u32()
+    (r << 16) | (g << 8) | b
+}
+
+test "all 6 platform dark and light palettes meet WCAG AA contrast" {
+    assert_palette_aa(palette_hex_for(.MacOs, true))
+    assert_palette_aa(palette_hex_for(.MacOs, false))
+    assert_palette_aa(palette_hex_for(.Windows, true))
+    assert_palette_aa(palette_hex_for(.Windows, false))
+    assert_palette_aa(palette_hex_for(.Linux, true))
+    assert_palette_aa(palette_hex_for(.Linux, false))
+}
+
+test "platform design tokens capture distinct OS geometry and cues" {
+    let mac = design_tokens(.MacOs, true)
+    assert mac.corner_shape == ui.CornerShape.Squircle
+    assert mac.selected_row_accent_fill
+    assert !mac.selected_row_left_bar
+    assert mac.folder_rail_w == 82.0
+    assert mac.sidebar_w == 292.0
+    assert mac.row_h == 70.0
+    assert mac.avatar_row == 48.0
+    assert mac.avatar_msg == 30.0
+    assert mac.row_radius == 12.0
+    assert mac.card_outer_radius == 18.0
+    assert mac.shortcut_label == "Cmd+K"
+
+    let win = design_tokens(.Windows, true)
+    assert win.corner_shape == ui.CornerShape.Rounded
+    assert !win.selected_row_accent_fill
+    assert win.selected_row_left_bar
+    assert win.folder_rail_w == 0.0
+    assert win.card_outer_radius == 0.0
+    assert win.sidebar_w == 300.0
+    assert win.avatar_msg == 30.0
+    assert win.row_radius == 4.0
+    assert win.shortcut_label == "Ctrl+K"
+
+    let lin = design_tokens(.Linux, true)
+    assert lin.corner_shape == ui.CornerShape.Rounded
+    assert !lin.selected_row_accent_fill
+    assert !lin.selected_row_left_bar
+    assert lin.folder_rail_w == 0.0
+    assert lin.card_outer_radius == 0.0
+    assert lin.sidebar_w == 290.0
+    assert lin.avatar_msg == 30.0
+    assert lin.row_radius == 6.0
+    assert lin.shortcut_label == "Ctrl+K"
+}
+
+test "sender quote palette is deterministic and meets WCAG AA on all incoming bubbles" {
+    let q1 = sender_quote_accent_hex(12345, true)
+    let q2 = sender_quote_accent_hex(12345, true)
+    let neg = sender_quote_accent_hex(-987654321, false)
+    assert q1 == q2
+    assert neg == sender_quote_accent_hex(-987654321, false)
+
+    let mac_d = palette_hex_for(.MacOs, true)
+    let mac_l = palette_hex_for(.MacOs, false)
+    let win_d = palette_hex_for(.Windows, true)
+    let win_l = palette_hex_for(.Windows, false)
+    let lin_d = palette_hex_for(.Linux, true)
+    let lin_l = palette_hex_for(.Linux, false)
+
+    for i in 0..6 {
+        let dark_c = sender_quote_accent_hex(i.to_i64(), true)
+        let light_c = sender_quote_accent_hex(i.to_i64(), false)
+        assert meets_aa(dark_c, mac_d.bubble_in_bg)
+        assert meets_aa(dark_c, blend_over(dark_c, mac_d.bubble_in_bg, 0.14))
+        assert meets_aa(dark_c, win_d.bubble_in_bg)
+        assert meets_aa(dark_c, blend_over(dark_c, win_d.bubble_in_bg, 0.14))
+        assert meets_aa(dark_c, lin_d.bubble_in_bg)
+        assert meets_aa(dark_c, blend_over(dark_c, lin_d.bubble_in_bg, 0.14))
+
+        assert meets_aa(light_c, mac_l.bubble_in_bg)
+        assert meets_aa(light_c, blend_over(light_c, mac_l.bubble_in_bg, 0.11))
+        assert meets_aa(light_c, win_l.bubble_in_bg)
+        assert meets_aa(light_c, blend_over(light_c, win_l.bubble_in_bg, 0.11))
+        assert meets_aa(light_c, lin_l.bubble_in_bg)
+        assert meets_aa(light_c, blend_over(light_c, lin_l.bubble_in_bg, 0.11))
+    }
+
+    // Verify Color constructors return non-empty alpha values.
+    let bg_d = sender_quote_bg(0, true)
+    let bg_l = sender_quote_bg(0, false)
+    let fg_d = sender_quote_accent(0, true)
+    assert bg_d.a > 0.0 && bg_d.a < 0.5
+    assert bg_l.a > 0.0 && bg_l.a < 0.5
+    assert fg_d.a == 1.0
+}
+
+test "chat_initials extracts uppercase initials cleanly" {
+    assert chat_initials("") == "?"
+    assert chat_initials("   ") == "?"
+    assert chat_initials("alice") == "A"
+    assert chat_initials("Alice Bob") == "AB"
+    assert chat_initials("  saved   messages  ") == "SM"
+    assert chat_initials("Blood Lang Core Team") == "BL"
+}
+
+test "avatar colors are deterministic and meet WCAG AA with white initials" {
+    let c1 = avatar_color_hex(42, true)
+    let c2 = avatar_color_hex(42, true)
+    let neg = avatar_color_hex(-1001234567890, true)
+    assert c1 == c2
+    assert meets_aa(0xffffffu32, c1)
+    assert meets_aa(0xffffffu32, neg)
+
+    for i in 0..8 {
+        assert meets_aa(0xffffffu32, avatar_color_hex(i.to_i64(), true))
+        assert meets_aa(0xffffffu32, avatar_color_hex(i.to_i64(), false))
+    }
+}

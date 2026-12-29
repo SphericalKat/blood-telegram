@@ -1,0 +1,198 @@
+namespace blood_telegram
+
+@derive(Eq)
+priv enum RichTestMsg {
+    SelectTab(i64)
+    CancelMode
+    ToggleReaction(str)
+    Reply
+    Edit
+    ReactThumbs
+    ReactHeart
+    Delete
+    SearchChanged(str)
+    CloseSearch
+    ToggleMute
+    TogglePin
+    CloseInfo
+}
+
+@derive(Copy)
+priv struct RichRenderFixture {
+    platform: PlatformStyle
+    dark: bool
+    is_muted: bool
+    is_pinned: bool
+    can_edit: bool
+    img_raw_id: u32
+}
+
+priv fn draw_rich_fixture(f: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(f.platform, f.dark)
+    let tab_ids: Vec<i64> = [0, -1, 10, 20]
+    let tab_labels: Vec<str> = ["All", "Unread", "Work", "Friends"]
+    let emojis: Vec<str> = ["👍", "❤️", "🔥"]
+    let counts: Vec<i64> = [4, 2, 1]
+    let chosens: Vec<bool> = [true, false, true]
+    let chat = Chat {
+        id: 4242
+        title: "Blood Core"
+        last_message: "Ships today!"
+        unread_count: 2
+        order: 100
+    }
+
+    let root_st = v.style(ui.Style { bg: .Some(t.colors.canvas) })
+    v.row("root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: SPACE_SM, pad: ui.Insets.all(SPACE_MD) }) { mut v =>
+            folder_tabs_bar(mut v, tab_ids, tab_labels, -1, t) { id =>
+                RichTestMsg.SelectTab(id)
+            }
+
+            chat_search_bar(mut v, "release", 3, t, { move q =>
+                RichTestMsg.SearchChanged(move q)
+            }, RichTestMsg.CloseSearch)
+
+            reply_quote_inline(mut v, "reply_in", "Alice", "Have you checked the dark theme contrast ratios?", false, t)
+            reply_quote_inline(mut v, "reply_out", "You", "Yes, all 6 platform themes pass WCAG AA.", true, t)
+
+            inline_photo_box(mut v, "photo_loaded", f.img_raw_id, 1280, 960, "Photo", "demo.png", t)
+            inline_photo_box(mut v, "media_doc", 0u32, 0, 0, "Document", "release-notes.pdf", t)
+            inline_photo_box(mut v, "media_vid", 0u32, 640, 360, "Video", "clip.mp4", t)
+
+            reaction_row(mut v, "react_in", emojis.clone(), counts.clone(), chosens.clone(), false, t) { emoji =>
+                RichTestMsg.ToggleReaction(emoji.clone())
+            }
+            reaction_row(mut v, "react_out", emojis, counts, chosens, true, t) { emoji =>
+                RichTestMsg.ToggleReaction(emoji.clone())
+            }
+
+            message_action_bar(
+                mut v,
+                "actions",
+                f.can_edit,
+                t,
+                RichTestMsg.Reply,
+                RichTestMsg.Edit,
+                RichTestMsg.ReactThumbs,
+                RichTestMsg.ReactHeart,
+                RichTestMsg.Delete,
+            )
+
+            composer_mode_bar(mut v, "Reply to Alice", "Have you checked the dark theme contrast ratios?", t, RichTestMsg.CancelMode)
+
+            let receipt_st = v.style(ui.Style { color: .Some(t.colors.text_secondary) })
+            v.text("sent_tick", read_receipt_label(false), receipt_st)
+            v.text("read_tick", read_receipt_label(true), receipt_st)
+        }
+
+        chat_info_drawer(
+            mut v,
+            chat,
+            0u32,
+            "online",
+            ChatInfoFlags { is_muted: f.is_muted, is_pinned: f.is_pinned },
+            128,
+            t,
+            RichTestMsg.ToggleMute,
+            RichTestMsg.TogglePin,
+            RichTestMsg.CloseInfo,
+        )
+    }
+}
+
+priv fn render_platform_mode(platform: PlatformStyle, dark: bool) -> bool {
+    let win = if dark { ui.Window.headless(.Dark) } else { ui.Window.headless(.Light) }
+
+    let s1 = ui.Scene.open<RichTestMsg>(512, 1180.0, 820.0)
+    let f1 = RichRenderFixture {
+        platform
+        dark
+        is_muted: false
+        is_pinned: false
+        can_edit: true
+        img_raw_id: 0u32
+    }
+    let k1 = s1.step_outline_with(f1, mut win, ui.OutlineText {}, draw_rich_fixture)
+
+    let s2 = ui.Scene.open<RichTestMsg>(512, 1180.0, 820.0)
+    let f2 = RichRenderFixture {
+        platform
+        dark
+        is_muted: true
+        is_pinned: true
+        can_edit: false
+        img_raw_id: 7u32
+    }
+    let k2 = s2.step_outline_with(f2, mut win, ui.OutlineText {}, draw_rich_fixture)
+    !(k1 is .Idle) && !(k2 is .Idle)
+}
+
+test "read_receipt_label returns single and double check marks" {
+    assert read_receipt_label(false) == "✓"
+    assert read_receipt_label(true) == "✓✓"
+}
+
+test "all rich components render headlessly on macOS dark and light" {
+    assert render_platform_mode(.MacOs, true)
+    assert render_platform_mode(.MacOs, false)
+}
+
+test "all rich components render headlessly on Windows dark and light" {
+    assert render_platform_mode(.Windows, true)
+    assert render_platform_mode(.Windows, false)
+}
+
+test "all rich components render headlessly on Linux dark and light" {
+    assert render_platform_mode(.Linux, true)
+    assert render_platform_mode(.Linux, false)
+}
+
+priv fn draw_empty_fixture(f: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(f.platform, f.dark)
+    let empty_ids: Vec<i64> = []
+    let empty_labels: Vec<str> = []
+    let empty_emojis: Vec<str> = []
+    let empty_counts: Vec<i64> = []
+    let empty_chosens: Vec<bool> = []
+    let short_ids: Vec<i64> = [0, 1]
+    let long_labels: Vec<str> = ["All", "Work", "Extra"]
+    let one_emoji: Vec<str> = ["👍"]
+    let two_counts: Vec<i64> = [3, 9]
+    let two_chosens: Vec<bool> = [false, true]
+
+    v.col("empty_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        folder_tabs_bar(mut v, empty_ids, empty_labels, 0, t) { id =>
+            RichTestMsg.SelectTab(id)
+        }
+        folder_tabs_bar(mut v, short_ids, long_labels, 0, t) { id =>
+            RichTestMsg.SelectTab(id)
+        }
+        reaction_row(mut v, "empty_react", empty_emojis, empty_counts, empty_chosens, false, t) { emoji =>
+            RichTestMsg.ToggleReaction(emoji.clone())
+        }
+        reaction_row(mut v, "short_react", one_emoji, two_counts, two_chosens, true, t) { emoji =>
+            RichTestMsg.ToggleReaction(emoji.clone())
+        }
+        reply_quote_inline(mut v, "empty_reply", "", "", false, t)
+        inline_photo_box(mut v, "tiny_photo", 3u32, 10, 10, "", "", t)
+        chat_search_bar(mut v, "", 1, t, { move q =>
+            RichTestMsg.SearchChanged(move q)
+        }, RichTestMsg.CloseSearch)
+    }
+}
+
+test "rich components handle empty collections and mismatched lengths safely" {
+    let scene = ui.Scene.open<RichTestMsg>(256, 800.0, 600.0)
+    let win = ui.Window.headless(.Dark)
+    let fx = RichRenderFixture {
+        platform: .MacOs
+        dark: true
+        is_muted: false
+        is_pinned: false
+        can_edit: false
+        img_raw_id: 0u32
+    }
+    let kind = scene.step_outline_with(fx, mut win, ui.OutlineText {}, draw_empty_fixture)
+    assert !(kind is .Idle)
+}

@@ -1,0 +1,1711 @@
+namespace blood_telegram
+
+@derive(Eq)
+pub enum AppMsg {
+    Tick
+    ToggleTheme
+    SetSearch(str)
+    FocusSearch
+    SelectChat(i64)
+    SelectNextChat
+    SelectPrevChat
+    SetApiId(str)
+    SetApiHash(str)
+    SubmitTdlibParams
+    SetPhone(str)
+    SubmitPhone
+    SetCode(str)
+    SubmitCode
+    SetPassword(str)
+    SubmitPassword
+    SetComposer(str)
+    SendMessage
+    DismissStatus
+    LogOut
+    RefreshChats
+    LoadOlderMessages
+    SelectFolder(i64)
+    ToggleArchiveView
+    SelectNavTab(i64)
+    ToggleChatSearch
+    SetChatSearchQuery(str)
+    ToggleInfoDrawer
+    ToggleChatMute(i64)
+    ToggleChatPin(i64)
+    ToggleChatArchive(i64)
+    MarkChatRead(i64)
+    OpenChatInfoFor(i64)
+    ToggleActiveMessage(i64)
+    OpenMessageMenu {
+        chat_id: i64
+        message_id: i64
+    }
+    OpenChatMenu(i64)
+    CloseContextMenu
+    CopyMessageText(str)
+    PinMessage {
+        chat_id: i64
+        message_id: i64
+    }
+    JumpToPinned
+    StatusNotice(str)
+    StartReply {
+        message_id: i64
+        sender: str
+        snippet: str
+    }
+    StartEdit {
+        message_id: i64
+        original_text: str
+    }
+    CancelComposerMode
+    ToggleReaction {
+        chat_id: i64
+        message_id: i64
+        emoji: str
+    }
+    DeleteMessage {
+        chat_id: i64
+        message_id: i64
+    }
+    NoOp
+}
+
+pub const SEARCH_FIELD_KEY: str = "search_input"
+pub const COMPOSER_FIELD_KEY: str = "composer_input"
+pub const TAHOE_COMPOSER_FIELD_KEY: str = "tahoe_draft"
+pub const CHAT_SEARCH_FIELD_KEY: str = "chat_search_input"
+
+/// Returns the exact `ui.Id` of the active chat's message scroll container.
+pub fn msg_list_scroll_id(platform: PlatformStyle, chat_id: i64) -> ui.Id {
+    let base = ui.key("root").child("workspace").child("chat_pane")
+    match platform {
+        .MacOs => base.child("pane_stack").child("msg_list_${chat_id}")
+        _ => base.child("msg_list_${chat_id}")
+    }
+}
+
+/// Maintains sticky-bottom scrolling on new messages / chat switches and preserves
+/// reading position when older messages are prepended above the viewport.
+pub fn sync_chat_scroll_frame(mut s: AppState, mut scene: ui.Scene<AppMsg>, now_ns: u64) -> bool {
+    let cid = match s.selected_chat_id {
+        .Some(id) => id
+        .None => return false
+    }
+    let scroll_id = msg_list_scroll_id(s.platform, cid)
+    let sr = match scene.scroll_range_of(scroll_id) {
+        .Some(r) => r
+        .None => return false
+    }
+    let cur = scene.scroll_of(scroll_id)
+    let most = sr.most
+
+    if cid != s.last_scroll_chat_id {
+        s.last_scroll_chat_id = cid
+        s.last_scroll_y = cur
+        s.last_scroll_most = most
+    }
+
+    // Detect manual scroll-up by user
+    if most == s.last_scroll_most && cur < s.last_scroll_y - 3.0 && most - cur > 40.0 {
+        s.stick_to_bottom = false
+    }
+    // Detect manual scroll back to bottom
+    if !s.stick_to_bottom && most > 0.0 && most - cur <= 24.0 {
+        s.stick_to_bottom = true
+    }
+
+    let moved = false
+    if s.stick_to_bottom {
+        if most > 0.0 && most - cur > 0.5 {
+            let _ = scene.eph.scroll_by(scroll_id, most - cur, most, now_ns)
+            cur = most
+            moved = true
+        }
+    } else if most > s.last_scroll_most + 1.0 && s.last_scroll_most > 0.0 {
+        let delta = most - s.last_scroll_most
+        let _ = scene.eph.scroll_by(scroll_id, delta, most, now_ns)
+        cur = cur + delta
+        moved = true
+    }
+
+    s.last_scroll_y = cur
+    s.last_scroll_most = most
+    moved
+}
+
+/// Renders the active screen: auth flow card or platform-native messenger.
+pub fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
+    let t = design_tokens(s.platform, s.dark_mode)
+    let root_bg = if t.platform is .MacOs { t.colors.window_bg } else { t.colors.canvas }
+    let root_st = v.style(ui.Style {
+        bg: .Some(root_bg)
+    })
+
+    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        match s.auth {
+            AuthState.Ready => draw_messenger(s, t, mut v)
+            _ => draw_auth_screen(s, t, mut v)
+        }
+    }
+}
+
+priv fn draw_auth_screen(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    let p = t.colors
+    let theme_label = if s.dark_mode { "Light" } else { "Dark" }
+
+    v.col("auth_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+    v.row("auth_topbar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: t.header_h }
+        pad: ui.Insets.xy(SPACE_LG, SPACE_SM)
+        justify: .End
+        align: .Center
+    }) { mut v =>
+        icon_toggle_button(mut v, "theme_toggle", theme_label, false, t, AppMsg.ToggleTheme)
+    }
+
+    v.col("auth_center", ui.Box {
+        w: .Fill
+        h: .Fill
+        justify: .Center
+        align: .Center
+        pad: ui.Insets.all(SPACE_XL)
+    }) { mut v =>
+        let card_st = v.style(ui.Style {
+            bg: .Some(p.surface_elevated)
+            border_w: HAIRLINE
+            border: .Some(p.border)
+            corners: t.corner_shape
+            radius: t.card_radius
+            pad: ui.Insets.all(SPACE_XL)
+            fade_enter: true
+            fade_exit: true
+            enter_dy: 10.0
+            transition: ui.Transition.Curve(motion.SETTLE.enter)
+        })
+        v.col("auth_card", ui.Box {
+            style: card_st
+            w: .Fixed { pt: 400.0 }
+            h: .Hug
+            gap: SPACE_MD
+        }) { mut v =>
+            let title_st = v.style(ui.Style {
+                color: .Some(p.text_primary)
+                font: ui.Font.sized(t.font_title, ui.FACE_BOLD)
+            })
+            v.text("brand", "Blood Telegram", title_st)
+
+            if !s.status_banner.is_empty() {
+                alert_banner(mut v, s.status_banner, true, t, AppMsg.DismissStatus)
+            }
+
+            let field_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                border_w: HAIRLINE
+                border: .Some(p.border_strong)
+                color: .Some(p.text_primary)
+                font: ui.Font.sized(t.font_body, ui.FACE_REGULAR)
+                corners: t.corner_shape
+                radius: t.control_radius
+                pad: ui.Insets.xy(SPACE_MD, SPACE_SM)
+            })
+            let field_spec = ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 38.0 }
+                style: field_st
+            }
+            let sub_st = v.style(ui.Style {
+                color: .Some(p.text_secondary)
+                font: ui.Font.sized(t.font_body, ui.FACE_REGULAR)
+            })
+            let label_st = v.style(ui.Style {
+                color: .Some(p.text_secondary)
+                font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_MEDIUM)
+            })
+
+            match s.auth {
+                AuthState.WaitTdlibParams => {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SubmitTdlibParams)
+                    v.text("hint", "Enter your Telegram API credentials from my.telegram.org.", sub_st)
+                    v.col("api_id_grp", ui.Box { w: .Fill, h: .Hug, gap: SPACE_XS }) { mut v =>
+                        v.text("api_id_lbl", "API ID", label_st)
+                        v.field("api_id", "API ID", s.api_id_input, field_spec) { move val =>
+                            AppMsg.SetApiId(move val)
+                        }
+                    }
+                    v.col("api_hash_grp", ui.Box { w: .Fill, h: .Hug, gap: SPACE_XS }) { mut v =>
+                        v.text("api_hash_lbl", "API Hash", label_st)
+                        v.field("api_hash", "API Hash", s.api_hash_input, field_spec) { move val =>
+                            AppMsg.SetApiHash(move val)
+                        }
+                    }
+                    primary_button(mut v, "submit_params", "Continue", t, true, AppMsg.SubmitTdlibParams)
+                }
+                AuthState.WaitPhoneNumber => {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SubmitPhone)
+                    v.text("hint", "Sign in with your phone number in international format.", sub_st)
+                    v.col("phone_grp", ui.Box { w: .Fill, h: .Hug, gap: SPACE_XS }) { mut v =>
+                        v.text("phone_lbl", "Phone number (e.g. +15551234567)", label_st)
+                        v.field("phone", "Phone number", s.phone_input, field_spec) { move val =>
+                            AppMsg.SetPhone(move val)
+                        }
+                    }
+                    primary_button(mut v, "submit_phone", "Send Code", t, true, AppMsg.SubmitPhone)
+                }
+                AuthState.WaitCode => {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SubmitCode)
+                    v.text("hint", "Enter the login code sent to your Telegram app or SMS.", sub_st)
+                    v.col("code_grp", ui.Box { w: .Fill, h: .Hug, gap: SPACE_XS }) { mut v =>
+                        v.text("code_lbl", "Verification code", label_st)
+                        v.field("code", "Verification code", s.code_input, field_spec) { move val =>
+                            AppMsg.SetCode(move val)
+                        }
+                    }
+                    primary_button(mut v, "submit_code", "Verify", t, true, AppMsg.SubmitCode)
+                }
+                AuthState.WaitPassword => {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SubmitPassword)
+                    v.text("hint", "This account is protected by two-step verification.", sub_st)
+                    v.col("pw_grp", ui.Box { w: .Fill, h: .Hug, gap: SPACE_XS }) { mut v =>
+                        v.text("pw_lbl", "2FA Password", label_st)
+                        v.field("password", "2FA Password", s.password_input, field_spec) { move val =>
+                            AppMsg.SetPassword(move val)
+                        }
+                    }
+                    primary_button(mut v, "submit_pw", "Unlock", t, true, AppMsg.SubmitPassword)
+                }
+                AuthState.Closed => {
+                    v.text("hint", "TDLib session is closed. Restart the app to sign in again.", sub_st)
+                }
+                AuthState.Error(err) => {
+                    alert_banner(mut v, err, true, t, AppMsg.DismissStatus)
+                }
+                AuthState.Ready => {}
+            }
+        }
+    }
+    }
+}
+
+priv fn draw_messenger(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    match t.platform {
+        .MacOs => v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, AppMsg.FocusSearch)
+        _ => v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, AppMsg.FocusSearch)
+    }
+    v.key(ui.KeyIn.Down, ui.Mods {}, AppMsg.SelectNextChat)
+    v.key(ui.KeyIn.Up, ui.Mods {}, AppMsg.SelectPrevChat)
+
+    if t.platform is .MacOs {
+        draw_tahoe_workspace(s, t, mut v)
+    } else {
+        v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_sidebar(s, t, mut v)
+            draw_chat_pane(s, t, mut v)
+            draw_optional_info_drawer(s, t, mut v)
+        }
+    }
+
+    draw_context_menu_overlay(s, t, mut v)
+}
+
+priv fn draw_tahoe_workspace(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    let p = t.colors
+    let ws_st = v.style(ui.Style {
+        bg: .Some(p.window_bg)
+    })
+
+    v.row("workspace", ui.Box {
+        style: ws_st
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets.all(8.0)
+        gap: 8.0
+    }) { mut v =>
+        // Zone 1: Far-left 82pt floating Liquid Glass folder rail
+        let f_ids: Vec<i64> = [0]
+        let f_names: Vec<str> = ["All Chats"]
+        let f_unreads: Vec<i64> = [0]
+        for i in 0..s.rich.folders.len() {
+            let f = s.rich.folders[i].clone()
+            f_ids.push(f.id)
+            f_names.push(f.title)
+            f_unreads.push(folder_unread_count(s.chats, s.rich, f.id))
+        }
+        let active_rail_id = if s.rich.viewing_archive { -999 } else { s.rich.active_folder_id }
+        tahoe_folder_rail(
+            mut v,
+            f_ids,
+            f_names,
+            f_unreads,
+            active_rail_id,
+            t,
+            |fid| AppMsg.SelectFolder(fid),
+            AppMsg.StatusNotice("Manage folders in Telegram Settings"),
+        )
+
+        // Zone 2: Middle 292pt floating rounded-18pt Chat List Card
+        draw_tahoe_chat_card(s, t, mut v)
+
+        // Zone 3: Right Chat Pane
+        draw_tahoe_chat_pane(s, t, mut v)
+
+        draw_optional_info_drawer(s, t, mut v)
+    }
+}
+
+priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    let p = t.colors
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        border_w: HAIRLINE
+        border: .Some(p.border)
+        corners: ui.CornerShape.Squircle
+        radius: t.card_outer_radius
+        clip_children: true
+    })
+    let theme_symbol = if s.dark_mode { "sun.max" } else { "moon.fill" }
+    let accent_blue = if t.dark { ui.Color.from_rgb(0x3898ffu32, 1.0) } else { p.accent }
+
+    v.col("tahoe_chat_card", ui.Box {
+        style: card_st
+        w: .Fixed { pt: t.sidebar_w }
+        h: .Fill
+    }) { mut v =>
+        // Header: centered bold "Chats" + right blue SF Symbol buttons
+        v.row("card_header", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: 42.0 }
+            pad: ui.Insets.xy(10.0, 4.0)
+            align: .Center
+        }) { mut v =>
+            // Left spacer balancing the right action buttons so title stays optically centered
+            v.row("hdr_left_pad", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug }) { mut _v => }
+
+            let heading = if s.rich.viewing_archive { "Archived" } else { "Chats" }
+            let title_st = v.style(ui.Style {
+                color: .Some(p.text_primary)
+                font: ui.Font.aligned(15.0, ui.FACE_BOLD, .Center)
+                text_trim: .Cap
+            })
+            v.text_box("card_title", heading, .Fill, .Fixed { pt: 19.0 }, title_st)
+
+            v.row("hdr_actions", ui.Box {
+                w: .Fixed { pt: 64.0 }
+                h: .Hug
+                gap: 2.0
+                justify: .End
+                align: .Center
+            }) { mut v =>
+                tahoe_hdr_action_btn(mut v, "theme_toggle", theme_symbol, "Toggle Theme", accent_blue, t, AppMsg.ToggleTheme)
+                tahoe_hdr_action_btn(mut v, "refresh", "arrow.clockwise", "Sync Chats", accent_blue, t, AppMsg.RefreshChats)
+            }
+        }
+
+        // Centered-icon capsule Search bar
+        v.row("search_wrap", ui.Box {
+            w: .Fill
+            h: .Hug
+            pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 8.0 }
+        }) { mut v =>
+            let search_bg = if t.dark {
+                ui.Color.srgb(255u8, 255u8, 255u8, 0.05)
+            } else {
+                ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+            }
+            let search_border = if t.dark {
+                ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+            } else {
+                ui.Color.srgb(0u8, 0u8, 0u8, 0.09)
+            }
+            let bar_st = v.style(ui.Style {
+                bg: .Some(search_bg)
+                border_w: HAIRLINE
+                border: .Some(search_border)
+                corners: ui.CornerShape.Capsule
+                pad: ui.Insets { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0 }
+            })
+            v.row("search_box", ui.Box {
+                style: bar_st
+                w: .Fill
+                h: .Fixed { pt: 30.0 }
+                gap: 6.0
+                align: .Center
+                justify: .Center
+            }) { mut v =>
+                let ico_st = v.style(ui.Style { color: .Some(p.text_muted) })
+                v.icon_styled("search_ico", "magnifyingglass", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec {
+                    kind: ui.IconKind.Symbol
+                    weight: 0u8
+                    pt_size: 12.5
+                    tint: ui.IconTint.StyleInk
+                }, ico_st)
+                let search_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    color: .Some(p.text_primary)
+                    font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                    pad: ui.Insets.xy(2.0, 4.0)
+                })
+                let search_spec = ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 26.0 }
+                    style: search_st
+                }
+                v.field(SEARCH_FIELD_KEY, "Search (⌘K)", s.search_query, search_spec) { move q =>
+                    AppMsg.SetSearch(move q)
+                }
+            }
+        }
+
+        // Archived Chats row
+        v.row("archived_wrap", ui.Box {
+            w: .Fill
+            h: .Hug
+            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 6.0 }
+        }) { mut v =>
+            tahoe_archived_row(
+                mut v,
+                archived_chat_count(s.chats),
+                s.rich.viewing_archive,
+                t,
+                AppMsg.ToggleArchiveView,
+            )
+        }
+
+        // Scrollable chat list with floating Liquid Glass bottom nav pill
+        let chats = filtered_chats(s)
+        let chat_list_st = v.style(ui.Style {
+            overscroll: ui.Overscroll.Stretch
+            scroll_fade_top: 12u8
+        })
+        let passthrough_st = v.style(ui.Style {
+            blocks_input: false
+        })
+
+        v.stack("chat_list_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("chat_list", ui.Box {
+                style: chat_list_st
+                w: .Fill
+                h: .Fill
+                pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 66.0 }
+                gap: 1.0
+            }) { mut v =>
+                if chats.is_empty() {
+                    let empty_st = v.style(ui.Style {
+                        color: .Some(p.text_muted)
+                        font: ui.Font.sized(t.font_body, ui.FACE_REGULAR)
+                    })
+                    v.row("no_chats", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        pad: ui.Insets.all(SPACE_LG)
+                        justify: .Center
+                    }) { mut v =>
+                        let msg = if s.rich.viewing_archive {
+                            "No archived chats"
+                        } else if s.search_query.trim().is_empty() {
+                            "No chats loaded yet"
+                        } else {
+                            "No matching chats"
+                        }
+                        v.text("empty_lbl", msg, empty_st)
+                    }
+                } else {
+                    for i in 0..chats.len() {
+                        let chat = chats[i].clone()
+                        let cid = chat.id
+                        let is_selected = s.selected_chat_id == .Some(cid)
+                        let last_date = if chat.last_date > 0 { chat.last_date } else { chat_last_date(s, cid) }
+                        let time_label = if last_date > 0 && s.now_unix > 0 {
+                            format_smart_chat_time(last_date + s.tz_offset_secs, s.now_unix + s.tz_offset_secs)
+                        } else {
+                            ""
+                        }
+                        let typing_label = match s.rich.typing_by_chat.lookup(cid) {
+                            .Some(lbl) => lbl
+                            .None => ""
+                        }
+                        let is_read_last = chat.last_message_is_outgoing && (
+                            (chat.last_message_id > 0 && chat.last_read_outbox_id >= chat.last_message_id)
+                            || is_outgoing_message_read(s.rich, cid, chat.last_message_id)
+                        )
+                        let sender_prefix = if !chat.last_message_is_outgoing && chat.last_message_sender_id != 0 && chat.last_message_sender_id != cid {
+                            match s.users_by_id.lookup(chat.last_message_sender_id) {
+                                .Some(name) => if name == chat.title { "" } else { name }
+                                .None => ""
+                            }
+                        } else {
+                            ""
+                        }
+                        let row_meta = TahoeChatRowMeta {
+                            last_date
+                            time_label
+                            avatar_raw_id: chat_avatar_raw_id(s, chat)
+                            selected: is_selected
+                            is_pinned: chat.is_pinned || is_chat_pinned(s.rich, cid)
+                            is_muted: chat.is_muted || is_chat_muted(s.rich, cid)
+                            is_outgoing_last: chat.last_message_is_outgoing
+                            is_read_last
+                            sender_prefix
+                            typing_label
+                        }
+                        v.row("cr_wrap_${cid}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.on_right_click(AppMsg.OpenChatMenu(cid))
+                            tahoe_chat_row(mut v, chat, row_meta, t, AppMsg.SelectChat(cid))
+                        }
+                    }
+                }
+            }
+
+            // Floating Liquid Glass 4-tab bottom nav pill (blocks_input: false on wrapper so chat_list scrolls freely!)
+            v.col("nav_float", ui.Box {
+                style: passthrough_st
+                w: .Fill
+                h: .Fill
+                justify: .End
+                align: .Center
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 }
+            }) { mut v =>
+                tahoe_bottom_nav_pill(mut v, s.rich.active_nav_tab, t) { tab =>
+                    AppMsg.SelectNavTab(tab)
+                }
+            }
+        }
+    }
+}
+
+priv fn tahoe_hdr_action_btn(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    symbol: str,
+    label: str,
+    ink: ui.Color,
+    t: DesignTokens,
+    move msg: AppMsg,
+) {
+    let hover = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.08) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.06) }
+    let pressed = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.14) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.10) }
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        corners: ui.CornerShape.Squircle
+        radius: 8.0
+        animate: true
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+    v.row(key, ui.Box {
+        style: st
+        w: .Fixed { pt: 28.0 }
+        h: .Fixed { pt: 28.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        let ico_st = v.style(ui.Style { color: .Some(ink) })
+        v.icon_styled("ico", symbol, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {
+            kind: ui.IconKind.Symbol
+            weight: 1u8
+            pt_size: 15.0
+            tint: ui.IconTint.StyleInk
+        }, ico_st)
+    }
+}
+
+priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    let p = t.colors
+    let pane_st = v.style(ui.Style { bg: .Some(p.canvas) })
+    let passthrough_st = v.style(ui.Style { blocks_input: false })
+
+    v.col("chat_pane", ui.Box { style: pane_st, w: .Fill, h: .Fill }) { mut v =>
+        let active_chat = find_selected_chat(s)
+        match active_chat {
+            .None => {
+                draw_empty_chat_pane(s, t, mut v)
+            }
+            .Some(chat) => {
+                let msgs = selected_messages(s)
+                let loading_hist = is_history_loading(s, chat.id)
+                let header_sub = chat_subtitle(s.rich, chat, msgs.len(), loading_hist)
+                let is_typing = s.rich.typing_by_chat.contains(chat.id)
+                let pinned_opt = pinned_message_for(s.rich, chat.id)
+                let has_pinned = pinned_opt is .Some(_)
+
+                let top_inset: f32 = if has_pinned { 102.0 } else { 58.0 }
+                let bottom_inset: f32 = match s.rich.composer_mode {
+                    ComposerMode.Normal => 62.0
+                    _ => 108.0
+                }
+                let msg_list_st = v.style(ui.Style {
+                    overscroll: ui.Overscroll.Stretch
+                    scroll_fade_top: 14u8
+                })
+
+                v.stack("pane_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    // Layer 0: Full-height scrollable message list (scrolls cleanly behind floating glass pills!)
+                    v.scroll("msg_list_${chat.id}", ui.Box {
+                        style: msg_list_st
+                        w: .Fill
+                        h: .Fill
+                        pad: ui.Insets { left: 0.0, top: top_inset, right: 0.0, bottom: bottom_inset }
+                    }) { mut v =>
+                        if !is_history_exhausted(s, chat.id) && !msgs.is_empty() {
+                            draw_load_older_pill(mut v, loading_hist, t)
+                        }
+
+                        let active_msgs = if s.rich.chat_search_open && !s.rich.chat_search_query.trim().is_empty() {
+                            s.rich.chat_search_results.clone()
+                        } else {
+                            msgs.clone()
+                        }
+
+                        if active_msgs.is_empty() {
+                            draw_empty_messages(s, t, mut v)
+                        } else {
+                            let is_group_chat = chat_has_group_senders(s, chat, active_msgs)
+                            for i in 0..active_msgs.len() {
+                                let cur = active_msgs[i].clone()
+                                let cur_day = cur.date / 86400
+                                let show_date = if cur.date <= 0 {
+                                    false
+                                } else if i == 0 {
+                                    true
+                                } else {
+                                    (active_msgs[i - 1].date / 86400) != cur_day
+                                }
+                                if show_date {
+                                    date_separator_pill(mut v, "day_${cur_day}_${cur.id}", cur.date, t)
+                                }
+
+                                let resolved_sender = resolve_sender_name(s, cur)
+                                let display_sender = if resolved_sender == chat.title { "" } else { resolved_sender.clone() }
+                                let grouped_prev = if i > 0 && !show_date {
+                                    let prev = active_msgs[i - 1]
+                                    let prev_sender = resolve_sender_name(s, prev)
+                                    prev.is_outgoing == cur.is_outgoing && prev_sender == resolved_sender
+                                } else {
+                                    false
+                                }
+                                let is_last_in_group = if i + 1 < active_msgs.len() {
+                                    let next = active_msgs[i + 1]
+                                    let next_day = next.date / 86400
+                                    let next_sender = resolve_sender_name(s, next)
+                                    !(next.is_outgoing == cur.is_outgoing && next_sender == resolved_sender && (next.date <= 0 || next_day == cur_day))
+                                } else {
+                                    true
+                                }
+
+                                let reply_snippet = match find_reply_preview(s.rich, msgs, cur.id) {
+                                    .Some(sn) => sn
+                                    .None => ""
+                                }
+                                let reply_sender = if !reply_snippet.is_empty() {
+                                    find_reply_sender(s, msgs, cur.id)
+                                } else {
+                                    ""
+                                }
+                                let reply_seed = if !reply_snippet.is_empty() {
+                                    find_reply_seed(s, msgs, cur.id)
+                                } else {
+                                    cur.id
+                                }
+
+                                let has_media = false
+                                let media_w: i64 = 0
+                                let media_h: i64 = 0
+                                let media_kind = ""
+                                let media_file_name = ""
+                                match s.rich.media_by_msg.get_view(cur.id) {
+                                    .Some(m) => {
+                                        has_media = true
+                                        media_w = m.width
+                                        media_h = m.height
+                                        media_kind = m.kind.clone()
+                                        media_file_name = m.file_name.clone()
+                                    }
+                                    .None => {}
+                                }
+
+                                let bubble_meta = TahoeBubbleMeta {
+                                    grouped_with_prev: grouped_prev
+                                    is_last_in_group
+                                    show_avatar_column: is_group_chat
+                                    sender_avatar_raw_id: user_avatar_raw_id(s, cur.sender_user_id)
+                                    is_read: cur.is_outgoing && is_outgoing_message_read(s.rich, chat.id, cur.id)
+                                    time_label: ""
+                                    reply_sender
+                                    reply_snippet
+                                    quote_accent: sender_quote_accent(reply_seed, t.dark)
+                                    quote_bg: sender_quote_bg(reply_seed, t.dark)
+                                    has_media
+                                    media_raw_id: message_media_raw_id(s.rich, cur.id)
+                                    media_w
+                                    media_h
+                                    media_kind
+                                    media_file_name
+                                }
+                                let display_msg = Message {
+                                    id: cur.id,
+                                    chat_id: cur.chat_id,
+                                    sender_name: display_sender,
+                                    is_outgoing: cur.is_outgoing,
+                                    text: cur.text.clone(),
+                                    date: if cur.date > 0 { cur.date + s.tz_offset_secs } else { 0 },
+                                    sender_user_id: cur.sender_user_id,
+                                }
+                                v.row("mb_wrap_${cur.id}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                    v.on_right_click(AppMsg.OpenMessageMenu { chat_id: chat.id, message_id: cur.id })
+                                    tahoe_message_bubble(mut v, display_msg, bubble_meta, t, AppMsg.ToggleActiveMessage(cur.id))
+                                }
+
+                                draw_message_reactions_row(s, chat.id, cur, t, mut v)
+                            }
+                        }
+                    }
+
+                    // Layer 1: Floating top Liquid Glass header + optional pinned banner + search bar
+                    v.col("top_chrome", ui.Box {
+                        style: passthrough_st
+                        w: .Fill
+                        h: .Hug
+                        pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 0.0 }
+                        gap: 6.0
+                    }) { mut v =>
+                        tahoe_floating_header(
+                            mut v,
+                            chat.id,
+                            chat.title,
+                            header_sub,
+                            is_typing,
+                            chat_avatar_raw_id(s, chat),
+                            t,
+                            AppMsg.ToggleChatSearch,
+                            AppMsg.ToggleInfoDrawer,
+                        )
+                        match move pinned_opt {
+                            .Some(pin) => {
+                                tahoe_pinned_banner(
+                                    mut v,
+                                    pin.text,
+                                    t,
+                                    AppMsg.JumpToPinned,
+                                    AppMsg.JumpToPinned,
+                                )
+                            }
+                            .None => {}
+                        }
+                        if s.rich.chat_search_open {
+                            chat_search_bar(
+                                mut v,
+                                s.rich.chat_search_query,
+                                s.rich.chat_search_results.len(),
+                                t,
+                                |move q| AppMsg.SetChatSearchQuery(move q),
+                                AppMsg.ToggleChatSearch,
+                            )
+                        }
+                        if !s.status_banner.is_empty() {
+                            alert_banner(mut v, s.status_banner, false, t, AppMsg.DismissStatus)
+                        }
+                    }
+
+                    // Layer 2: Floating bottom Liquid Glass composer (+ optional reply/edit bar)
+                    v.col("bottom_chrome", ui.Box {
+                        style: passthrough_st
+                        w: .Fill
+                        h: .Fill
+                        justify: .End
+                        pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 2.0 }
+                        gap: 6.0
+                    }) { mut v =>
+                        match s.rich.composer_mode {
+                            ComposerMode.Normal => {}
+                            ComposerMode.Replying { sender, snippet, .. } => {
+                                composer_mode_bar(mut v, "Reply to ${sender}", snippet, t, AppMsg.CancelComposerMode)
+                            }
+                            ComposerMode.Editing { original_text, .. } => {
+                                composer_mode_bar(mut v, "Editing message", original_text, t, AppMsg.CancelComposerMode)
+                            }
+                        }
+                        v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SendMessage)
+                        tahoe_floating_composer(
+                            mut v,
+                            s.composer_text,
+                            t,
+                            |move text| AppMsg.SetComposer(move text),
+                            AppMsg.StatusNotice("Attachments coming soon"),
+                            AppMsg.StatusNotice("Emoji picker coming soon"),
+                            AppMsg.SendMessage,
+                            AppMsg.StatusNotice("Voice notes coming soon"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_sidebar(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    let p = t.colors
+    let sidebar_st = v.style(ui.Style { bg: .Some(p.sidebar) })
+    let border_st = v.style(ui.Style { bg: .Some(p.border) })
+    let theme_label = if s.dark_mode { "Light" } else { "Dark" }
+
+    v.row("sidebar_wrap", ui.Box { w: .Fixed { pt: t.sidebar_w }, h: .Fill }) { mut v =>
+        v.col("sidebar", ui.Box { style: sidebar_st, w: .Fill, h: .Fill }) { mut v =>
+            v.row("sb_header", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: t.header_h }
+                pad: ui.Insets.xy(SPACE_MD, SPACE_SM)
+                gap: SPACE_XS
+                align: .Center
+            }) { mut v =>
+                let title_st = v.style(ui.Style {
+                    color: .Some(p.text_primary)
+                    font: ui.Font.sized(t.font_headline + 2.0, ui.FACE_BOLD)
+                })
+                let heading = if s.rich.viewing_archive { "Archived" } else { "Chats" }
+                v.text_box("sb_title", heading, .Fill, .Hug, title_st)
+                icon_toggle_button(mut v, "theme_toggle", theme_label, false, t, AppMsg.ToggleTheme)
+                ghost_button(mut v, "refresh", "Sync", t, AppMsg.RefreshChats)
+            }
+
+            // Search input
+            v.row("search_wrap", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets { left: SPACE_MD, top: 2.0, right: SPACE_MD, bottom: SPACE_SM }
+            }) { mut v =>
+                let search_st = v.style(ui.Style {
+                    bg: .Some(p.surface_elevated)
+                    border_w: HAIRLINE
+                    border: .Some(p.border)
+                    color: .Some(p.text_primary)
+                    font: ui.Font.sized(t.font_body - 0.5, ui.FACE_REGULAR)
+                    corners: ui.CornerShape.Rounded
+                    radius: t.search_radius
+                    pad: ui.Insets.xy(SPACE_MD, 6.0)
+                })
+                let search_spec = ui.FieldSpec {
+                    w: .Fill
+                    h: .Fixed { pt: 34.0 }
+                    style: search_st
+                }
+                let hint = "Search (${t.shortcut_label})"
+                v.field(SEARCH_FIELD_KEY, hint, s.search_query, search_spec) { move q =>
+                    AppMsg.SetSearch(move q)
+                }
+            }
+
+            // Folder tabs bar
+            let tabs = folder_tabs(s.rich)
+            let tab_ids: Vec<i64> = []
+            let tab_labels: Vec<str> = []
+            for i in 0..tabs.len() {
+                tab_ids.push(tabs[i].id)
+                tab_labels.push(tabs[i].title.clone())
+            }
+            folder_tabs_bar(mut v, tab_ids, tab_labels, s.rich.active_folder_id, t) { fid =>
+                AppMsg.SelectFolder(fid)
+            }
+
+            // Scrollable chat list
+            let chats = filtered_chats(s)
+            let chat_list_st = v.style(ui.Style {
+                overscroll: ui.Overscroll.Stretch
+                scroll_fade_top: 18u8
+            })
+            v.scroll("chat_list", ui.Box {
+                style: chat_list_st
+                w: .Fill
+                h: .Fill
+                pad: ui.Insets.xy(SPACE_SM, SPACE_XS)
+                gap: 2.0
+            }) { mut v =>
+                if chats.is_empty() {
+                    let empty_st = v.style(ui.Style {
+                        color: .Some(p.text_muted)
+                        font: ui.Font.sized(t.font_body, ui.FACE_REGULAR)
+                    })
+                    v.row("no_chats", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        pad: ui.Insets.all(SPACE_LG)
+                        justify: .Center
+                    }) { mut v =>
+                        let msg = if s.search_query.trim().is_empty() {
+                            "No chats loaded yet"
+                        } else {
+                            "No matching chats"
+                        }
+                        v.text("empty_lbl", msg, empty_st)
+                    }
+                } else {
+                    for i in 0..chats.len() {
+                        let chat = chats[i].clone()
+                        let cid = chat.id
+                        let is_selected = s.selected_chat_id == .Some(cid)
+                        let last_date = if chat.last_date > 0 { chat.last_date } else { chat_last_date(s, cid) }
+                        let typing_label = match s.rich.typing_by_chat.lookup(cid) {
+                            .Some(lbl) => lbl
+                            .None => ""
+                        }
+                        let row_meta = ChatRowMeta {
+                            last_date
+                            avatar_raw_id: chat_avatar_raw_id(s, chat)
+                            selected: is_selected
+                            is_pinned: chat.is_pinned || is_chat_pinned(s.rich, cid)
+                            is_muted: chat.is_muted || is_chat_muted(s.rich, cid)
+                            typing_label
+                        }
+                        v.row("cr_wrap_${cid}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                            v.on_right_click(AppMsg.OpenChatMenu(cid))
+                            chat_row(mut v, chat, row_meta, t, AppMsg.SelectChat(cid))
+                        }
+                    }
+                }
+            }
+
+            v.rect("sb_footer_div", ui.Box { style: border_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
+            v.row("sb_footer", ui.Box {
+                w: .Fill
+                h: .Hug
+                pad: ui.Insets.xy(SPACE_MD, SPACE_SM)
+                justify: .SpaceBetween
+                align: .Center
+            }) { mut v =>
+                let status_st = v.style(ui.Style {
+                    color: .Some(p.text_muted)
+                    font: ui.Font.sized(t.font_meta, ui.FACE_REGULAR)
+                })
+                v.text("conn_label", platform_status_label(t.platform), status_st)
+                ghost_button(mut v, "logout", "Log out", t, AppMsg.LogOut)
+            }
+        }
+
+        v.rect("sidebar_div", ui.Box { style: border_st, w: .Fixed { pt: HAIRLINE }, h: .Fill })
+    }
+}
+
+priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    let p = t.colors
+    let pane_st = v.style(ui.Style { bg: .Some(p.canvas) })
+    let surface_st = v.style(ui.Style { bg: .Some(p.surface) })
+    let border_st = v.style(ui.Style { bg: .Some(p.border) })
+
+    v.col("chat_pane", ui.Box { style: pane_st, w: .Fill, h: .Fill }) { mut v =>
+        let active_chat = find_selected_chat(s)
+        match active_chat {
+            .None => {
+                draw_empty_chat_pane(s, t, mut v)
+            }
+            .Some(chat) => {
+                let msgs = selected_messages(s)
+                let loading_hist = is_history_loading(s, chat.id)
+                let header_sub = chat_subtitle(s.rich, chat, msgs.len(), loading_hist)
+                let sub_is_live = s.rich.typing_by_chat.contains(chat.id) || header_sub == "online"
+
+                v.row("chat_header", ui.Box {
+                    style: surface_st
+                    w: .Fill
+                    h: .Fixed { pt: t.header_h }
+                    pad: ui.Insets.xy(SPACE_LG, SPACE_SM)
+                    gap: SPACE_MD
+                    align: .Center
+                }) { mut v =>
+                    let hdr_avatar_raw_id = chat_avatar_raw_id(s, chat)
+                    avatar(mut v, "hdr_av", chat.id, chat.title, hdr_avatar_raw_id, t.avatar_header, t.dark)
+                    v.col("hdr_info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        let name_st = v.style(ui.Style {
+                            color: .Some(p.text_primary)
+                            font: ui.Font.sized(t.font_headline + 1.0, ui.FACE_SEMIBOLD)
+                        })
+                        v.text("hdr_title", chat.title, name_st)
+                        let sub_st = v.style(ui.Style {
+                            color: .Some(if sub_is_live { p.accent } else { p.text_muted })
+                            font: ui.Font.sized(t.font_meta, if sub_is_live { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+                        })
+                        v.text("hdr_sub", header_sub, sub_st)
+                    }
+                    icon_toggle_button(mut v, "hdr_search", "Search", s.rich.chat_search_open, t, AppMsg.ToggleChatSearch)
+                    icon_toggle_button(mut v, "hdr_info", "Info", s.rich.info_drawer_open, t, AppMsg.ToggleInfoDrawer)
+                }
+                v.rect("hdr_div", ui.Box { style: border_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
+
+                match pinned_message_for(s.rich, chat.id) {
+                    .Some(pin) => {
+                        v.row("pin_wrap", ui.Box {
+                            style: surface_st
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets.xy(SPACE_LG, SPACE_XS)
+                        }) { mut v =>
+                            tahoe_pinned_banner(mut v, pin.text, t, AppMsg.JumpToPinned, AppMsg.JumpToPinned)
+                        }
+                        v.rect("pin_div", ui.Box { style: border_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
+                    }
+                    .None => {}
+                }
+
+                if s.rich.chat_search_open {
+                    chat_search_bar(
+                        mut v,
+                        s.rich.chat_search_query,
+                        s.rich.chat_search_results.len(),
+                        t,
+                        |move q| AppMsg.SetChatSearchQuery(move q),
+                        AppMsg.ToggleChatSearch,
+                    )
+                }
+
+                if !s.status_banner.is_empty() {
+                    v.row("banner_wrap", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        pad: ui.Insets.xy(SPACE_LG, SPACE_SM)
+                    }) { mut v =>
+                        alert_banner(mut v, s.status_banner, true, t, AppMsg.DismissStatus)
+                    }
+                }
+
+                let msg_list_st = v.style(ui.Style {
+                    overscroll: ui.Overscroll.Stretch
+                    scroll_fade_top: 18u8
+                })
+                v.scroll("msg_list_${chat.id}", ui.Box {
+                    style: msg_list_st
+                    w: .Fill
+                    h: .Fill
+                    pad: ui.Insets { left: 0.0, top: SPACE_LG, right: 0.0, bottom: SPACE_MD }
+                }) { mut v =>
+                    if !is_history_exhausted(s, chat.id) {
+                        draw_load_older_pill(mut v, loading_hist, t)
+                    }
+
+                    let active_msgs = if s.rich.chat_search_open && !s.rich.chat_search_query.trim().is_empty() {
+                        s.rich.chat_search_results.clone()
+                    } else {
+                        msgs.clone()
+                    }
+                    if active_msgs.is_empty() {
+                        draw_empty_messages(s, t, mut v)
+                    } else {
+                        for i in 0..active_msgs.len() {
+                            let cur = active_msgs[i].clone()
+                            let cur_day = cur.date / 86400
+                            let show_date = if cur.date <= 0 {
+                                false
+                            } else if i == 0 {
+                                true
+                            } else {
+                                (active_msgs[i - 1].date / 86400) != cur_day
+                            }
+                            if show_date {
+                                date_separator_pill(mut v, "day_${cur_day}_${cur.id}", cur.date, t)
+                            }
+                            let resolved_sender = resolve_sender_name(s, cur)
+                            let display_sender = if resolved_sender == chat.title { "" } else { resolved_sender.clone() }
+                            let grouped = if i > 0 && !show_date {
+                                let prev = active_msgs[i - 1]
+                                let prev_sender = resolve_sender_name(s, prev)
+                                prev.is_outgoing == cur.is_outgoing && prev_sender == resolved_sender
+                            } else {
+                                false
+                            }
+                            let reply_snippet = match find_reply_preview(s.rich, msgs, cur.id) {
+                                .Some(sn) => sn
+                                .None => ""
+                            }
+                            let reply_sender = if !reply_snippet.is_empty() {
+                                find_reply_sender(s, msgs, cur.id)
+                            } else {
+                                ""
+                            }
+                            let has_media = false
+                            let media_w: i64 = 0
+                            let media_h: i64 = 0
+                            let media_kind = ""
+                            let media_file_name = ""
+                            match s.rich.media_by_msg.get_view(cur.id) {
+                                .Some(m) => {
+                                    has_media = true
+                                    media_w = m.width
+                                    media_h = m.height
+                                    media_kind = m.kind.clone()
+                                    media_file_name = m.file_name.clone()
+                                }
+                                .None => {}
+                            }
+                            let bubble_meta = BubbleMeta {
+                                grouped_with_prev: grouped
+                                is_read: cur.is_outgoing && is_outgoing_message_read(s.rich, chat.id, cur.id)
+                                reply_sender
+                                reply_snippet
+                                has_media
+                                media_raw_id: message_media_raw_id(s.rich, cur.id)
+                                media_w
+                                media_h
+                                media_kind
+                                media_file_name
+                            }
+                            let display_msg = Message {
+                                id: cur.id,
+                                chat_id: cur.chat_id,
+                                sender_name: display_sender,
+                                is_outgoing: cur.is_outgoing,
+                                text: cur.text.clone(),
+                                date: cur.date,
+                                sender_user_id: cur.sender_user_id,
+                            }
+                            v.row("mb_wrap_${cur.id}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                                v.on_right_click(AppMsg.OpenMessageMenu { chat_id: chat.id, message_id: cur.id })
+                                message_bubble(mut v, display_msg, bubble_meta, t, AppMsg.ToggleActiveMessage(cur.id))
+                            }
+
+                            if s.rich.hovered_or_active_msg_id == cur.id {
+                                let act_justify: ui.Justify = if cur.is_outgoing { .End } else { .Start }
+                                v.row("act_wrap_${cur.id}", ui.Box {
+                                    w: .Fill
+                                    h: .Hug
+                                    pad: ui.Insets { left: SPACE_LG, top: 2.0, right: SPACE_LG, bottom: 2.0 }
+                                    justify: act_justify
+                                }) { mut v =>
+                                    let reply_sn = if cur.text.trim().is_empty() { "[Media]" } else { cur.text.clone() }
+                                    message_action_bar(
+                                        mut v,
+                                        "act_${cur.id}",
+                                        cur.is_outgoing,
+                                        t,
+                                        AppMsg.StartReply {
+                                            message_id: cur.id,
+                                            sender: resolved_sender.clone(),
+                                            snippet: reply_sn,
+                                        },
+                                        AppMsg.StartEdit {
+                                            message_id: cur.id,
+                                            original_text: cur.text.clone(),
+                                        },
+                                        AppMsg.ToggleReaction {
+                                            chat_id: chat.id,
+                                            message_id: cur.id,
+                                            emoji: "👍",
+                                        },
+                                        AppMsg.ToggleReaction {
+                                            chat_id: chat.id,
+                                            message_id: cur.id,
+                                            emoji: "❤️",
+                                        },
+                                        AppMsg.DeleteMessage {
+                                            chat_id: chat.id,
+                                            message_id: cur.id,
+                                        },
+                                    )
+                                }
+                            }
+
+                            draw_message_reactions_row(s, chat.id, cur, t, mut v)
+                        }
+                    }
+                }
+
+                match s.rich.composer_mode {
+                    ComposerMode.Normal => {}
+                    ComposerMode.Replying { sender, snippet, .. } => {
+                        v.row("comp_mode_wrap", ui.Box {
+                            style: surface_st
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets { left: SPACE_LG, top: SPACE_XS, right: SPACE_LG, bottom: 0.0 }
+                        }) { mut v =>
+                            composer_mode_bar(mut v, "Reply to ${sender}", snippet, t, AppMsg.CancelComposerMode)
+                        }
+                    }
+                    ComposerMode.Editing { original_text, .. } => {
+                        v.row("comp_mode_wrap", ui.Box {
+                            style: surface_st
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets { left: SPACE_LG, top: SPACE_XS, right: SPACE_LG, bottom: 0.0 }
+                        }) { mut v =>
+                            composer_mode_bar(mut v, "Editing message", original_text, t, AppMsg.CancelComposerMode)
+                        }
+                    }
+                }
+
+                v.rect("composer_div", ui.Box { style: border_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
+                v.row("composer", ui.Box {
+                    style: surface_st
+                    w: .Fill
+                    h: .Hug
+                    min_h: 54.0
+                    pad: ui.Insets.xy(SPACE_LG, SPACE_SM)
+                    gap: SPACE_SM
+                    align: .Center
+                }) { mut v =>
+                    let comp_st = v.style(ui.Style {
+                        bg: .Some(p.surface_elevated)
+                        border_w: HAIRLINE
+                        border: .Some(p.border)
+                        color: .Some(p.text_primary)
+                        font: ui.Font.sized(t.font_body, ui.FACE_REGULAR)
+                        corners: ui.CornerShape.Rounded
+                        radius: t.composer_radius
+                        pad: ui.Insets.xy(SPACE_MD, SPACE_SM)
+                    })
+                    let comp_spec = ui.FieldSpec {
+                        w: .Fill
+                        h: .Fixed { pt: 36.0 }
+                        style: comp_st
+                    }
+                    v.field(COMPOSER_FIELD_KEY, "Write a message...", s.composer_text, comp_spec) { move text =>
+                        AppMsg.SetComposer(move text)
+                    }
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SendMessage)
+                    primary_button(mut v, "send_btn", "Send", t, false, AppMsg.SendMessage)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_optional_info_drawer(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    if !s.rich.info_drawer_open {
+        return
+    }
+    if find_selected_chat(s) is .Some(chat) {
+        let msgs = selected_messages(s)
+        let sub = chat_subtitle(s.rich, chat, msgs.len(), is_history_loading(s, chat.id))
+        chat_info_drawer(
+            mut v,
+            chat.clone(),
+            chat_avatar_raw_id(s, chat),
+            sub,
+            ChatInfoFlags {
+                is_muted: chat.is_muted || is_chat_muted(s.rich, chat.id)
+                is_pinned: chat.is_pinned || is_chat_pinned(s.rich, chat.id)
+            },
+            msgs.len(),
+            t,
+            AppMsg.ToggleChatMute(chat.id),
+            AppMsg.ToggleChatPin(chat.id),
+            AppMsg.ToggleInfoDrawer,
+        )
+    }
+}
+
+priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    match s.rich.context_menu {
+        ContextMenuState.None => {}
+        ContextMenuState.MessageMenu { chat_id, message_id } => {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, AppMsg.CloseContextMenu)
+            let p = t.colors
+            let scrim_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.22))
+                overlay: true
+            })
+            let card_bg = if t.platform is .MacOs { p.glass_pill_bg } else { p.surface_elevated }
+            let menu_st = v.style(ui.Style {
+                bg: .Some(card_bg)
+                border_w: HAIRLINE
+                border: .Some(p.border_strong)
+                corners: ui.CornerShape.Squircle
+                radius: 14.0
+                pad: ui.Insets.all(6.0)
+                overlay: true
+                shadow_blur: 18.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.40
+                fade_enter: true
+                enter_dy: 4.0
+                transition: ui.Transition.Curve(motion.SWIFT.enter)
+            })
+            let msg_opt = find_message_by_id(s, chat_id, message_id)
+            v.col("ctx_scrim", ui.Box {
+                style: scrim_st
+                w: .Fill
+                h: .Fill
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                v.on_click(AppMsg.CloseContextMenu)
+                v.on_right_click(AppMsg.CloseContextMenu)
+
+                match move msg_opt {
+                    .None => {}
+                    .Some(msg) => {
+                        let sender = resolve_sender_name(s, msg)
+                        let snippet = if msg.text.trim().is_empty() { "[Media]" } else { msg.text.clone() }
+                        v.col("ctx_menu", ui.Box {
+                            style: menu_st
+                            w: .Fixed { pt: 228.0 }
+                            h: .Hug
+                            gap: 2.0
+                        }) { mut v =>
+                            // Quick reactions bar
+                            v.row("ctx_rx", ui.Box {
+                                w: .Fill
+                                h: .Hug
+                                pad: ui.Insets.xy(4.0, 4.0)
+                                gap: 4.0
+                                justify: .SpaceEvenly
+                                align: .Center
+                            }) { mut v =>
+                                ctx_rx_btn(mut v, "rx_up", "👍", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "👍" })
+                                ctx_rx_btn(mut v, "rx_heart", "❤️", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "❤️" })
+                                ctx_rx_btn(mut v, "rx_fire", "🔥", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "🔥" })
+                                ctx_rx_btn(mut v, "rx_joy", "😂", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "😂" })
+                            }
+                            ctx_menu_sep(mut v, "sep_top", t)
+                            ctx_menu_item(mut v, "mi_reply", "Reply", false, t, AppMsg.StartReply {
+                                message_id,
+                                sender,
+                                snippet,
+                            })
+                            ctx_menu_item(mut v, "mi_copy", "Copy Text", false, t, AppMsg.CopyMessageText(msg.text.clone()))
+                            if msg.is_outgoing {
+                                ctx_menu_item(mut v, "mi_edit", "Edit", false, t, AppMsg.StartEdit {
+                                    message_id,
+                                    original_text: msg.text.clone(),
+                                })
+                            }
+                            ctx_menu_item(mut v, "mi_pin", "Pin Message", false, t, AppMsg.PinMessage { chat_id, message_id })
+                            ctx_menu_sep(mut v, "sep_del", t)
+                            ctx_menu_item(mut v, "mi_del", "Delete", true, t, AppMsg.DeleteMessage { chat_id, message_id })
+                        }
+                    }
+                }
+            }
+        }
+        ContextMenuState.ChatMenu { chat_id } => {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, AppMsg.CloseContextMenu)
+            let p = t.colors
+            let scrim_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.22))
+                overlay: true
+            })
+            let card_bg = if t.platform is .MacOs { p.glass_pill_bg } else { p.surface_elevated }
+            let menu_st = v.style(ui.Style {
+                bg: .Some(card_bg)
+                border_w: HAIRLINE
+                border: .Some(p.border_strong)
+                corners: ui.CornerShape.Squircle
+                radius: 14.0
+                pad: ui.Insets.all(6.0)
+                overlay: true
+                shadow_blur: 18.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.40
+                fade_enter: true
+                enter_dy: 4.0
+                transition: ui.Transition.Curve(motion.SWIFT.enter)
+            })
+            let chat_opt = find_chat_by_id(s, chat_id)
+            v.col("ctx_scrim", ui.Box {
+                style: scrim_st
+                w: .Fill
+                h: .Fill
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                v.on_click(AppMsg.CloseContextMenu)
+                v.on_right_click(AppMsg.CloseContextMenu)
+
+                match move chat_opt {
+                    .None => {}
+                    .Some(chat) => {
+                        let pinned = chat.is_pinned || is_chat_pinned(s.rich, chat_id)
+                        let muted = chat.is_muted || is_chat_muted(s.rich, chat_id)
+                        v.col("ctx_menu", ui.Box {
+                            style: menu_st
+                            w: .Fixed { pt: 212.0 }
+                            h: .Hug
+                            gap: 2.0
+                        }) { mut v =>
+                            ctx_menu_item(mut v, "ci_pin", if pinned { "Unpin" } else { "Pin" }, false, t, AppMsg.ToggleChatPin(chat_id))
+                            ctx_menu_item(mut v, "ci_mute", if muted { "Unmute" } else { "Mute" }, false, t, AppMsg.ToggleChatMute(chat_id))
+                            ctx_menu_item(mut v, "ci_read", "Mark as Read", false, t, AppMsg.MarkChatRead(chat_id))
+                            ctx_menu_item(mut v, "ci_arch", if chat.is_archived { "Unarchive" } else { "Archive" }, false, t, AppMsg.ToggleChatArchive(chat_id))
+                            ctx_menu_sep(mut v, "sep_info", t)
+                            ctx_menu_item(mut v, "ci_info", "Chat Info", false, t, AppMsg.OpenChatInfoFor(chat_id))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ctx_rx_btn(mut v: ui.View<AppMsg>, key: str, emoji: str, t: DesignTokens, move msg: AppMsg) {
+    let hover = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.12) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.08) }
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(hover)
+        corners: ui.CornerShape.Circle
+        overlay: true
+    })
+    v.row(key, ui.Box {
+        style: st
+        w: .Fixed { pt: 36.0 }
+        h: .Fixed { pt: 32.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        let lbl_st = v.style(ui.Style {
+            color: .Some(t.colors.text_primary)
+            font: ui.Font.sized(16.0, ui.FACE_REGULAR)
+        })
+        v.text("e", emoji, lbl_st)
+    }
+}
+
+priv fn ctx_menu_item(
+    mut v: ui.View<AppMsg>,
+    key: str,
+    label: str,
+    danger: bool,
+    t: DesignTokens,
+    move msg: AppMsg,
+) {
+    let p = t.colors
+    let hover = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.10) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.06) }
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(hover)
+        corners: ui.CornerShape.Squircle
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 7.0)
+        overlay: true
+    })
+    v.row(key, ui.Box {
+        style: row_st
+        w: .Fill
+        h: .Hug
+        align: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        let ink = if danger { p.danger } else { p.text_primary }
+        let lbl_st = v.style(ui.Style {
+            color: .Some(ink)
+            font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        })
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+priv fn ctx_menu_sep(mut v: ui.View<AppMsg>, key: str, t: DesignTokens) {
+    let sep_st = v.style(ui.Style {
+        bg: .Some(t.colors.border)
+        overlay: true
+    })
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets.xy(8.0, 3.0)
+    }) { mut v =>
+        v.rect("line", ui.Box { style: sep_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
+    }
+}
+
+priv fn draw_empty_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    let p = t.colors
+    if !s.status_banner.is_empty() {
+        v.row("banner_wrap", ui.Box {
+            w: .Fill
+            h: .Hug
+            pad: ui.Insets.all(SPACE_MD)
+        }) { mut v =>
+            alert_banner(mut v, s.status_banner, true, t, AppMsg.DismissStatus)
+        }
+    }
+    v.col("empty_pane", ui.Box {
+        w: .Fill
+        h: .Fill
+        justify: .Center
+        align: .Center
+        gap: SPACE_SM
+    }) { mut v =>
+        let pill_st = v.style(ui.Style {
+            bg: .Some(p.surface_elevated)
+            border_w: HAIRLINE
+            border: .Some(p.border)
+            corners: ui.CornerShape.Capsule
+            pad: ui.Insets.xy(SPACE_LG, SPACE_SM)
+        })
+        v.row("empty_pill", ui.Box { style: pill_st, w: .Hug, h: .Hug }) { mut v =>
+            let lbl_st = v.style(ui.Style {
+                color: .Some(p.text_secondary)
+                font: ui.Font.sized(t.font_body, ui.FACE_MEDIUM)
+            })
+            v.text("empty_msg", "Select a chat to start messaging", lbl_st)
+        }
+    }
+}
+
+priv fn draw_load_older_pill(mut v: ui.View<AppMsg>, loading_hist: bool, t: DesignTokens) {
+    let p = t.colors
+    let pill_bg = if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.07)
+    }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pill_bg)
+        hover_bg: .Some(p.surface_hover)
+        pressed_bg: .Some(p.surface_pressed)
+        border_w: HAIRLINE
+        border: .Some(p.border)
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(SPACE_MD, 5.0)
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+    v.row("load_older_wrap", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: SPACE_SM }
+        justify: .Center
+    }) { mut v =>
+        v.row("load_older_btn", ui.Box {
+            style: pill_st
+            w: .Hug
+            h: .Hug
+            gap: 6.0
+            align: .Center
+        }) { mut v =>
+            v.on_click(AppMsg.LoadOlderMessages)
+            if t.platform is .MacOs {
+                let ico_st = v.style(ui.Style { color: .Some(p.text_primary) })
+                v.icon_styled("ico", "arrow.up.circle", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec {
+                    kind: ui.IconKind.Symbol
+                    weight: 1u8
+                    pt_size: 12.5
+                    tint: ui.IconTint.StyleInk
+                }, ico_st)
+            }
+            let lbl = if loading_hist { "Loading earlier messages..." } else { "Load earlier messages" }
+            let lbl_st = v.style(ui.Style {
+                color: .Some(p.text_primary)
+                font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_MEDIUM)
+            })
+            v.text("lbl", lbl, lbl_st)
+        }
+    }
+}
+
+priv fn draw_empty_messages(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    let empty_st = v.style(ui.Style {
+        color: .Some(t.colors.text_muted)
+        font: ui.Font.sized(t.font_body, ui.FACE_REGULAR)
+    })
+    v.row("no_msgs", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets.all(SPACE_XL)
+        justify: .Center
+    }) { mut v =>
+        let empty_lbl = if s.rich.chat_search_open && !s.rich.chat_search_query.trim().is_empty() {
+            "No matching messages"
+        } else {
+            "No messages yet"
+        }
+        v.text("empty_msgs", empty_lbl, empty_st)
+    }
+}
+
+priv fn draw_message_reactions_row(
+    s: AppState,
+    chat_id: i64,
+    cur: Message,
+    t: DesignTokens,
+    mut v: ui.View<AppMsg>,
+) {
+    let rx = message_reactions(s.rich, cur.id)
+    if rx.is_empty() {
+        return
+    }
+    let rx_emojis: Vec<str> = []
+    let rx_counts: Vec<i64> = []
+    let rx_chosens: Vec<bool> = []
+    for ri in 0..rx.len() {
+        rx_emojis.push(rx[ri].emoji.clone())
+        rx_counts.push(rx[ri].count)
+        rx_chosens.push(rx[ri].chosen)
+    }
+    let mid_cap = cur.id
+    v.row("rx_wrap_${cur.id}", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: SPACE_LG, top: 2.0, right: SPACE_LG, bottom: 2.0 }
+    }) { mut v =>
+        reaction_row(mut v, "rx_${cur.id}", rx_emojis, rx_counts, rx_chosens, cur.is_outgoing, t) { emoji =>
+            AppMsg.ToggleReaction {
+                chat_id,
+                message_id: mid_cap,
+                emoji: emoji.clone(),
+            }
+        }
+    }
+}
+
+priv fn chat_has_group_senders(s: AppState, chat: Chat, msgs: Vec<Message>) -> bool {
+    for i in 0..msgs.len() {
+        if !msgs[i].is_outgoing {
+            let sender = resolve_sender_name(s, msgs[i])
+            if !sender.is_empty() && sender != chat.title {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn platform_status_label(p: PlatformStyle) -> str {
+    match p {
+        .MacOs => "macOS · Connected"
+        .Windows => "Fluent · Connected"
+        .Linux => "Adwaita · Connected"
+    }
+}
+
+priv fn chat_last_date(s: AppState, chat_id: i64) -> i64 {
+    match s.messages_by_chat.lookup(chat_id) {
+        .Some(xs) => {
+            if xs.is_empty() { 0 } else { xs[xs.len() - 1].date }
+        }
+        .None => 0
+    }
+}
+
+priv fn find_reply_sender(s: AppState, msgs: Vec<Message>, msg_id: i64) -> str {
+    let target_id = match s.rich.reply_target_by_msg.lookup(msg_id) {
+        .Some(id) => id
+        .None => return ""
+    }
+    for i in 0..msgs.len() {
+        if msgs[i].id == target_id {
+            return resolve_sender_name(s, msgs[i])
+        }
+    }
+    ""
+}
+
+priv fn find_reply_seed(s: AppState, msgs: Vec<Message>, msg_id: i64) -> i64 {
+    let target_id = match s.rich.reply_target_by_msg.lookup(msg_id) {
+        .Some(id) => id
+        .None => return msg_id
+    }
+    for i in 0..msgs.len() {
+        if msgs[i].id == target_id {
+            return if msgs[i].sender_user_id != 0 { msgs[i].sender_user_id } else { msgs[i].id }
+        }
+    }
+    target_id
+}
+
+priv fn find_selected_chat(s: AppState) -> Option<Chat> {
+    match s.selected_chat_id {
+        .None => .None
+        .Some(cid) => find_chat_by_id(s, cid)
+    }
+}

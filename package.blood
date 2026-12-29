@@ -1,0 +1,25 @@
+Package {
+    name: "blood_telegram"
+    version: "0.1.0"
+    entry: "blood_telegram.main"
+    deps: [
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["td_create_client_id", "td_send", "td_receive", "td_execute"]
+        macos: Link {
+            libs: ["tdjson"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+        linux: Link {
+            libs: ["tdjson"]
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+        windows: Link {
+            libs: ["tdjson"]
+        }
+    }
+}

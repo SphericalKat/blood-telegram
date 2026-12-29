@@ -1,0 +1,343 @@
+namespace blood_telegram
+
+test "request builders escape strings and include @type" {
+    let p = req_set_tdlib_params(12345, "abc\"def", "/tmp/db", "/tmp/files")
+    assert p.contains("\"@type\":\"setTdlibParameters\"")
+    assert p.contains("\"api_id\":12345")
+    assert p.contains("\"api_hash\":\"abc\\\"def\"")
+    assert p.contains("\"database_directory\":\"/tmp/db\"")
+
+    let ph = req_set_phone("+15551234567")
+    assert ph == "{\"@type\":\"setAuthenticationPhoneNumber\",\"phone_number\":\"+15551234567\"}"
+
+    let code = req_check_code("99999")
+    assert code == "{\"@type\":\"checkAuthenticationCode\",\"code\":\"99999\"}"
+
+    let pw = req_check_password("s3cr\"et")
+    assert pw.contains("\"password\":\"s3cr\\\"et\"")
+
+    let lc = req_load_chats(50)
+    assert lc.contains("\"limit\":50")
+
+    let hist = req_get_chat_history(42, 0, 30)
+    assert hist.contains("\"@extra\":\"hist:42\"")
+    assert hist.contains("\"chat_id\":42")
+    assert hist.contains("\"limit\":30")
+
+    let sm = req_send_text_message(42, "hello\n\"world\"")
+    assert sm.contains("\"@type\":\"sendMessage\"")
+    assert sm.contains("\"text\":\"hello\\n\\\"world\\\"\"")
+
+    assert req_close() == "{\"@type\":\"close\"}"
+    assert req_log_out() == "{\"@type\":\"logOut\"}"
+    assert req_set_log_verbosity(1) == "{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":1}"
+}
+
+test "parse_td_event handles auth state updates" {
+    let raw = "{\"@type\":\"updateAuthorizationState\",\"authorization_state\":{\"@type\":\"authorizationStateWaitPhoneNumber\"}}"
+    assert parse_td_event(raw) is TdEvent.AuthStateChanged(AuthState.WaitPhoneNumber)
+
+    let raw_ready = "{\"@type\":\"updateAuthorizationState\",\"authorization_state\":{\"@type\":\"authorizationStateReady\"}}"
+    assert parse_td_event(raw_ready) is TdEvent.AuthStateChanged(AuthState.Ready)
+}
+
+test "parse_td_event handles chat and message events" {
+    let chat_json = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":101,\"title\":\"General\",\"unread_count\":3,\"positions\":[{\"order\":500}],\"last_message\":{\"date\":1700001234,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"hi there\"}}}}}"
+    match parse_td_event(chat_json) {
+        TdEvent.ChatLoaded(c) => {
+            assert c.id == 101
+            assert c.title == "General"
+            assert c.unread_count == 3
+            assert c.order == 500
+            assert c.last_message == "hi there"
+            assert c.last_date == 1700001234
+        }
+        _ => assert false
+    }
+
+    let last_msg_json = "{\"@type\":\"updateChatLastMessage\",\"chat_id\":101,\"last_message\":{\"date\":1700002222,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"latest\"}}},\"positions\":[{\"order\":600}]}"
+    match parse_td_event(last_msg_json) {
+        TdEvent.ChatUpdated { chat_id, last_message, order, last_date, .. } => {
+            assert chat_id == 101
+            assert last_message == .Some("latest")
+            assert order == .Some(600)
+            assert last_date == .Some(1700002222)
+        }
+        _ => assert false
+    }
+
+    let msg_json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":9,\"chat_id\":101,\"is_outgoing\":false,\"date\":1700000000,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":77},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"yo\"}}}}"
+    match parse_td_event(msg_json) {
+        TdEvent.NewMessage(m) => {
+            assert m.id == 9
+            assert m.chat_id == 101
+            assert m.sender_name == "User 77"
+            assert m.sender_user_id == 77
+            assert !m.is_outgoing
+            assert m.text == "yo"
+            assert m.date == 1700000000
+        }
+        _ => assert false
+    }
+
+    let err_json = "{\"@type\":\"error\",\"code\":400,\"message\":\"PHONE_NUMBER_INVALID\"}"
+    match parse_td_event(err_json) {
+        TdEvent.ErrorEvent { code, message } => {
+            assert code == 400
+            assert message == "PHONE_NUMBER_INVALID"
+        }
+        _ => assert false
+    }
+
+    let hist_json = "{\"@type\":\"messages\",\"messages\":[{\"id\":2,\"chat_id\":101,\"is_outgoing\":true,\"date\":20,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"second\"}}},{\"id\":1,\"chat_id\":101,\"is_outgoing\":false,\"date\":10,\"content\":{\"@type\":\"messagePhoto\"}}]}"
+    match parse_td_event(hist_json) {
+        TdEvent.HistoryLoaded { chat_id, messages } => {
+            assert chat_id == 101
+            assert messages.len() == 2
+            assert messages[0].text == "second"
+            assert messages[1].text == "Photo"
+        }
+        _ => assert false
+    }
+
+    let empty_hist_json = "{\"@type\":\"messages\",\"@extra\":\"hist:555\",\"messages\":[]}"
+    match parse_td_event(empty_hist_json) {
+        TdEvent.HistoryLoaded { chat_id, messages } => {
+            assert chat_id == 555
+            assert messages.is_empty()
+        }
+        _ => assert false
+    }
+}
+
+test "parse_td_event handles updateUser and media captions" {
+    let user_full = "{\"@type\":\"updateUser\",\"user\":{\"id\":42,\"first_name\":\"Ada\",\"last_name\":\"Lovelace\"}}"
+    match parse_td_event(user_full) {
+        TdEvent.UserLoaded { id, display_name } => {
+            assert id == 42
+            assert display_name == "Ada Lovelace"
+        }
+        _ => assert false
+    }
+
+    let user_first = "{\"@type\":\"updateUser\",\"user\":{\"id\":43,\"first_name\":\"Grace\",\"last_name\":\"\"}}"
+    match parse_td_event(user_first) {
+        TdEvent.UserLoaded { id, display_name } => {
+            assert id == 43
+            assert display_name == "Grace"
+        }
+        _ => assert false
+    }
+
+    let user_uname = "{\"@type\":\"updateUser\",\"user\":{\"id\":44,\"first_name\":\"\",\"last_name\":\"\",\"usernames\":{\"editable_username\":\"linus\"}}}"
+    match parse_td_event(user_uname) {
+        TdEvent.UserLoaded { id, display_name } => {
+            assert id == 44
+            assert display_name == "@linus"
+        }
+        _ => assert false
+    }
+
+    let photo_cap = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":10,\"chat_id\":101,\"is_outgoing\":false,\"date\":100,\"content\":{\"@type\":\"messagePhoto\",\"caption\":{\"text\":\"sunset\"}}}}"
+    match parse_td_event(photo_cap) {
+        TdEvent.NewMessage(m) => assert m.text == "Photo sunset"
+        _ => assert false
+    }
+
+    let gif_cap = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":11,\"chat_id\":101,\"is_outgoing\":false,\"date\":101,\"content\":{\"@type\":\"messageAnimation\",\"caption\":{\"text\":\"nice\"}}}}"
+    match parse_td_event(gif_cap) {
+        TdEvent.NewMessage(m) => assert m.text == "GIF nice"
+        _ => assert false
+    }
+
+    let audio_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":12,\"chat_id\":101,\"is_outgoing\":false,\"date\":102,\"content\":{\"@type\":\"messageAudio\"}}}"
+    match parse_td_event(audio_msg) {
+        TdEvent.NewMessage(m) => assert m.text == "Audio"
+        _ => assert false
+    }
+
+    let call_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":13,\"chat_id\":101,\"is_outgoing\":false,\"date\":103,\"content\":{\"@type\":\"messageCall\"}}}"
+    match parse_td_event(call_msg) {
+        TdEvent.NewMessage(m) => assert m.text == "Call"
+        _ => assert false
+    }
+
+    let emoji_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":14,\"chat_id\":101,\"is_outgoing\":false,\"date\":104,\"content\":{\"@type\":\"messageAnimatedEmoji\",\"emoji\":\"👍\"}}}"
+    match parse_td_event(emoji_msg) {
+        TdEvent.NewMessage(m) => assert m.text == "👍"
+        _ => assert false
+    }
+}
+
+test "parse_td_event ignores unknown and malformed json" {
+    assert parse_td_event("{\"@type\":\"updateOption\",\"name\":\"x\"}") is TdEvent.Ignored
+    assert parse_td_event("{not json") is TdEvent.Ignored
+    assert parse_td_event("{\"@type\":\"error\",\"@extra\":\"load_chats\",\"code\":404,\"message\":\"Not Found\"}") is TdEvent.Ignored
+    assert parse_td_event("{\"@type\":\"updateAuthorizationState\",\"authorization_state\":{\"@type\":\"authorizationStateClosing\"}}") is TdEvent.Ignored
+}
+
+test "parse_td_event handles string int64 order and null last_message" {
+    let chat_json = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":202,\"title\":\"Saved Messages\",\"unread_count\":0,\"positions\":[{\"list\":{\"@type\":\"chatListMain\"},\"order\":\"7456789012345678\"}],\"last_message\":null}}"
+    match parse_td_event(chat_json) {
+        TdEvent.ChatLoaded(c) => {
+            assert c.id == 202
+            assert c.title == "Saved Messages"
+            assert c.order == 7456789012345678
+            assert c.last_message == ""
+        }
+        _ => assert false
+    }
+
+    let pos_json = "{\"@type\":\"updateChatPosition\",\"chat_id\":202,\"position\":{\"list\":{\"@type\":\"chatListMain\"},\"order\":\"9000000000000001\"}}"
+    match parse_td_event(pos_json) {
+        TdEvent.ChatUpdated { chat_id, order, .. } => {
+            assert chat_id == 202
+            assert order == .Some(9000000000000001)
+        }
+        _ => assert false
+    }
+}
+
+test "parse_td_event handles chat photos, updateFile, updateChatPhoto, and req_download_file" {
+    let dl_req = req_download_file(77)
+    assert dl_req.contains("\"@type\":\"downloadFile\"")
+    assert dl_req.contains("\"file_id\":77")
+    assert dl_req.contains("\"priority\":16")
+
+    let chat_with_photo = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":901,\"title\":\"Photo Chat\",\"photo\":{\"small\":{\"id\":55,\"local\":{\"path\":\"/tmp/a.jpg\",\"is_downloading_completed\":true}}},\"unread_count\":0,\"positions\":[]}}"
+    match parse_td_event(chat_with_photo) {
+        TdEvent.ChatLoaded(c) => {
+            assert c.id == 901
+            assert c.photo_file_id == 55
+            assert c.photo_local_path == "/tmp/a.jpg"
+        }
+        _ => assert false
+    }
+
+    let chat_incomplete_photo = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":902,\"title\":\"Incomplete\",\"photo\":{\"small\":{\"id\":56,\"local\":{\"path\":\"/tmp/part.jpg\",\"is_downloading_completed\":false}}},\"unread_count\":0,\"positions\":[]}}"
+    match parse_td_event(chat_incomplete_photo) {
+        TdEvent.ChatLoaded(c) => {
+            assert c.photo_file_id == 56
+            assert c.photo_local_path == ""
+        }
+        _ => assert false
+    }
+
+    let file_upd = "{\"@type\":\"updateFile\",\"file\":{\"id\":56,\"local\":{\"path\":\"/tmp/done.jpg\",\"is_downloading_completed\":true}}}"
+    match parse_td_event(file_upd) {
+        TdEvent.FileUpdated { file_id, local_path, downloaded } => {
+            assert file_id == 56
+            assert local_path == "/tmp/done.jpg"
+            assert downloaded
+        }
+        _ => assert false
+    }
+
+    let chat_photo_upd = "{\"@type\":\"updateChatPhoto\",\"chat_id\":901,\"photo\":{\"small\":{\"id\":57,\"local\":{\"path\":\"/tmp/new.jpg\",\"is_downloading_completed\":true}}}}"
+    match parse_td_event(chat_photo_upd) {
+        TdEvent.ChatPhotoUpdated { chat_id, photo_file_id, local_path } => {
+            assert chat_id == 901
+            assert photo_file_id == 57
+            assert local_path == "/tmp/new.jpg"
+        }
+        _ => assert false
+    }
+
+    let chat_photo_cleared = "{\"@type\":\"updateChatPhoto\",\"chat_id\":901,\"photo\":null}"
+    match parse_td_event(chat_photo_cleared) {
+        TdEvent.ChatPhotoUpdated { chat_id, photo_file_id, local_path } => {
+            assert chat_id == 901
+            assert photo_file_id == 0
+            assert local_path == ""
+        }
+        _ => assert false
+    }
+}
+
+test "parse_chat populates parity fields and suppresses load_archived 404" {
+    let chat_json = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":303,\"title\":\"Pinned Muted\",\"unread_count\":2,\"last_read_outbox_message_id\":888,\"notification_settings\":{\"mute_for\":3600},\"positions\":[{\"list\":{\"@type\":\"chatListMain\"},\"order\":\"900\",\"is_pinned\":true}],\"last_message\":{\"id\":999,\"is_outgoing\":true,\"date\":1798560000,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":42},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"hey\"}}}}}"
+    match parse_td_event(chat_json) {
+        TdEvent.ChatLoaded(c) => {
+            assert c.id == 303
+            assert c.order == 900
+            assert c.last_message_id == 999
+            assert c.last_message_is_outgoing
+            assert c.last_message_sender_id == 42
+            assert c.last_read_outbox_id == 888
+            assert c.is_muted
+            assert c.is_pinned
+            assert !c.is_archived
+        }
+        _ => assert false
+    }
+
+    let archived_json = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":304,\"title\":\"Old Chat\",\"unread_count\":0,\"notification_settings\":{\"mute_for\":0},\"positions\":[{\"list\":{\"@type\":\"chatListArchive\"},\"order\":\"12345\",\"is_pinned\":false}],\"last_message\":{\"id\":500,\"is_outgoing\":false,\"date\":1798000000,\"sender_id\":{\"@type\":\"messageSenderChat\",\"chat_id\":-100},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"bye\"}}}}}"
+    match parse_td_event(archived_json) {
+        TdEvent.ChatLoaded(c) => {
+            assert c.id == 304
+            assert c.is_archived
+            assert !c.is_pinned
+            assert !c.is_muted
+            assert c.last_message_id == 500
+            assert !c.last_message_is_outgoing
+            assert c.last_message_sender_id == 0
+        }
+        _ => assert false
+    }
+
+    assert parse_td_event("{\"@type\":\"error\",\"@extra\":\"load_archived\",\"code\":404,\"message\":\"Not Found\"}") is TdEvent.Ignored
+}
+
+test "parse_td_event formats messageCall variants like Telegram macOS" {
+    let out_16 = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":21,\"chat_id\":101,\"is_outgoing\":true,\"date\":100,\"content\":{\"@type\":\"messageCall\",\"discard_reason\":{\"@type\":\"callDiscardReasonHungUp\"},\"duration\":960}}}"
+    match parse_td_event(out_16) {
+        TdEvent.NewMessage(m) => assert m.text == "Outgoing Call (16 min)"
+        _ => assert false
+    }
+
+    let in_2 = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":22,\"chat_id\":101,\"is_outgoing\":false,\"date\":101,\"content\":{\"@type\":\"messageCall\",\"discard_reason\":{\"@type\":\"callDiscardReasonDisconnected\"},\"duration\":120}}}"
+    match parse_td_event(in_2) {
+        TdEvent.NewMessage(m) => assert m.text == "Incoming Call (2 min)"
+        _ => assert false
+    }
+
+    let out_sec = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":23,\"chat_id\":101,\"is_outgoing\":true,\"date\":102,\"content\":{\"@type\":\"messageCall\",\"discard_reason\":{\"@type\":\"callDiscardReasonHungUp\"},\"duration\":45}}}"
+    match parse_td_event(out_sec) {
+        TdEvent.NewMessage(m) => assert m.text == "Outgoing Call (45 sec)"
+        _ => assert false
+    }
+
+    let canceled = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":24,\"chat_id\":101,\"is_outgoing\":true,\"date\":103,\"content\":{\"@type\":\"messageCall\",\"discard_reason\":{\"@type\":\"callDiscardReasonMissed\"},\"duration\":0}}}"
+    match parse_td_event(canceled) {
+        TdEvent.NewMessage(m) => assert m.text == "Canceled Call"
+        _ => assert false
+    }
+
+    let missed = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":25,\"chat_id\":101,\"is_outgoing\":false,\"date\":104,\"content\":{\"@type\":\"messageCall\",\"discard_reason\":{\"@type\":\"callDiscardReasonMissed\"},\"duration\":0}}}"
+    match parse_td_event(missed) {
+        TdEvent.NewMessage(m) => assert m.text == "Missed Call"
+        _ => assert false
+    }
+
+    let declined_in = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":26,\"chat_id\":101,\"is_outgoing\":false,\"date\":105,\"content\":{\"@type\":\"messageCall\",\"discard_reason\":{\"@type\":\"callDiscardReasonDeclined\"},\"duration\":0}}}"
+    match parse_td_event(declined_in) {
+        TdEvent.NewMessage(m) => assert m.text == "Missed Call"
+        _ => assert false
+    }
+}
+
+test "format_smart_chat_time handles today, weekday, and MM/DD/YY" {
+    // 2026-12-29 18:00:00 UTC is Tuesday (day 20816)
+    let now_ts: i64 = 1798567200
+    // Same day 16:58:00 UTC
+    let today_ts: i64 = now_ts - 3720
+    assert format_smart_chat_time(today_ts, now_ts) == "16:58"
+    // 1 day earlier -> Monday
+    assert format_smart_chat_time(now_ts - 86400, now_ts) == "Mon"
+    // 6 days earlier -> Wednesday
+    assert format_smart_chat_time(now_ts - 6 * 86400, now_ts) == "Wed"
+    // 9 days earlier -> 2026-12-20
+    assert format_smart_chat_time(now_ts - 9 * 86400, now_ts) == "12/20/26"
+    // Invalid timestamp
+    assert format_smart_chat_time(0, now_ts) == ""
+}

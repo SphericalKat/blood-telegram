@@ -1,0 +1,166 @@
+namespace blood_telegram
+
+@derive(Eq)
+pub struct AppConfig {
+    api_id: i64 = 0
+    api_hash: str = ""
+    db_dir: str = ""
+    files_dir: str = ""
+    platform: PlatformStyle = .Linux
+}
+
+pub fn host_platform() -> PlatformStyle {
+    match std.os.target() {
+        .MacOs => .MacOs
+        .Windows => .Windows
+        _ => .Linux
+    }
+}
+
+pub fn parse_platform_override(raw: Option<str>) -> PlatformStyle {
+    match raw {
+        .Some(v) => {
+            let s = v.trim()
+            if s == "macos" || s == "macOS" || s == "darwin" || s == "mac" {
+                .MacOs
+            } else if s == "windows" || s == "win" || s == "win32" {
+                .Windows
+            } else if s == "linux" || s == "gnome" || s == "adwaita" {
+                .Linux
+            } else {
+                host_platform()
+            }
+        }
+        .None => host_platform()
+    }
+}
+
+pub fn default_data_dir(
+    xdg_data_home: Option<str>,
+    local_app_data: Option<str>,
+    home: Option<str>,
+    userprofile: Option<str>,
+) -> str {
+    match xdg_data_home {
+        .Some(dir) if !dir.is_empty() => std.path.join(dir, "blood-telegram")
+        _ => match local_app_data {
+            .Some(dir) if !dir.is_empty() => std.path.join(dir, "blood-telegram")
+            _ => match home {
+                .Some(dir) if !dir.is_empty() => {
+                    std.path.join(std.path.join(dir, ".local"), std.path.join("share", "blood-telegram"))
+                }
+                _ => match userprofile {
+                    .Some(dir) if !dir.is_empty() => std.path.join(dir, "blood-telegram")
+                    _ => "blood-telegram-data"
+                }
+            }
+        }
+    }
+}
+
+pub fn build_app_config(
+    api_id_raw: Option<str>,
+    api_hash_raw: Option<str>,
+    xdg_data_home: Option<str>,
+    local_app_data: Option<str>,
+    home: Option<str>,
+    userprofile: Option<str>,
+) -> AppConfig {
+    let api_id: i64 = match api_id_raw {
+        .Some(raw) => {
+            std.num.parse_i64(raw.trim()) catch {
+                std.Malformed { .. } => 0
+                std.Overflow { .. } => 0
+            }
+        }
+        .None => 0
+    }
+    let api_hash = match api_hash_raw {
+        .Some(h) => h.trim()
+        .None => ""
+    }
+    let base = default_data_dir(xdg_data_home, local_app_data, home, userprofile)
+    AppConfig {
+        api_id,
+        api_hash,
+        db_dir: std.path.join(base, "db"),
+        files_dir: std.path.join(base, "files"),
+        platform: host_platform(),
+    }
+}
+
+pub fn parse_dotenv(content: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let body = if line.starts_with("export ") {
+            line[7..line.len()].trim()
+        } else {
+            line
+        }
+        let eq_pos = body.find("=") catch {
+            NotFound { .. } => {
+                continue
+            }
+        }
+        let key = body[0..eq_pos].trim()
+        if key.is_empty() {
+            continue
+        }
+        let raw_val = body[(eq_pos + 1)..body.len()].trim()
+        let val = strip_matching_quotes(raw_val)
+        out.insert(key, val)
+    }
+    out
+}
+
+priv fn strip_matching_quotes(s: str) -> str {
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return s[1..(s.len() - 1)].clone()
+        }
+    }
+    s.clone()
+}
+
+pub fn resolve_app_config() -> AppConfig needs { std.sys.Env, std.sys.Fs } {
+    let dotenv = load_dotenv(".env")
+    let api_id_raw: Option<str> = match std.sys.Env.var("TELEGRAM_API_ID") {
+        .Some(v) if !v.trim().is_empty() => .Some(v)
+        _ => dotenv.lookup("TELEGRAM_API_ID")
+    }
+    let api_hash_raw: Option<str> = match std.sys.Env.var("TELEGRAM_API_HASH") {
+        .Some(v) if !v.trim().is_empty() => .Some(v)
+        _ => dotenv.lookup("TELEGRAM_API_HASH")
+    }
+    let cfg = build_app_config(
+        api_id_raw,
+        api_hash_raw,
+        std.sys.Env.var("XDG_DATA_HOME"),
+        std.sys.Env.var("LOCALAPPDATA"),
+        std.sys.Env.var("HOME"),
+        std.sys.Env.var("USERPROFILE"),
+    )
+    AppConfig {
+        platform: parse_platform_override(std.sys.Env.var("BLOOD_TELEGRAM_PLATFORM")),
+        ..cfg
+    }
+}
+
+priv fn load_dotenv(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            return Map.new()
+        }
+        std.Malformed { .. } => {
+            return Map.new()
+        }
+    }
+    parse_dotenv(text)
+}

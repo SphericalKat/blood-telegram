@@ -1,0 +1,41 @@
+{
+  "layers": [
+    "foundation",
+    "protocol",
+    "state",
+    "ui",
+    "app"
+  ],
+  "packages": {
+    "foundation": {
+      "paths": [
+        "foundation"
+      ],
+      "layer": "foundation"
+    },
+    "protocol": {
+      "paths": [
+        "protocol"
+      ],
+      "layer": "protocol"
+    },
+    "state": {
+      "paths": [
+        "state"
+      ],
+      "layer": "state"
+    },
+    "ui": {
+      "paths": [
+        "ui"
+      ],
+      "layer": "ui"
+    },
+    "app": {
+      "paths": [
+        "app"
+      ],
+      "layer": "app"
+    }
+  }
+}

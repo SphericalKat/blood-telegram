@@ -1,0 +1,655 @@
+namespace blood_telegram
+
+priv const POLL_BATCH_LIMIT: u64 = 64
+priv const TYPING_COOLDOWN_TICKS: i64 = 120
+
+pub fn run_telegram_app() -> u8 needs { std.sys.Host, TdJson, ui.WindowHost } {
+    let cfg = resolve_app_config()
+    let state = new_app_state()
+    state.platform = cfg.platform
+    state.live_vibrancy = std.os.target() is .MacOs
+    state.now_unix = std.sys.Clock.wall().ns / 1_000_000_000
+    state.tz_offset_secs = detect_local_tz_offset()
+    if cfg.api_id > 0 {
+        state.api_id_input = "${cfg.api_id}"
+    }
+    state.api_hash_input = cfg.api_hash.clone()
+    state.db_dir = cfg.db_dir.clone()
+    state.files_dir = cfg.files_dir.clone()
+
+    std.sys.Fs.make_dir_all(cfg.db_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-telegram: failed to create db_dir")
+        }
+    }
+    std.sys.Fs.make_dir_all(cfg.files_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-telegram: failed to create files_dir")
+        }
+    }
+
+    let _: Option<str> = set_log_verbosity(1) catch {
+        std.Malformed { .. } => .None
+    }
+    let client_id = create_client()
+    state.td_client_id = client_id
+
+    send_json(client_id, req_get_authorization_state()) catch {
+        std.Malformed { .. } => {
+            state.status_banner = "Failed to initialize TDLib authorization state."
+        }
+    }
+
+    defer {
+        send_json(client_id, req_close()) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("blood-telegram: failed to encode close request")
+            }
+        }
+    }
+
+    let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
+    defer r.close()
+    while r.next(
+        mut state,
+        |s, mut sh| {
+            let t = design_tokens(s.platform, s.dark_mode)
+            let toolbar = if std.os.target() is .MacOs {
+                ui.app.Toolbar.Unified { sidebar_w: t.folder_rail_w + 16.0 }
+            } else {
+                ui.app.Toolbar.None
+            }
+            let kind = ui.app.WindowKind.Standard {
+                initial_size: ui.Size { w: 1120.0, h: 720.0 }
+                min: .Some(ui.Size { w: 720.0, h: 480.0 })
+                toolbar
+            }
+            let spec = if s.dark_mode {
+                ui.app.WindowSpec { kind, theme: .Dark }
+            } else {
+                ui.app.WindowSpec { kind, theme: .Light }
+            }
+            sh.window_with(ui.app.MAIN, "Blood Telegram", spec)
+            sh.every("tdlib_poll", std.time.Duration { ns: 33_000_000 }, AppMsg.Tick)
+        },
+        |_win, s, mut v| {
+            draw_app(s, mut v)
+        },
+        |mut s, move msg, mut cmds| {
+            on_app(mut s, move msg, mut cmds)
+        },
+    ) {
+        state.now_unix = std.sys.Clock.wall().ns / 1_000_000_000
+        let needs_redraw = false
+
+        // 1. Sticky-bottom auto-scroll & prepend scroll preservation
+        if r.find_slot(ui.app.MAIN) is .Some(ix) {
+            if r.take_slot(ix) is .Some(lw) {
+                let moved = sync_chat_scroll_frame(mut state, mut lw.session.scene, r.now_ns())
+                if moved {
+                    lw.session.dirty = true
+                    needs_redraw = true
+                }
+                r.restore_slot(ix, move lw)
+            }
+        }
+
+        // 2. Drain OS clipboard copy requests from context menu
+        let clip_to_copy: Option<str> = match state.pending_clipboard_text {
+            .Some(t) => .Some(t.clone())
+            .None => .None
+        }
+        if clip_to_copy is .Some(clip_text) {
+            state.pending_clipboard_text = .None
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                let _ = sh.clipboard_write(clip_text)
+            }
+        }
+
+        // 3. Upload decoded chat & user profile photos
+        let jobs = pending_avatar_uploads(state, 4)
+        for i in 0..jobs.len() {
+            let job = jobs[i].clone()
+            match decode_and_upload_image(mut r, job.path, 4_194_304) {
+                .Some(uploaded_raw) => {
+                    register_uploaded_avatar(mut state, job.file_id, uploaded_raw)
+                    needs_redraw = true
+                }
+                .None => {
+                    let _ = state.failed_avatar_files.insert(job.file_id)
+                }
+            }
+        }
+
+        // 4. Upload decoded inline media photos
+        let media_jobs = pending_media_uploads(state.rich, 4)
+        for i in 0..media_jobs.len() {
+            let job = media_jobs[i].clone()
+            match decode_and_upload_image(mut r, job.path, 8_388_608) {
+                .Some(uploaded_raw) => {
+                    state.rich.media_images.insert(job.file_id, uploaded_raw)
+                    needs_redraw = true
+                }
+                .None => {
+                    let _ = state.rich.failed_media_files.insert(job.file_id)
+                }
+            }
+        }
+
+        if needs_redraw {
+            r.invalidate(ui.app.MAIN)
+            r.wake_now()
+        }
+    }
+    0u8
+}
+
+/// Handles UI intents, TDLib event draining, and outbound TDLib JSON commands.
+pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) needs { TdJson } {
+    let composer_key = if s.platform is .MacOs { TAHOE_COMPOSER_FIELD_KEY } else { COMPOSER_FIELD_KEY }
+    match move msg {
+        AppMsg.Tick => {
+            if s.typing_cooldown_ticks > 0 {
+                s.typing_cooldown_ticks -= 1
+            }
+            drain_td_events(mut s)
+        }
+        AppMsg.ToggleTheme => {
+            toggle_theme(mut s)
+        }
+        AppMsg.SetSearch(q) => {
+            set_search_query(mut s, move q)
+        }
+        AppMsg.FocusSearch => {
+            cmds.focus(ui.key(SEARCH_FIELD_KEY))
+        }
+        AppMsg.SelectChat(chat_id) => {
+            select_chat(mut s, chat_id)
+            cmds.focus(ui.key(composer_key))
+            on_chat_opened(mut s, chat_id)
+        }
+        AppMsg.SelectNextChat => {
+            let prev = s.selected_chat_id
+            select_next_chat(mut s)
+            if s.selected_chat_id != prev {
+                if s.selected_chat_id is .Some(cid) {
+                    cmds.focus(ui.key(composer_key))
+                    on_chat_opened(mut s, cid)
+                }
+            }
+        }
+        AppMsg.SelectPrevChat => {
+            let prev = s.selected_chat_id
+            select_prev_chat(mut s)
+            if s.selected_chat_id != prev {
+                if s.selected_chat_id is .Some(cid) {
+                    cmds.focus(ui.key(composer_key))
+                    on_chat_opened(mut s, cid)
+                }
+            }
+        }
+        AppMsg.SetApiId(val) => {
+            s.api_id_input = move val
+        }
+        AppMsg.SetApiHash(val) => {
+            s.api_hash_input = move val
+        }
+        AppMsg.SubmitTdlibParams => {
+            submit_tdlib_params(mut s)
+        }
+        AppMsg.SetPhone(val) => {
+            s.phone_input = move val
+        }
+        AppMsg.SubmitPhone => {
+            let phone = s.phone_input.trim()
+            if phone.is_empty() {
+                s.status_banner = "Enter your phone number in international format (e.g. +15551234567)."
+            } else {
+                s.status_banner = ""
+                send_td_safe(mut s, req_set_phone(phone))
+            }
+        }
+        AppMsg.SetCode(val) => {
+            s.code_input = move val
+        }
+        AppMsg.SubmitCode => {
+            let code = s.code_input.trim()
+            if code.is_empty() {
+                s.status_banner = "Enter the verification code sent to your Telegram app."
+            } else {
+                s.status_banner = ""
+                s.code_input = ""
+                send_td_safe(mut s, req_check_code(code))
+            }
+        }
+        AppMsg.SetPassword(val) => {
+            s.password_input = move val
+        }
+        AppMsg.SubmitPassword => {
+            let pw = s.password_input.clone()
+            if pw.is_empty() {
+                s.status_banner = "Enter your two-step verification password."
+            } else {
+                s.status_banner = ""
+                s.password_input = ""
+                send_td_safe(mut s, req_check_password(pw))
+            }
+        }
+        AppMsg.SetComposer(text) => {
+            set_composer_text(mut s, text)
+            if !text.trim().is_empty() && s.typing_cooldown_ticks <= 0 {
+                if s.selected_chat_id is .Some(cid) {
+                    send_td_safe(mut s, req_send_typing_action(cid))
+                    s.typing_cooldown_ticks = TYPING_COOLDOWN_TICKS
+                }
+            }
+        }
+        AppMsg.SendMessage => {
+            let body = s.composer_text.trim()
+            if !body.is_empty() {
+                if s.selected_chat_id is .Some(cid) {
+                    s.stick_to_bottom = true
+                    match s.rich.composer_mode {
+                        ComposerMode.Normal => {
+                            send_td_safe(mut s, req_send_text_message(cid, body))
+                        }
+                        ComposerMode.Replying { message_id, .. } => {
+                            send_td_safe(mut s, req_send_reply_message(cid, message_id, body))
+                        }
+                        ComposerMode.Editing { message_id, .. } => {
+                            send_td_safe(mut s, req_edit_text_message(cid, message_id, body))
+                            edit_message_text(mut s, cid, message_id, body)
+                        }
+                    }
+                    s.composer_text = ""
+                    cancel_composer_mode(mut s.rich)
+                    s.typing_cooldown_ticks = 0
+                } else {
+                    s.status_banner = "Select a chat before sending a message."
+                }
+            }
+        }
+        AppMsg.DismissStatus => {
+            clear_status(mut s)
+        }
+        AppMsg.RefreshChats => {
+            s.chats_requested = true
+            send_td_safe(mut s, req_load_chats(50))
+            send_td_safe(mut s, req_load_archived_chats(50))
+            if s.selected_chat_id is .Some(cid) {
+                if !is_history_loading(s, cid) {
+                    fetch_history_page(mut s, cid, false)
+                }
+            }
+        }
+        AppMsg.LoadOlderMessages => {
+            if s.selected_chat_id is .Some(cid) {
+                if !is_history_exhausted(s, cid) && !is_history_loading(s, cid) {
+                    fetch_history_page(mut s, cid, false)
+                }
+            }
+        }
+        AppMsg.LogOut => {
+            send_td_safe(mut s, req_log_out())
+            s.chats_requested = false
+            s.selected_chat_id = .None
+            s.chats = []
+            s.messages_by_chat = Map.new()
+            s.composer_text = ""
+            s.rich = new_rich_store()
+        }
+        AppMsg.SelectFolder(folder_id) => {
+            select_folder(mut s.rich, folder_id)
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.ToggleArchiveView => {
+            toggle_viewing_archive(mut s.rich)
+            close_context_menu(mut s.rich)
+            if !s.rich.archived_loaded {
+                s.rich.archived_loaded = true
+                send_td_safe(mut s, req_load_archived_chats(50))
+            }
+        }
+        AppMsg.SelectNavTab(tab_id) => {
+            s.rich.active_nav_tab = tab_id
+            if tab_id == 2 {
+                s.rich.viewing_archive = false
+            }
+        }
+        AppMsg.ToggleChatSearch => {
+            toggle_chat_search(mut s.rich)
+            if s.rich.chat_search_open {
+                cmds.focus(ui.key(CHAT_SEARCH_FIELD_KEY))
+            }
+        }
+        AppMsg.SetChatSearchQuery(q) => {
+            set_chat_search_query(mut s.rich, q)
+            let trimmed = q.trim()
+            if !trimmed.is_empty() {
+                let local_hits = search_messages_local(s, trimmed)
+                set_chat_search_results(mut s.rich, move local_hits)
+                if s.selected_chat_id is .Some(cid) {
+                    send_td_safe(mut s, req_search_chat_messages(cid, trimmed, 30))
+                }
+            }
+        }
+        AppMsg.ToggleInfoDrawer => {
+            toggle_info_drawer(mut s.rich)
+        }
+        AppMsg.ToggleChatMute(chat_id) => {
+            let next_muted = !is_chat_muted(s.rich, chat_id)
+            set_chat_muted(mut s.rich, chat_id, next_muted)
+            send_td_safe(mut s, req_toggle_chat_mute(chat_id, next_muted))
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.ToggleChatPin(chat_id) => {
+            let next_pinned = !is_chat_pinned(s.rich, chat_id)
+            set_chat_pinned(mut s.rich, chat_id, next_pinned)
+            send_td_safe(mut s, req_toggle_chat_pinned(chat_id, next_pinned))
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.ToggleChatArchive(chat_id) => {
+            let cur_archived = match find_chat_by_id(s, chat_id) {
+                .Some(c) => c.is_archived
+                .None => false
+            }
+            let next_archived = !cur_archived
+            set_chat_archived_local(mut s, chat_id, next_archived)
+            send_td_safe(mut s, req_archive_chat(chat_id, next_archived))
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.MarkChatRead(chat_id) => {
+            mark_chat_read_local(mut s, chat_id)
+            match find_chat_by_id(s, chat_id) {
+                .Some(c) => {
+                    if c.last_message_id > 0 {
+                        let ids: Vec<i64> = [c.last_message_id]
+                        send_td_safe(mut s, req_view_messages(chat_id, ids))
+                    } else {
+                        mark_latest_read(mut s, chat_id)
+                    }
+                }
+                .None => {}
+            }
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.OpenChatInfoFor(chat_id) => {
+            select_chat(mut s, chat_id)
+            on_chat_opened(mut s, chat_id)
+            s.rich.info_drawer_open = true
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.ToggleActiveMessage(msg_id) => {
+            toggle_active_message(mut s.rich, msg_id)
+        }
+        AppMsg.OpenMessageMenu { chat_id, message_id } => {
+            open_message_menu(mut s.rich, chat_id, message_id)
+        }
+        AppMsg.OpenChatMenu(chat_id) => {
+            open_chat_menu(mut s.rich, chat_id)
+        }
+        AppMsg.CloseContextMenu => {
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.CopyMessageText(text) => {
+            s.pending_clipboard_text = .Some(move text)
+            s.status_banner = "Copied to clipboard"
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.PinMessage { chat_id, message_id } => {
+            send_td_safe(mut s, req_pin_message(chat_id, message_id))
+            let preview = find_message_text(s, chat_id, message_id)
+            set_pinned_message(mut s.rich, chat_id, message_id, preview)
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.JumpToPinned => {
+            s.status_banner = ""
+        }
+        AppMsg.StatusNotice(text) => {
+            s.status_banner = move text
+        }
+        AppMsg.StartReply { message_id, sender, snippet } => {
+            start_reply(mut s.rich, message_id, sender, snippet)
+            s.rich.hovered_or_active_msg_id = 0
+            close_context_menu(mut s.rich)
+            cmds.focus(ui.key(composer_key))
+        }
+        AppMsg.StartEdit { message_id, original_text } => {
+            start_edit(mut s.rich, message_id, original_text)
+            s.composer_text = original_text
+            s.rich.hovered_or_active_msg_id = 0
+            close_context_menu(mut s.rich)
+            cmds.focus(ui.key(composer_key))
+        }
+        AppMsg.CancelComposerMode => {
+            if s.rich.composer_mode is ComposerMode.Editing { .. } {
+                s.composer_text = ""
+            }
+            cancel_composer_mode(mut s.rich)
+        }
+        AppMsg.ToggleReaction { chat_id, message_id, emoji } => {
+            let added = toggle_reaction_local(mut s, message_id, emoji)
+            if added {
+                send_td_safe(mut s, req_add_reaction(chat_id, message_id, emoji))
+            } else {
+                send_td_safe(mut s, req_remove_reaction(chat_id, message_id, emoji))
+            }
+            s.rich.hovered_or_active_msg_id = 0
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.DeleteMessage { chat_id, message_id } => {
+            let ids: Vec<i64> = [message_id]
+            send_td_safe(mut s, req_delete_messages(chat_id, ids, true))
+            delete_messages_local(mut s, chat_id, move ids)
+            s.rich.hovered_or_active_msg_id = 0
+            close_context_menu(mut s.rich)
+        }
+        AppMsg.NoOp => {}
+    }
+}
+
+priv fn on_chat_opened(mut s: AppState, chat_id: i64) needs { TdJson } {
+    if should_auto_fetch_more_history(s, chat_id) {
+        fetch_history_page(mut s, chat_id, true)
+    }
+    if s.rich.pinned_requested.insert(chat_id) {
+        send_td_safe(mut s, req_get_pinned_message(chat_id))
+    }
+    mark_latest_read(mut s, chat_id)
+}
+
+priv fn drain_td_events(mut s: AppState) needs { TdJson } {
+    let count: u64 = 0
+    while count < POLL_BATCH_LIMIT {
+        let maybe_raw: Option<str> = receive_json(0.0) catch {
+            std.Malformed { .. } => {
+                s.status_banner = "Received malformed UTF-8 from TDLib."
+                .None
+            }
+        }
+        match move maybe_raw {
+            .None => break
+            .Some(raw) => {
+                let was_ready = s.auth == AuthState.Ready
+                let ev = parse_td_event(raw)
+                let got_wait_params = ev is TdEvent.AuthStateChanged(AuthState.WaitTdlibParams)
+                let hist_chat_id: i64 = match ev {
+                    TdEvent.HistoryLoaded { chat_id, .. } => chat_id
+                    _ => 0
+                }
+                let new_msg_chat_id: i64 = match ev {
+                    TdEvent.NewMessage(m) => m.chat_id
+                    _ => 0
+                }
+                let new_msg_id: i64 = match ev {
+                    TdEvent.NewMessage(m) => m.id
+                    _ => 0
+                }
+                apply_event(mut s, move ev)
+                let rich_ev = parse_rich_td_event(raw)
+                apply_rich_event(mut s, move rich_ev)
+                let media_evs = parse_message_media_and_reply(raw)
+                for mi in 0..media_evs.len() {
+                    apply_rich_event(mut s, media_evs[mi].clone())
+                }
+                if got_wait_params && !s.tdlib_params_sent {
+                    let api_id: i64 = std.num.parse_i64(s.api_id_input.trim()) catch {
+                        std.Malformed { .. } => 0
+                        std.Overflow { .. } => 0
+                    }
+                    if api_id > 0 && !s.api_hash_input.trim().is_empty() {
+                        submit_tdlib_params(mut s)
+                    }
+                }
+                if !was_ready && s.auth == AuthState.Ready && !s.chats_requested {
+                    s.connected = true
+                    s.chats_requested = true
+                    send_td_safe(mut s, req_load_chats(50))
+                    if !s.rich.archived_loaded {
+                        s.rich.archived_loaded = true
+                        send_td_safe(mut s, req_load_archived_chats(50))
+                    }
+                }
+                if hist_chat_id != 0 {
+                    if s.selected_chat_id == .Some(hist_chat_id) {
+                        if should_auto_fetch_more_history(s, hist_chat_id) {
+                            fetch_history_page(mut s, hist_chat_id, true)
+                        }
+                        mark_latest_read(mut s, hist_chat_id)
+                    }
+                }
+                if new_msg_chat_id != 0 && new_msg_id != 0 {
+                    if s.selected_chat_id == .Some(new_msg_chat_id) {
+                        let ids: Vec<i64> = [new_msg_id]
+                        send_td_safe(mut s, req_view_messages(new_msg_chat_id, ids))
+                    }
+                }
+                count += 1
+            }
+        }
+    }
+    let folder_reqs = next_folder_detail_requests(mut s.rich)
+    for i in 0..folder_reqs.len() {
+        send_td_safe(mut s, req_get_chat_folder(folder_reqs[i]))
+    }
+    let downloads = next_avatar_downloads(mut s)
+    for i in 0..downloads.len() {
+        send_td_safe(mut s, req_download_file(downloads[i]))
+    }
+    let visible = selected_messages(s)
+    let media_downloads = next_media_downloads(mut s.rich, visible)
+    for i in 0..media_downloads.len() {
+        send_td_safe(mut s, req_download_file(media_downloads[i]))
+    }
+}
+
+priv fn submit_tdlib_params(mut s: AppState) needs { TdJson } {
+    let api_id: i64 = std.num.parse_i64(s.api_id_input.trim()) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+    let api_hash = s.api_hash_input.trim()
+    if api_id <= 0 || api_hash.is_empty() {
+        s.status_banner = "Enter a valid numeric API ID and API Hash from my.telegram.org."
+        return
+    }
+    s.status_banner = ""
+    s.tdlib_params_sent = true
+    let db_dir = if !s.db_dir.is_empty() {
+        s.db_dir.clone()
+    } else {
+        default_tdlib_dirs(.None, .None, .None, .None).db_dir
+    }
+    let files_dir = if !s.files_dir.is_empty() {
+        s.files_dir.clone()
+    } else {
+        default_tdlib_dirs(.None, .None, .None, .None).files_dir
+    }
+    send_td_safe(mut s, req_set_tdlib_params(api_id, api_hash, db_dir, files_dir))
+}
+
+priv fn fetch_history_page(mut s: AppState, chat_id: i64, is_auto: bool) needs { TdJson } {
+    mark_history_requested(mut s, chat_id, is_auto)
+    let from_id = oldest_message_id(s, chat_id)
+    send_td_safe(mut s, req_get_chat_history(chat_id, from_id, 50))
+}
+
+priv fn mark_latest_read(mut s: AppState, chat_id: i64) needs { TdJson } {
+    match s.messages_by_chat.lookup(chat_id) {
+        .Some(xs) => {
+            if !xs.is_empty() {
+                let newest = xs[xs.len() - 1].id
+                if newest != 0 {
+                    let ids: Vec<i64> = [newest]
+                    send_td_safe(mut s, req_view_messages(chat_id, ids))
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn send_td_safe(mut s: AppState, req: str) needs { TdJson } {
+    if s.td_client_id <= 0 {
+        return
+    }
+    send_json(s.td_client_id, req) catch {
+        std.Malformed { .. } => {
+            s.status_banner = "Failed to encode TDLib request as C string."
+        }
+    }
+}
+
+priv fn decode_and_upload_image(
+    mut r: ui.app.Runner<ui.app.Main, AppMsg>,
+    path: str,
+    max_bytes: u64,
+) -> Option<u32> needs { std.sys.Fs, ui.WindowHost } {
+    let raw_bytes: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, max_bytes)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let bytes = match raw_bytes {
+        .Some(b) => b
+        .None => return .None
+    }
+    let decoded: Option<image.Image> = try {
+        .Some(image.decode(bytes.view_of(), image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Option.None
+    }
+    let img = match move decoded {
+        .Some(i) => i
+        .None => return .None
+    }
+    let uploaded_raw: u32 = 0u32
+    let ok = r.with_window(ui.app.MAIN) { mut sh =>
+        let img_id = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+        uploaded_raw = img_id.raw
+    }
+    if ok && uploaded_raw != 0u32 {
+        .Some(uploaded_raw)
+    } else {
+        .None
+    }
+}
+
+priv fn detect_local_tz_offset() -> i64 needs { std.sys.Clock } {
+    let now_ts = std.sys.Clock.wall()
+    let utc = std.time.utc(now_ts)
+    let utc_secs = std.time.days_from_civil(utc.date) * 86400
+        + utc.time.hour.to_i64() * 3600
+        + utc.time.minute.to_i64() * 60
+        + utc.time.second.to_i64()
+    let loc_secs: i64 = try {
+        let loc = std.time.local(now_ts)?
+        std.time.days_from_civil(loc.date) * 86400
+            + loc.time.hour.to_i64() * 3600
+            + loc.time.minute.to_i64() * 60
+            + loc.time.second.to_i64()
+    } catch {
+        std.sys.IoError { .. } => utc_secs
+    }
+    loc_secs - utc_secs
+}

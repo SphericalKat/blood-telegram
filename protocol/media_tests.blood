@@ -1,0 +1,248 @@
+namespace blood_telegram
+
+test "rich request builders emit exact TDLib JSON payloads" {
+    let reply = req_send_reply_message(101, 55, "hi \"there\"")
+    assert reply == "{\"@type\":\"sendMessage\",\"chat_id\":101,\"reply_to\":{\"@type\":\"inputMessageReplyToMessage\",\"message_id\":55},\"input_message_content\":{\"@type\":\"inputMessageText\",\"text\":{\"@type\":\"formattedText\",\"text\":\"hi \\\"there\\\"\"}}}"
+
+    let edit = req_edit_text_message(101, 55, "updated\ntext")
+    assert edit == "{\"@type\":\"editMessageText\",\"chat_id\":101,\"message_id\":55,\"input_message_content\":{\"@type\":\"inputMessageText\",\"text\":{\"@type\":\"formattedText\",\"text\":\"updated\\ntext\"}}}"
+
+    let del_ids: Vec<i64> = [11, 22, 33]
+    let del_req = req_delete_messages(101, del_ids, true)
+    assert del_req == "{\"@type\":\"deleteMessages\",\"chat_id\":101,\"message_ids\":[11,22,33],\"revoke\":true}"
+
+    let del_local = req_delete_messages(101, [11], false)
+    assert del_local.contains("\"revoke\":false")
+
+    let add_rx = req_add_reaction(101, 55, "👍")
+    assert add_rx == "{\"@type\":\"addMessageReaction\",\"chat_id\":101,\"message_id\":55,\"reaction_type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":\"👍\"},\"is_big\":false,\"update_recent_reactions\":true}"
+
+    let rem_rx = req_remove_reaction(101, 55, "❤️")
+    assert rem_rx == "{\"@type\":\"removeMessageReaction\",\"chat_id\":101,\"message_id\":55,\"reaction_type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":\"❤️\"}}"
+
+    let typing = req_send_typing_action(101)
+    assert typing == "{\"@type\":\"sendChatAction\",\"chat_id\":101,\"action\":{\"@type\":\"chatActionTyping\"}}"
+
+    let search = req_search_chat_messages(101, "hello \"world\"", 25)
+    assert search == "{\"@type\":\"searchChatMessages\",\"@extra\":\"search:101\",\"chat_id\":101,\"query\":\"hello \\\"world\\\"\",\"from_message_id\":0,\"offset\":0,\"limit\":25}"
+
+    let mute_on = req_toggle_chat_mute(101, true)
+    assert mute_on == "{\"@type\":\"setChatNotificationSettings\",\"chat_id\":101,\"notification_settings\":{\"@type\":\"chatNotificationSettings\",\"use_default_mute_for\":false,\"mute_for\":2147483647}}"
+
+    let mute_off = req_toggle_chat_mute(101, false)
+    assert mute_off.contains("\"mute_for\":0")
+
+    let pin_on = req_toggle_chat_pinned(101, true)
+    assert pin_on == "{\"@type\":\"toggleChatIsPinned\",\"chat_list\":{\"@type\":\"chatListMain\"},\"chat_id\":101,\"is_pinned\":true}"
+
+    let pin_off = req_toggle_chat_pinned(101, false)
+    assert pin_off.contains("\"is_pinned\":false")
+}
+
+test "parse_rich_td_event handles presence, typing, read outbox, folders, mute, pin" {
+    let online = "{\"@type\":\"updateUserStatus\",\"user_id\":7,\"status\":{\"@type\":\"userStatusOnline\",\"expires\":1700000100}}"
+    assert parse_rich_td_event(online) == RichTdEvent.UserStatusUpdated { user_id: 7, status: UserPresence.Online }
+
+    let recently = "{\"@type\":\"updateUserStatus\",\"user_id\":8,\"status\":{\"@type\":\"userStatusRecently\"}}"
+    assert parse_rich_td_event(recently) == RichTdEvent.UserStatusUpdated { user_id: 8, status: UserPresence.Recently }
+
+    let offline = "{\"@type\":\"updateUserStatus\",\"user_id\":9,\"status\":{\"@type\":\"userStatusOffline\",\"was_online\":1700000000}}"
+    assert parse_rich_td_event(offline) == RichTdEvent.UserStatusUpdated { user_id: 9, status: UserPresence.Offline(1700000000) }
+
+    let last_week = "{\"@type\":\"updateUserStatus\",\"user_id\":10,\"status\":{\"@type\":\"userStatusLastWeek\"}}"
+    assert parse_rich_td_event(last_week) == RichTdEvent.UserStatusUpdated { user_id: 10, status: UserPresence.LastWeek }
+
+    let last_month = "{\"@type\":\"updateUserStatus\",\"user_id\":11,\"status\":{\"@type\":\"userStatusLastMonth\"}}"
+    assert parse_rich_td_event(last_month) == RichTdEvent.UserStatusUpdated { user_id: 11, status: UserPresence.LastMonth }
+
+    let empty = "{\"@type\":\"updateUserStatus\",\"user_id\":12,\"status\":{\"@type\":\"userStatusEmpty\"}}"
+    assert parse_rich_td_event(empty) == RichTdEvent.UserStatusUpdated { user_id: 12, status: UserPresence.Empty }
+
+    let typing_on = "{\"@type\":\"updateChatAction\",\"chat_id\":42,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":7},\"action\":{\"@type\":\"chatActionTyping\"}}"
+    assert parse_rich_td_event(typing_on) == RichTdEvent.ChatActionUpdated { chat_id: 42, sender_user_id: 7, is_typing: true }
+
+    let typing_off = "{\"@type\":\"updateChatAction\",\"chat_id\":42,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":7},\"action\":{\"@type\":\"chatActionCancel\"}}"
+    assert parse_rich_td_event(typing_off) == RichTdEvent.ChatActionUpdated { chat_id: 42, sender_user_id: 7, is_typing: false }
+
+    let outbox = "{\"@type\":\"updateChatReadOutbox\",\"chat_id\":42,\"last_read_outbox_message_id\":999}"
+    assert parse_rich_td_event(outbox) == RichTdEvent.ChatReadOutbox { chat_id: 42, last_read_outbox_message_id: 999 }
+
+    let folders = "{\"@type\":\"updateChatFolders\",\"chat_folders\":[{\"id\":1,\"name\":{\"@type\":\"chatFolderName\",\"text\":{\"@type\":\"formattedText\",\"text\":\"Work\"}}},{\"id\":2,\"title\":\"Friends\"}]}"
+    match parse_rich_td_event(folders) {
+        RichTdEvent.ChatFoldersUpdated { folders } => {
+            assert folders.len() == 2
+            assert folders[0] == ChatFolder { id: 1, title: "Work" }
+            assert folders[1] == ChatFolder { id: 2, title: "Friends" }
+        }
+        _ => assert false
+    }
+
+    let notif = "{\"@type\":\"updateChatNotificationSettings\",\"chat_id\":42,\"notification_settings\":{\"@type\":\"chatNotificationSettings\",\"mute_for\":3600}}"
+    assert parse_rich_td_event(notif) == RichTdEvent.ChatNotificationSettings { chat_id: 42, mute_for: 3600 }
+
+    let pinned = "{\"@type\":\"updateChatPosition\",\"chat_id\":42,\"position\":{\"list\":{\"@type\":\"chatListMain\"},\"order\":\"1234\",\"is_pinned\":true}}"
+    assert parse_rich_td_event(pinned) == RichTdEvent.ChatPinnedUpdated { chat_id: 42, is_pinned: true }
+}
+
+test "parse_rich_td_event handles reactions, edits, deletes, search, and bad json" {
+    let rx = "{\"@type\":\"updateMessageInteractionInfo\",\"chat_id\":42,\"message_id\":100,\"interaction_info\":{\"reactions\":{\"reactions\":[{\"type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":\"👍\"},\"total_count\":3,\"is_chosen\":true},{\"type\":{\"@type\":\"reactionTypeCustomEmoji\",\"custom_emoji_id\":\"99\"},\"total_count\":1,\"is_chosen\":false},{\"type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":\"❤️\"},\"total_count\":2,\"is_chosen\":false}]}}}"
+    match parse_rich_td_event(rx) {
+        RichTdEvent.MessageReactionsUpdated { chat_id, message_id, reactions } => {
+            assert chat_id == 42
+            assert message_id == 100
+            assert reactions.len() == 2
+            assert reactions[0] == ReactionChip { emoji: "👍", count: 3, is_chosen: true }
+            assert reactions[1] == ReactionChip { emoji: "❤️", count: 2, is_chosen: false }
+        }
+        _ => assert false
+    }
+
+    let edit = "{\"@type\":\"updateMessageContent\",\"chat_id\":42,\"message_id\":100,\"new_content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"edited body\"}}}"
+    assert parse_rich_td_event(edit) == RichTdEvent.MessageEdited { chat_id: 42, message_id: 100, new_text: "edited body" }
+
+    let del = "{\"@type\":\"updateDeleteMessages\",\"chat_id\":42,\"message_ids\":[10,20,30],\"is_permanent\":true}"
+    match parse_rich_td_event(del) {
+        RichTdEvent.MessagesDeleted { chat_id, message_ids } => {
+            assert chat_id == 42
+            assert message_ids.len() == 3
+            assert message_ids[0] == 10
+            assert message_ids[2] == 30
+        }
+        _ => assert false
+    }
+
+    let search = "{\"@type\":\"foundChatMessages\",\"@extra\":\"search:42\",\"total_count\":1,\"messages\":[{\"id\":77,\"chat_id\":42,\"is_outgoing\":false,\"date\":1700001000,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":5},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"found me\"}}}]}"
+    match parse_rich_td_event(search) {
+        RichTdEvent.SearchMessagesResult { chat_id, messages } => {
+            assert chat_id == 42
+            assert messages.len() == 1
+            assert messages[0].id == 77
+            assert messages[0].text == "found me"
+            assert messages[0].sender_name == "User 5"
+        }
+        _ => assert false
+    }
+
+    assert parse_rich_td_event("{\"@type\":\"updateOption\",\"name\":\"x\"}") is RichTdEvent.None
+    assert parse_rich_td_event("{not json") is RichTdEvent.None
+}
+
+test "parse_message_media_and_reply parses photo sizes, reply, reactions, sticker, and document" {
+    let photo_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":501,\"chat_id\":42,\"reply_to\":{\"@type\":\"messageReplyToMessage\",\"message_id\":400},\"interaction_info\":{\"reactions\":{\"reactions\":[{\"type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":\"🔥\"},\"total_count\":4,\"is_chosen\":true}]}},\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"s\",\"width\":90,\"height\":60,\"photo\":{\"id\":1,\"local\":{\"path\":\"/tmp/s.jpg\",\"is_downloading_completed\":true}}},{\"type\":\"m\",\"width\":320,\"height\":240,\"photo\":{\"id\":2,\"local\":{\"path\":\"/tmp/m.jpg\",\"is_downloading_completed\":true}}},{\"type\":\"x\",\"width\":1280,\"height\":960,\"photo\":{\"id\":3,\"local\":{\"path\":\"/tmp/x.jpg\",\"is_downloading_completed\":true}}}]}}}}"
+    let evs = parse_message_media_and_reply(photo_msg)
+    assert evs.len() == 2
+    match evs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, chat_id, media, reply_to_message_id } => {
+            assert message_id == 501
+            assert chat_id == 42
+            assert reply_to_message_id == 400
+            assert media == MediaAttachment { file_id: 2, local_path: "/tmp/m.jpg", width: 320, height: 240, kind: "photo", file_name: "" }
+        }
+        _ => assert false
+    }
+    match evs[1] {
+        RichTdEvent.MessageReactionsUpdated { chat_id, message_id, reactions } => {
+            assert chat_id == 42
+            assert message_id == 501
+            assert reactions.len() == 1
+            assert reactions[0] == ReactionChip { emoji: "🔥", count: 4, is_chosen: true }
+        }
+        _ => assert false
+    }
+
+    let large_only = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":502,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"y\",\"width\":800,\"height\":600,\"photo\":{\"id\":10,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}},{\"type\":\"w\",\"width\":1600,\"height\":1200,\"photo\":{\"id\":11,\"local\":{\"path\":\"/tmp/w.jpg\",\"is_downloading_completed\":true}}}]}}}}"
+    let large_evs = parse_message_media_and_reply(large_only)
+    assert large_evs.len() == 1
+    match large_evs[0] {
+        RichTdEvent.MessageMediaParsed { media, .. } => {
+            assert media.file_id == 11
+            assert media.width == 1600
+            assert media.height == 1200
+            assert media.local_path == "/tmp/w.jpg"
+        }
+        _ => assert false
+    }
+
+    let batch = "{\"@type\":\"messages\",\"messages\":[{\"id\":601,\"chat_id\":42,\"content\":{\"@type\":\"messageSticker\",\"sticker\":{\"width\":512,\"height\":512,\"format\":{\"@type\":\"stickerFormatTgs\"},\"thumbnail\":{\"width\":128,\"height\":128,\"file\":{\"id\":21,\"local\":{\"path\":\"/tmp/t.webp\",\"is_downloading_completed\":true}}},\"sticker\":{\"id\":22,\"local\":{\"path\":\"/tmp/s.tgs\",\"is_downloading_completed\":true}}}}},{\"id\":602,\"chat_id\":42,\"content\":{\"@type\":\"messageDocument\",\"document\":{\"file_name\":\"notes.pdf\",\"document\":{\"id\":30,\"local\":{\"path\":\"/tmp/notes.pdf\",\"is_downloading_completed\":false}}}}},{\"id\":603,\"chat_id\":42,\"reply_to\":{\"@type\":\"messageReplyToMessage\",\"message_id\":600},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"reply only\"}}}]}"
+    let batch_evs = parse_message_media_and_reply(batch)
+    assert batch_evs.len() == 3
+    match batch_evs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, media, .. } => {
+            assert message_id == 601
+            assert media == MediaAttachment { file_id: 21, local_path: "/tmp/t.webp", width: 128, height: 128, kind: "sticker", file_name: "" }
+        }
+        _ => assert false
+    }
+    match batch_evs[1] {
+        RichTdEvent.MessageMediaParsed { message_id, media, .. } => {
+            assert message_id == 602
+            assert media == MediaAttachment { file_id: 30, local_path: "", width: 0, height: 0, kind: "document", file_name: "notes.pdf" }
+        }
+        _ => assert false
+    }
+    match batch_evs[2] {
+        RichTdEvent.MessageMediaParsed { message_id, media, reply_to_message_id, .. } => {
+            assert message_id == 603
+            assert reply_to_message_id == 600
+            assert media.file_id == 0
+            assert media.kind == ""
+        }
+        _ => assert false
+    }
+}
+
+test "parity request builders and events: folder details, archived chats, user photo, pinned" {
+    let get_folder = req_get_chat_folder(7)
+    assert get_folder == "{\"@type\":\"getChatFolder\",\"@extra\":\"folder:7\",\"chat_folder_id\":7}"
+
+    let load_arch = req_load_archived_chats(100)
+    assert load_arch == "{\"@type\":\"loadChats\",\"@extra\":\"load_archived\",\"chat_list\":{\"@type\":\"chatListArchive\"},\"limit\":100}"
+
+    let get_pinned = req_get_pinned_message(42)
+    assert get_pinned == "{\"@type\":\"searchChatMessages\",\"@extra\":\"pinned:42\",\"chat_id\":42,\"query\":\"\",\"from_message_id\":0,\"offset\":0,\"limit\":1,\"filter\":{\"@type\":\"searchMessagesFilterPinned\"}}"
+
+    let user_photo = "{\"@type\":\"updateUser\",\"user\":{\"id\":55,\"profile_photo\":{\"small\":{\"id\":701,\"local\":{\"path\":\"/tmp/u55.jpg\",\"is_downloading_completed\":true}}}}}"
+    assert parse_rich_td_event(user_photo) == RichTdEvent.UserPhotoUpdated { user_id: 55, photo_file_id: 701, local_path: "/tmp/u55.jpg" }
+
+    let user_no_photo = "{\"@type\":\"updateUser\",\"user\":{\"id\":56,\"profile_photo\":null}}"
+    assert parse_rich_td_event(user_no_photo) is RichTdEvent.None
+
+    let folder_json = "{\"@type\":\"chatFolder\",\"@extra\":\"folder:7\",\"name\":{\"@type\":\"chatFolderName\",\"text\":{\"@type\":\"formattedText\",\"text\":\"Work\"}},\"included_chat_ids\":[1,2],\"excluded_chat_ids\":[3],\"include_groups\":true,\"include_channels\":false,\"include_bots\":true,\"include_contacts\":false,\"exclude_muted\":true,\"exclude_read\":false,\"exclude_archived\":true}"
+    match parse_rich_td_event(folder_json) {
+        RichTdEvent.ChatFolderDetails {
+            folder_id,
+            title,
+            included_chat_ids,
+            excluded_chat_ids,
+            include_groups,
+            include_channels,
+            include_bots,
+            include_contacts,
+            exclude_muted,
+            exclude_read,
+            exclude_archived,
+        } => {
+            assert folder_id == 7
+            assert title == "Work"
+            assert included_chat_ids.len() == 2
+            assert included_chat_ids[0] == 1
+            assert included_chat_ids[1] == 2
+            assert excluded_chat_ids.len() == 1
+            assert excluded_chat_ids[0] == 3
+            assert include_groups
+            assert !include_channels
+            assert include_bots
+            assert !include_contacts
+            assert exclude_muted
+            assert !exclude_read
+            assert exclude_archived
+        }
+        _ => assert false
+    }
+
+    let pinned_json = "{\"@type\":\"foundChatMessages\",\"@extra\":\"pinned:42\",\"total_count\":1,\"messages\":[{\"id\":88,\"chat_id\":42,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"Important rules\"}}}]}"
+    assert parse_rich_td_event(pinned_json) == RichTdEvent.PinnedMessageLoaded { chat_id: 42, message_id: 88, text: "Important rules" }
+
+    let pinned_empty = "{\"@type\":\"foundChatMessages\",\"@extra\":\"pinned:42\",\"total_count\":0,\"messages\":[]}"
+    assert parse_rich_td_event(pinned_empty) == RichTdEvent.PinnedMessageLoaded { chat_id: 42, message_id: 0, text: "" }
+}

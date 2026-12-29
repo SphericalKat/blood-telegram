@@ -1,0 +1,243 @@
+namespace blood_telegram
+
+test "state sorts chats by order descending and applies updates" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    assert s.auth == AuthState.Ready
+
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 1, title: "Older", last_message: "a", unread_count: 0, order: 100
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 2, title: "Newer", last_message: "b", unread_count: 1, order: 200
+    }))
+    assert s.chats.len() == 2
+    assert s.chats[0].id == 2
+    assert s.chats[1].id == 1
+
+    apply_event(mut s, TdEvent.ChatUpdated {
+        chat_id: 1,
+        last_message: .Some("bumped"),
+        unread_count: .Some(5),
+        order: .Some(300),
+        last_date: .Some(1700009999),
+    })
+    assert s.chats[0].id == 1
+    assert s.chats[0].last_message == "bumped"
+    assert s.chats[0].unread_count == 5
+    assert s.chats[0].last_date == 1700009999
+}
+
+test "state loads sorted history and appends new messages" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 10, title: "Dev", last_message: "", unread_count: 0, order: 10
+    }))
+    select_chat(mut s, 10)
+
+    let batch: Vec<Message> = [
+        Message { id: 2, chat_id: 10, sender_name: "You", is_outgoing: true, text: "second", date: 200 },
+        Message { id: 1, chat_id: 10, sender_name: "User 5", is_outgoing: false, text: "first", date: 100 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 10, messages: move batch })
+    let msgs = selected_messages(s)
+    assert msgs.len() == 2
+    assert msgs[0].id == 1
+    assert msgs[1].id == 2
+
+    apply_event(mut s, TdEvent.NewMessage(Message {
+        id: 3, chat_id: 10, sender_name: "User 5", is_outgoing: false, text: "third", date: 300
+    }))
+    let msgs2 = selected_messages(s)
+    assert msgs2.len() == 3
+    assert msgs2[2].text == "third"
+    assert s.chats[0].last_message == "third"
+}
+
+test "state records and clears error banner" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ErrorEvent { code: 401, message: "UNAUTHORIZED" })
+    assert s.status_banner == "Error 401: UNAUTHORIZED"
+    clear_status(mut s)
+    assert s.status_banner == ""
+}
+
+test "state toggles theme" {
+    let s = new_app_state()
+    assert s.dark_mode
+    toggle_theme(mut s)
+    assert !s.dark_mode
+    toggle_theme(mut s)
+    assert s.dark_mode
+}
+
+test "state filters chats and navigates prev/next" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 1, title: "Design Team", last_message: "Ship it", unread_count: 0, order: 300
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 2, title: "Blood Lang", last_message: "Zero RC", unread_count: 2, order: 200
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 3, title: "General", last_message: "design review tomorrow", unread_count: 0, order: 100
+    }))
+
+    assert filtered_chats(s).len() == 3
+
+    select_next_chat(mut s)
+    assert s.selected_chat_id == .Some(1)
+    select_next_chat(mut s)
+    assert s.selected_chat_id == .Some(2)
+    select_prev_chat(mut s)
+    assert s.selected_chat_id == .Some(1)
+    select_prev_chat(mut s)
+    assert s.selected_chat_id == .Some(1)
+
+    set_search_query(mut s, "DESIGN")
+    let f = filtered_chats(s)
+    assert f.len() == 2
+    assert f[0].id == 1
+    assert f[1].id == 3
+
+    select_chat(mut s, 2)
+    select_next_chat(mut s)
+    assert s.selected_chat_id == .Some(1)
+    select_next_chat(mut s)
+    assert s.selected_chat_id == .Some(3)
+    select_next_chat(mut s)
+    assert s.selected_chat_id == .Some(3)
+    select_prev_chat(mut s)
+    assert s.selected_chat_id == .Some(1)
+}
+
+test "state resets tdlib_params_sent and chats_requested on error and close" {
+    let s = new_app_state()
+    s.tdlib_params_sent = true
+    apply_event(mut s, TdEvent.ErrorEvent { code: 400, message: "Bad params" })
+    assert !s.tdlib_params_sent
+
+    s.tdlib_params_sent = true
+    s.chats_requested = true
+    s.connected = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    assert s.tdlib_params_sent
+    assert s.chats_requested
+
+    apply_event(mut s, TdEvent.ErrorEvent { code: 400, message: "Bad phone" })
+    assert s.tdlib_params_sent
+
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Closed))
+    assert !s.tdlib_params_sent
+    assert !s.chats_requested
+    assert !s.connected
+}
+
+test "state merges multi-page history and detects exhaustion" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 50, title: "History", last_message: "", unread_count: 0, order: 10
+    }))
+    select_chat(mut s, 50)
+    assert oldest_message_id(s, 50) == 0
+    assert should_auto_fetch_more_history(s, 50)
+
+    mark_history_requested(mut s, 50, true)
+    assert is_history_loading(s, 50)
+    assert !should_auto_fetch_more_history(s, 50)
+
+    let page1: Vec<Message> = [
+        Message { id: 30, chat_id: 50, sender_name: "User 1", is_outgoing: false, text: "m3", date: 300 },
+        Message { id: 20, chat_id: 50, sender_name: "User 1", is_outgoing: false, text: "m2", date: 200 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 50, messages: move page1 })
+    assert !is_history_loading(s, 50)
+    assert !is_history_exhausted(s, 50)
+    assert oldest_message_id(s, 50) == 20
+
+    // Older page merges without overwriting newer messages.
+    let page2: Vec<Message> = [
+        Message { id: 10, chat_id: 50, sender_name: "User 1", is_outgoing: false, text: "m1", date: 100 },
+        Message { id: 20, chat_id: 50, sender_name: "User 1", is_outgoing: false, text: "m2", date: 200 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 50, messages: move page2 })
+    let msgs = selected_messages(s)
+    assert msgs.len() == 3
+    assert msgs[0].id == 10
+    assert msgs[1].id == 20
+    assert msgs[2].id == 30
+    assert oldest_message_id(s, 50) == 10
+    assert !is_history_exhausted(s, 50)
+
+    // Duplicate-only page marks history exhausted.
+    let dup_page: Vec<Message> = [
+        Message { id: 10, chat_id: 50, sender_name: "User 1", is_outgoing: false, text: "m1", date: 100 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 50, messages: move dup_page })
+    assert is_history_exhausted(s, 50)
+    assert !should_auto_fetch_more_history(s, 50)
+
+    // Empty page also marks history exhausted.
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 51, title: "Empty", last_message: "", unread_count: 0, order: 5
+    }))
+    let empty_page: Vec<Message> = []
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 51, messages: move empty_page })
+    assert is_history_exhausted(s, 51)
+}
+
+test "state resolves sender names from updateUser" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.UserLoaded { id: 77, display_name: "Ada Lovelace" })
+
+    let incoming = Message {
+        id: 1, chat_id: 10, sender_name: "User 77", is_outgoing: false, text: "hi", date: 100, sender_user_id: 77
+    }
+    let unknown = Message {
+        id: 2, chat_id: 10, sender_name: "User 99", is_outgoing: false, text: "hey", date: 101, sender_user_id: 99
+    }
+    let outgoing = Message {
+        id: 3, chat_id: 10, sender_name: "User 77", is_outgoing: true, text: "yo", date: 102, sender_user_id: 77
+    }
+
+    assert resolve_sender_name(s, incoming) == "Ada Lovelace"
+    assert resolve_sender_name(s, unknown) == "User 99"
+    assert resolve_sender_name(s, outgoing) == "You"
+}
+
+test "state tracks avatar downloads, completed paths, and pending uploads" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 1, title: "Need DL", last_message: "", unread_count: 0, order: 100, photo_file_id: 11, photo_local_path: ""
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 2, title: "Ready", last_message: "", unread_count: 0, order: 90, photo_file_id: 22, photo_local_path: "/tmp/22.jpg"
+    }))
+
+    let dl1 = next_avatar_downloads(mut s)
+    assert dl1.len() == 1
+    assert dl1[0] == 11
+    let dl2 = next_avatar_downloads(mut s)
+    assert dl2.is_empty()
+
+    let uploads1 = pending_avatar_uploads(s, 4)
+    assert uploads1.len() == 1
+    assert uploads1[0].file_id == 22
+    assert uploads1[0].path == "/tmp/22.jpg"
+
+    apply_event(mut s, TdEvent.FileUpdated { file_id: 11, local_path: "/tmp/11.jpg", downloaded: true })
+    assert s.chats[0].photo_local_path == "/tmp/11.jpg"
+    let uploads2 = pending_avatar_uploads(s, 4)
+    assert uploads2.len() == 2
+
+    s.avatar_images.insert(22, 7u32)
+    assert chat_avatar_raw_id(s, s.chats[1]) == 7u32
+    assert chat_avatar_raw_id(s, s.chats[0]) == 0u32
+
+    let uploads3 = pending_avatar_uploads(s, 4)
+    assert uploads3.len() == 1
+    assert uploads3[0].file_id == 11
+
+    let _ = s.failed_avatar_files.insert(11)
+    assert pending_avatar_uploads(s, 4).is_empty()
+}

@@ -1,0 +1,39 @@
+namespace blood_telegram
+
+test "default_data_dir respects cross-platform precedence" {
+    let xdg = default_data_dir(.Some("/xdg"), .Some("/local"), .Some("/home/u"), .Some("/users/u"))
+    assert xdg == "/xdg/blood-telegram"
+
+    let local = default_data_dir(.None, .Some("/local"), .Some("/home/u"), .Some("/users/u"))
+    assert local == "/local/blood-telegram"
+
+    let home = default_data_dir(.None, .None, .Some("/home/u"), .Some("/users/u"))
+    assert home == "/home/u/.local/share/blood-telegram"
+
+    let profile = default_data_dir(.None, .None, .None, .Some("/users/u"))
+    assert profile == "/users/u/blood-telegram"
+
+    let fallback = default_data_dir(.None, .None, .None, .None)
+    assert fallback == "blood-telegram-data"
+}
+
+test "build_app_config parses api id and hash safely" {
+    let cfg = build_app_config(.Some(" 123456 "), .Some(" deadbeef "), .Some("/data"), .None, .None, .None)
+    assert cfg.api_id == 123456
+    assert cfg.api_hash == "deadbeef"
+    assert cfg.db_dir == "/data/blood-telegram/db"
+    assert cfg.files_dir == "/data/blood-telegram/files"
+
+    let bad = build_app_config(.Some("not-a-num"), .None, .None, .None, .None, .None)
+    assert bad.api_id == 0
+    assert bad.api_hash == ""
+}
+
+test "parse_dotenv parses comments, quotes, export, and whitespace" {
+    let raw = "# comment\n\nTELEGRAM_API_ID = 288216 \nexport TELEGRAM_API_HASH=\"abc123def\"\nSINGLE='quoted_val'\nIGNORED_LINE\n"
+    let env = parse_dotenv(raw)
+    assert env.lookup("TELEGRAM_API_ID") == .Some("288216")
+    assert env.lookup("TELEGRAM_API_HASH") == .Some("abc123def")
+    assert env.lookup("SINGLE") == .Some("quoted_val")
+    assert env.lookup("IGNORED_LINE") == .None
+}

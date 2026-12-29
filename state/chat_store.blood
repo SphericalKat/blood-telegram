@@ -1,0 +1,687 @@
+namespace blood_telegram
+
+@derive(Eq)
+pub enum ComposerMode {
+    Normal
+    Replying {
+        message_id: i64
+        sender: str
+        snippet: str
+    }
+    Editing {
+        message_id: i64
+        original_text: str
+    }
+}
+
+@derive(Eq)
+pub struct FolderTab {
+    id: i64 = 0
+    title: str = ""
+}
+
+@derive(Eq)
+pub struct ReactionBadge {
+    emoji: str = ""
+    count: i64 = 0
+    chosen: bool = false
+}
+
+@derive(Eq)
+pub struct InlineMedia {
+    file_id: i64 = 0
+    local_path: str = ""
+    width: i64 = 0
+    height: i64 = 0
+    kind: str = ""
+    file_name: str = ""
+}
+
+@derive(Eq)
+pub struct ChatFolderRule {
+    folder_id: i64 = 0
+    title: str = ""
+    included_chat_ids: Vec<i64> = []
+    excluded_chat_ids: Vec<i64> = []
+    include_groups: bool = false
+    include_channels: bool = false
+    include_bots: bool = false
+    include_contacts: bool = false
+    exclude_muted: bool = false
+    exclude_read: bool = false
+    exclude_archived: bool = false
+}
+
+@derive(Eq)
+pub struct PinnedMessageInfo {
+    message_id: i64 = 0
+    text: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum ContextMenuState {
+    None
+    MessageMenu {
+        chat_id: i64
+        message_id: i64
+    }
+    ChatMenu {
+        chat_id: i64
+    }
+}
+
+pub struct RichChatStore {
+    folders: Vec<FolderTab> = []
+    active_folder_id: i64 = 0
+    folder_rules: Map<i64, ChatFolderRule> = Map.new()
+    folder_details_requested: Set<i64> = Set.new()
+    viewing_archive: bool = false
+    archived_loaded: bool = false
+    active_nav_tab: i64 = 2
+    muted_chats: Set<i64> = Set.new()
+    pinned_chats: Set<i64> = Set.new()
+    pinned_by_chat: Map<i64, PinnedMessageInfo> = Map.new()
+    pinned_requested: Set<i64> = Set.new()
+    last_read_outbox: Map<i64, i64> = Map.new()
+    typing_by_chat: Map<i64, str> = Map.new()
+    user_status_text: Map<i64, str> = Map.new()
+    composer_mode: ComposerMode = ComposerMode.Normal
+    reactions_by_msg: Map<i64, Vec<ReactionBadge>> = Map.new()
+    reply_target_by_msg: Map<i64, i64> = Map.new()
+    media_by_msg: Map<i64, InlineMedia> = Map.new()
+    media_file_paths: Map<i64, str> = Map.new()
+    media_downloads_requested: Set<i64> = Set.new()
+    media_images: Map<i64, u32> = Map.new()
+    failed_media_files: Set<i64> = Set.new()
+    chat_search_open: bool = false
+    chat_search_query: str = ""
+    chat_search_results: Vec<Message> = []
+    info_drawer_open: bool = false
+    hovered_or_active_msg_id: i64 = 0
+    context_menu: ContextMenuState = ContextMenuState.None
+}
+
+pub fn new_rich_store() -> RichChatStore {
+    RichChatStore {}
+}
+
+pub fn set_folders(mut store: RichChatStore, move folders: Vec<FolderTab>) {
+    let cleaned: Vec<FolderTab> = []
+    let seen: Set<i64> = Set.new()
+    for i in 0..folders.len() {
+        let f = folders[i].clone()
+        if (f.id > 0 && !f.title.trim().is_empty() && seen.insert(f.id)) {
+            cleaned.push(move f)
+        }
+    }
+    store.folders = move cleaned
+    if (store.active_folder_id > 0 && !seen.contains(store.active_folder_id)) {
+        store.active_folder_id = 0
+    }
+}
+
+pub fn select_folder(mut store: RichChatStore, folder_id: i64) {
+    store.viewing_archive = false
+    if (folder_id == 0 || folder_id == -1) {
+        store.active_folder_id = folder_id
+        return
+    }
+    for i in 0..store.folders.len() {
+        if (store.folders[i].id == folder_id) {
+            store.active_folder_id = folder_id
+            return
+        }
+    }
+    store.active_folder_id = 0
+}
+
+pub fn set_folder_rule(mut store: RichChatStore, move rule: ChatFolderRule) {
+    if (rule.folder_id <= 0) {
+        return
+    }
+    store.folder_rules.insert(rule.folder_id, move rule)
+}
+
+pub fn next_folder_detail_requests(mut store: RichChatStore) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..store.folders.len() {
+        let fid = store.folders[i].id
+        if (fid > 0 && !store.folder_rules.contains(fid) && store.folder_details_requested.insert(fid)) {
+            out.push(fid)
+        }
+    }
+    out
+}
+
+pub fn chat_matches_folder(chat: Chat, store: RichChatStore, folder_id: i64) -> bool {
+    if (folder_id == 0) {
+        return !chat.is_archived
+    }
+    if (folder_id == -1) {
+        return !chat.is_archived && chat.unread_count > 0
+    }
+    match store.folder_rules.get_view(folder_id) {
+        .None => !chat.is_archived
+        .Some(rule) => {
+            for i in 0..rule.excluded_chat_ids.len() {
+                if (rule.excluded_chat_ids[i] == chat.id) {
+                    return false
+                }
+            }
+            for i in 0..rule.included_chat_ids.len() {
+                if (rule.included_chat_ids[i] == chat.id) {
+                    return true
+                }
+            }
+            if (rule.exclude_archived && chat.is_archived) {
+                return false
+            }
+            if (rule.exclude_muted && (chat.is_muted || store.muted_chats.contains(chat.id))) {
+                return false
+            }
+            if (rule.exclude_read && chat.unread_count <= 0) {
+                return false
+            }
+            if (rule.include_groups || rule.include_channels || rule.include_bots || rule.include_contacts) {
+                return true
+            }
+            false
+        }
+    }
+}
+
+pub fn folder_unread_count(chats: Vec<Chat>, store: RichChatStore, folder_id: i64) -> i64 {
+    if (folder_id > 0 && !store.folder_rules.contains(folder_id)) {
+        return 0
+    }
+    let total: i64 = 0
+    for i in 0..chats.len() {
+        if (chats[i].unread_count > 0 && chat_matches_folder(chats[i], store, folder_id)) {
+            total += 1
+        }
+    }
+    total
+}
+
+pub fn archived_chat_count(chats: Vec<Chat>) -> i64 {
+    let total: i64 = 0
+    for i in 0..chats.len() {
+        if (chats[i].is_archived) {
+            total += 1
+        }
+    }
+    total
+}
+
+pub fn toggle_viewing_archive(mut store: RichChatStore) {
+    store.viewing_archive = !store.viewing_archive
+}
+
+pub fn set_pinned_message(mut store: RichChatStore, chat_id: i64, message_id: i64, text: str) {
+    if (chat_id == 0) {
+        return
+    }
+    if (message_id <= 0 && text.trim().is_empty()) {
+        let _ = store.pinned_by_chat.remove(chat_id)
+    } else {
+        store.pinned_by_chat.insert(chat_id, PinnedMessageInfo {
+            message_id,
+            text: text.clone(),
+        })
+    }
+}
+
+pub fn pinned_message_for(store: RichChatStore, chat_id: i64) -> Option<PinnedMessageInfo> {
+    store.pinned_by_chat.lookup(chat_id)
+}
+
+pub fn open_message_menu(mut store: RichChatStore, chat_id: i64, message_id: i64) {
+    if (chat_id == 0 || message_id <= 0) {
+        store.context_menu = ContextMenuState.None
+    } else {
+        store.context_menu = ContextMenuState.MessageMenu { chat_id, message_id }
+    }
+}
+
+pub fn open_chat_menu(mut store: RichChatStore, chat_id: i64) {
+    if (chat_id == 0) {
+        store.context_menu = ContextMenuState.None
+    } else {
+        store.context_menu = ContextMenuState.ChatMenu { chat_id }
+    }
+}
+
+pub fn close_context_menu(mut store: RichChatStore) {
+    store.context_menu = ContextMenuState.None
+}
+
+/// Returns sidebar folder tabs with built-in "All" (0) and "Unread" (-1) always prepended.
+pub fn folder_tabs(store: RichChatStore) -> Vec<FolderTab> {
+    let out: Vec<FolderTab> = [
+        FolderTab { id: 0, title: "All" },
+        FolderTab { id: -1, title: "Unread" },
+    ]
+    for i in 0..store.folders.len() {
+        let f = store.folders[i].clone()
+        if (f.id > 0 && !f.title.is_empty()) {
+            out.push(move f)
+        }
+    }
+    out
+}
+
+/// Filters chats for the active folder (or archive view) and places pinned chats first while preserving order.
+pub fn filter_chats_by_folder(chats: Vec<Chat>, store: RichChatStore) -> Vec<Chat> {
+    let pinned: Vec<Chat> = []
+    let unpinned: Vec<Chat> = []
+    for i in 0..chats.len() {
+        if (store.viewing_archive) {
+            if (!chats[i].is_archived) {
+                continue
+            }
+        } else if (!chat_matches_folder(chats[i], store, store.active_folder_id)) {
+            continue
+        }
+        if (chats[i].is_pinned || store.pinned_chats.contains(chats[i].id)) {
+            pinned.push(chats[i].clone())
+        } else {
+            unpinned.push(chats[i].clone())
+        }
+    }
+    for i in 0..unpinned.len() {
+        pinned.push(unpinned[i].clone())
+    }
+    pinned
+}
+
+pub fn set_chat_muted(mut store: RichChatStore, chat_id: i64, muted: bool) {
+    if (chat_id == 0) {
+        return
+    }
+    if (muted) {
+        let _ = store.muted_chats.insert(chat_id)
+    } else {
+        let _ = store.muted_chats.remove(chat_id)
+    }
+}
+
+pub fn is_chat_muted(store: RichChatStore, chat_id: i64) -> bool {
+    store.muted_chats.contains(chat_id)
+}
+
+pub fn set_chat_pinned(mut store: RichChatStore, chat_id: i64, pinned: bool) {
+    if (chat_id == 0) {
+        return
+    }
+    if (pinned) {
+        let _ = store.pinned_chats.insert(chat_id)
+    } else {
+        let _ = store.pinned_chats.remove(chat_id)
+    }
+}
+
+pub fn is_chat_pinned(store: RichChatStore, chat_id: i64) -> bool {
+    store.pinned_chats.contains(chat_id)
+}
+
+/// Advances the read watermark monotonically for outgoing messages in a chat.
+pub fn set_last_read_outbox(mut store: RichChatStore, chat_id: i64, msg_id: i64) {
+    if (chat_id == 0 || msg_id <= 0) {
+        return
+    }
+    let prev = match store.last_read_outbox.lookup(chat_id) {
+        .Some(id) => id
+        .None => 0
+    }
+    if (msg_id > prev) {
+        store.last_read_outbox.insert(chat_id, msg_id)
+    }
+}
+
+pub fn is_outgoing_message_read(store: RichChatStore, chat_id: i64, msg_id: i64) -> bool {
+    if (msg_id <= 0) {
+        return false
+    }
+    match store.last_read_outbox.lookup(chat_id) {
+        .Some(last_read) => last_read >= msg_id
+        .None => false
+    }
+}
+
+pub fn set_typing(mut store: RichChatStore, chat_id: i64, label: str) {
+    if (chat_id == 0) {
+        return
+    }
+    let trimmed = label.trim()
+    if (trimmed.is_empty()) {
+        let _ = store.typing_by_chat.remove(chat_id)
+    } else {
+        store.typing_by_chat.insert(chat_id, move trimmed)
+    }
+}
+
+pub fn clear_typing(mut store: RichChatStore, chat_id: i64) {
+    let _ = store.typing_by_chat.remove(chat_id)
+}
+
+pub fn set_user_status(mut store: RichChatStore, user_id: i64, status: str) {
+    if (user_id == 0) {
+        return
+    }
+    let trimmed = status.trim()
+    if (trimmed.is_empty()) {
+        let _ = store.user_status_text.remove(user_id)
+    } else {
+        store.user_status_text.insert(user_id, move trimmed)
+    }
+}
+
+/// Priority: typing indicator -> user online status -> "Saved Messages" -> loading/count.
+pub fn chat_subtitle(store: RichChatStore, chat: Chat, msg_count: u64, loading_history: bool) -> str {
+    match store.typing_by_chat.lookup(chat.id) {
+        .Some(label) => {
+            if (!label.is_empty()) {
+                return label
+            }
+        }
+        .None => {}
+    }
+    match store.user_status_text.lookup(chat.id) {
+        .Some(status) => {
+            if (!status.is_empty()) {
+                return status
+            }
+        }
+        .None => {}
+    }
+    if (chat.title == "Saved Messages") {
+        return "Saved Messages"
+    }
+    if (loading_history) {
+        return "Loading history..."
+    }
+    if (msg_count == 0) {
+        return "No messages"
+    }
+    if (msg_count == 1) {
+        return "1 message"
+    }
+    "$msg_count messages"
+}
+
+pub fn start_reply(mut store: RichChatStore, msg_id: i64, sender: str, snippet: str) {
+    if (msg_id <= 0) {
+        return
+    }
+    store.composer_mode = ComposerMode.Replying {
+        message_id: msg_id,
+        sender: sender.clone(),
+        snippet: snippet.clone(),
+    }
+}
+
+pub fn start_edit(mut store: RichChatStore, msg_id: i64, original_text: str) {
+    if (msg_id <= 0) {
+        return
+    }
+    store.composer_mode = ComposerMode.Editing {
+        message_id: msg_id,
+        original_text: original_text.clone(),
+    }
+}
+
+pub fn cancel_composer_mode(mut store: RichChatStore) {
+    store.composer_mode = ComposerMode.Normal
+}
+
+pub fn set_message_reactions(mut store: RichChatStore, msg_id: i64, move reactions: Vec<ReactionBadge>) {
+    if (msg_id == 0) {
+        return
+    }
+    if (reactions.is_empty()) {
+        let _ = store.reactions_by_msg.remove(msg_id)
+    } else {
+        store.reactions_by_msg.insert(msg_id, move reactions)
+    }
+}
+
+pub fn message_reactions(store: RichChatStore, msg_id: i64) -> Vec<ReactionBadge> {
+    match store.reactions_by_msg.lookup(msg_id) {
+        .Some(list) => list
+        .None => []
+    }
+}
+
+pub fn set_message_reply_target(mut store: RichChatStore, msg_id: i64, reply_to_msg_id: i64) {
+    if (msg_id == 0) {
+        return
+    }
+    if (reply_to_msg_id <= 0) {
+        let _ = store.reply_target_by_msg.remove(msg_id)
+    } else {
+        store.reply_target_by_msg.insert(msg_id, reply_to_msg_id)
+    }
+}
+
+pub fn find_reply_preview(store: RichChatStore, msgs: Vec<Message>, msg_id: i64) -> Option<str> {
+    let target_id = match store.reply_target_by_msg.lookup(msg_id) {
+        .Some(id) => id
+        .None => return .None
+    }
+    if (target_id <= 0) {
+        return .None
+    }
+    for i in 0..msgs.len() {
+        if (msgs[i].id == target_id) {
+            let trimmed = msgs[i].text.trim()
+            if (!trimmed.is_empty()) {
+                return .Some(trimmed)
+            }
+            match store.media_by_msg.get_view(target_id) {
+                .Some(media) => {
+                    return .Some(media_fallback_label(media))
+                }
+                .None => {
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn register_message_media(mut store: RichChatStore, msg_id: i64, move media: InlineMedia) {
+    if (msg_id == 0) {
+        return
+    }
+    let next_path = media.local_path.clone()
+    if (media.file_id > 0) {
+        if (!next_path.is_empty()) {
+            store.media_file_paths.insert(media.file_id, next_path.clone())
+        } else {
+            match store.media_file_paths.lookup(media.file_id) {
+                .Some(known) => {
+                    if (!known.is_empty()) {
+                        next_path = move known
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let stored = InlineMedia {
+        file_id: media.file_id,
+        local_path: move next_path,
+        width: media.width,
+        height: media.height,
+        kind: media.kind,
+        file_name: media.file_name,
+    }
+    store.media_by_msg.insert(msg_id, move stored)
+}
+
+pub fn mark_media_file_ready(mut store: RichChatStore, file_id: i64, local_path: str) {
+    if (file_id <= 0 || local_path.is_empty()) {
+        return
+    }
+    store.media_file_paths.insert(file_id, local_path.clone())
+    let pending_ids: Vec<i64> = []
+    let keys = store.media_by_msg.keys_view()
+    for i in 0..keys.len() {
+        let mid = keys[i]
+        match store.media_by_msg.get_view(mid) {
+            .Some(m) => {
+                if (m.file_id == file_id && m.local_path != local_path) {
+                    pending_ids.push(mid)
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..pending_ids.len() {
+        let mid = pending_ids[i]
+        match store.media_by_msg.lookup(mid) {
+            .Some(cur) => {
+                store.media_by_msg.insert(mid, InlineMedia {
+                    file_id: cur.file_id,
+                    local_path: local_path.clone(),
+                    width: cur.width,
+                    height: cur.height,
+                    kind: cur.kind,
+                    file_name: cur.file_name,
+                })
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn next_media_downloads(mut store: RichChatStore, visible_msgs: Vec<Message>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..visible_msgs.len() {
+        let mid = visible_msgs[i].id
+        match store.media_by_msg.get_view(mid) {
+            .Some(m) => {
+                let fid = m.file_id
+                if (fid > 0 && !store.media_file_paths.contains(fid) && store.media_downloads_requested.insert(fid)) {
+                    out.push(fid)
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn pending_media_uploads(store: RichChatStore, limit: u64) -> Vec<AvatarUploadJob> {
+    let out: Vec<AvatarUploadJob> = []
+    if (limit == 0) {
+        return out
+    }
+    let keys = store.media_file_paths.keys_view()
+    for i in 0..keys.len() {
+        if (out.len() >= limit) {
+            break
+        }
+        let fid = keys[i]
+        if (fid <= 0 || store.media_images.contains(fid) || store.failed_media_files.contains(fid)) {
+            continue
+        }
+        if (is_document_only_file(store, fid)) {
+            continue
+        }
+        match store.media_file_paths.lookup(fid) {
+            .Some(path) => {
+                if (!path.is_empty()) {
+                    out.push(AvatarUploadJob { file_id: fid, path })
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn message_media_raw_id(store: RichChatStore, msg_id: i64) -> u32 {
+    match store.media_by_msg.get_view(msg_id) {
+        .Some(m) => {
+            if (m.file_id <= 0) {
+                return 0u32
+            }
+            match store.media_images.lookup(m.file_id) {
+                .Some(raw) => raw
+                .None => 0u32
+            }
+        }
+        .None => 0u32
+    }
+}
+
+pub fn toggle_chat_search(mut store: RichChatStore) {
+    store.chat_search_open = !store.chat_search_open
+    if (!store.chat_search_open) {
+        store.chat_search_query = ""
+        store.chat_search_results = []
+    }
+}
+
+pub fn set_chat_search_query(mut store: RichChatStore, q: str) {
+    store.chat_search_query = q.clone()
+    if (q.trim().is_empty()) {
+        store.chat_search_results = []
+    }
+}
+
+pub fn set_chat_search_results(mut store: RichChatStore, move results: Vec<Message>) {
+    store.chat_search_results = move results
+}
+
+pub fn toggle_info_drawer(mut store: RichChatStore) {
+    store.info_drawer_open = !store.info_drawer_open
+}
+
+pub fn toggle_active_message(mut store: RichChatStore, msg_id: i64) {
+    if (msg_id <= 0 || store.hovered_or_active_msg_id == msg_id) {
+        store.hovered_or_active_msg_id = 0
+    } else {
+        store.hovered_or_active_msg_id = msg_id
+    }
+}
+
+priv fn media_fallback_label(media: view InlineMedia) -> str {
+    if (media.kind == "photo") {
+        return "[Photo]"
+    }
+    if (media.kind == "sticker") {
+        return "[Sticker]"
+    }
+    if (media.kind == "document") {
+        if (!media.file_name.is_empty()) {
+            return media.file_name.clone()
+        }
+        return "[Document]"
+    }
+    if (!media.file_name.is_empty()) {
+        return media.file_name.clone()
+    }
+    "[Media]"
+}
+
+priv fn is_document_only_file(store: RichChatStore, file_id: i64) -> bool {
+    let saw_any = false
+    let keys = store.media_by_msg.keys_view()
+    for i in 0..keys.len() {
+        match store.media_by_msg.get_view(keys[i]) {
+            .Some(m) => {
+                if (m.file_id == file_id) {
+                    if (m.kind != "document") {
+                        return false
+                    }
+                    saw_any = true
+                }
+            }
+            .None => {}
+        }
+    }
+    saw_any
+}

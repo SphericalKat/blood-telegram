@@ -1,0 +1,707 @@
+namespace blood_telegram
+
+// Request builders
+
+pub fn req_set_tdlib_params(api_id: i64, api_hash: str, db_dir: str, files_dir: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"setTdlibParameters\",\"use_test_dc\":false,\"database_directory\":")
+    std.json.push_str(mut b, db_dir)
+    b.push_str(",\"files_directory\":")
+    std.json.push_str(mut b, files_dir)
+    b.push_str(",\"database_encryption_key\":\"\",\"use_file_database\":true,\"use_chat_info_database\":true,\"use_message_database\":true,\"use_secret_chats\":false,\"api_id\":")
+    b.push_i64(api_id)
+    b.push_str(",\"api_hash\":")
+    std.json.push_str(mut b, api_hash)
+    b.push_str(",\"system_language_code\":\"en\",\"device_model\":\"Desktop\",\"application_version\":\"0.1.0\"}")
+    finish_json(b)
+}
+
+pub fn req_set_phone(phone: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"setAuthenticationPhoneNumber\",\"phone_number\":")
+    std.json.push_str(mut b, phone)
+    b.push_str("}")
+    finish_json(b)
+}
+
+pub fn req_check_code(code: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"checkAuthenticationCode\",\"code\":")
+    std.json.push_str(mut b, code)
+    b.push_str("}")
+    finish_json(b)
+}
+
+pub fn req_check_password(password: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"checkAuthenticationPassword\",\"password\":")
+    std.json.push_str(mut b, password)
+    b.push_str("}")
+    finish_json(b)
+}
+
+pub fn req_load_chats(limit: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"loadChats\",\"@extra\":\"load_chats\",\"chat_list\":{\"@type\":\"chatListMain\"},\"limit\":")
+    b.push_i64(limit)
+    b.push_str("}")
+    finish_json(b)
+}
+
+pub fn req_get_chat_history(chat_id: i64, from_message_id: i64, limit: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getChatHistory\",\"@extra\":\"hist:")
+    b.push_i64(chat_id)
+    b.push_str("\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"from_message_id\":")
+    b.push_i64(from_message_id)
+    b.push_str(",\"offset\":0,\"limit\":")
+    b.push_i64(limit)
+    b.push_str(",\"only_local\":false}")
+    finish_json(b)
+}
+
+pub fn req_send_text_message(chat_id: i64, text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"sendMessage\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"input_message_content\":{\"@type\":\"inputMessageText\",\"text\":{\"@type\":\"formattedText\",\"text\":")
+    std.json.push_str(mut b, text)
+    b.push_str("}}}")
+    finish_json(b)
+}
+
+pub fn req_view_messages(chat_id: i64, message_ids: Vec<i64>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"viewMessages\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"message_ids\":[")
+    for i in 0..message_ids.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        b.push_i64(message_ids[i])
+    }
+    b.push_str("],\"force_read\":true}")
+    finish_json(b)
+}
+
+pub fn req_download_file(file_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"downloadFile\",\"file_id\":")
+    b.push_i64(file_id)
+    b.push_str(",\"priority\":16,\"offset\":0,\"limit\":0,\"synchronous\":false}")
+    finish_json(b)
+}
+
+pub fn req_close() -> str {
+    "{\"@type\":\"close\"}"
+}
+
+pub fn req_log_out() -> str {
+    "{\"@type\":\"logOut\"}"
+}
+
+pub fn req_get_authorization_state() -> str {
+    "{\"@type\":\"getAuthorizationState\"}"
+}
+
+pub fn req_set_log_verbosity(level: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":")
+    b.push_i64(level)
+    b.push_str("}")
+    finish_json(b)
+}
+
+// Event parser
+
+pub fn parse_td_event(raw_json: str) -> TdEvent {
+    parse_td_event_inner(raw_json) catch {
+        std.json.Bad { .. } => TdEvent.Ignored
+    }
+}
+
+priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
+    let raw_bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let kind = cur.str_or("@type", "")?
+    if (kind == "updateAuthorizationState") {
+        let auth_cur = cur.field("authorization_state")?
+        let auth_type = auth_cur.str_or("@type", "")?
+        match parse_auth_state(auth_type) {
+            .Some(st) => TdEvent.AuthStateChanged(st)
+            .None => TdEvent.Ignored
+        }
+    } else if (kind == "updateNewChat") {
+        let chat_cur = cur.field("chat")?
+        TdEvent.ChatLoaded(parse_chat(chat_cur)?)
+    } else if (kind == "updateChatLastMessage") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let last_msg = parse_last_message_preview(cur)?
+        let last_date = parse_last_message_date(cur)?
+        let order = parse_first_order(cur)?
+        TdEvent.ChatUpdated { chat_id, last_message: last_msg, unread_count: .None, order, last_date }
+    } else if (kind == "updateChatPosition") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let order: Option<i64> = match cur.opt_field("position")? {
+            .Some(pos_cur) => {
+                if (pos_cur.kind()? == .Object && is_main_or_unspecified_chat_list(pos_cur)?) {
+                    parse_td_i64_field(pos_cur, "order")?
+                } else {
+                    Option.None
+                }
+            }
+            .None => Option.None
+        }
+        TdEvent.ChatUpdated { chat_id, last_message: .None, unread_count: .None, order, last_date: .None }
+    } else if (kind == "updateChatReadInbox") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let unread = cur.opt_i64("unread_count")?
+        TdEvent.ChatUpdated { chat_id, last_message: .None, unread_count: unread, order: .None, last_date: .None }
+    } else if (kind == "updateUser") {
+        match cur.opt_field("user")? {
+            .Some(user_cur) => parse_user_loaded(user_cur)?
+            .None => TdEvent.Ignored
+        }
+    } else if (kind == "updateNewMessage") {
+        let msg_cur = cur.field("message")?
+        TdEvent.NewMessage(parse_message(msg_cur)?)
+    } else if (kind == "messages") {
+        let messages: Vec<Message> = []
+        let extra = cur.str_or("@extra", "")?
+        let chat_id = parse_hist_extra_chat_id(extra)
+        if (cur.opt_field("messages")? is .Some(arr_cur)) {
+            if (arr_cur.kind()? == .Array) {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(elem) => {
+                            let m = parse_message(elem)?
+                            if (chat_id == 0) {
+                                chat_id = m.chat_id
+                            }
+                            messages.push(move m)
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        TdEvent.HistoryLoaded { chat_id, messages }
+    } else if (kind == "updateFile") {
+        match cur.opt_field("file")? {
+            .Some(f_cur) => {
+                if (f_cur.kind()? == .Object) {
+                    let (file_id, local_path, downloaded) = parse_file_info(f_cur)?
+                    if (file_id > 0) {
+                        TdEvent.FileUpdated { file_id, local_path, downloaded }
+                    } else {
+                        TdEvent.Ignored
+                    }
+                } else {
+                    TdEvent.Ignored
+                }
+            }
+            .None => TdEvent.Ignored
+        }
+    } else if (kind == "file") {
+        // Direct response to downloadFile when a file is already cached or starts downloading.
+        let (file_id, local_path, downloaded) = parse_file_info(cur)?
+        if (file_id > 0) {
+            TdEvent.FileUpdated { file_id, local_path, downloaded }
+        } else {
+            TdEvent.Ignored
+        }
+    } else if (kind == "updateChatPhoto") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let (photo_file_id, local_path) = parse_chat_photo_small(cur)?
+        TdEvent.ChatPhotoUpdated { chat_id, photo_file_id, local_path }
+    } else if (kind == "error") {
+        let code = cur.i64_or("code", 0)?
+        let extra = cur.str_or("@extra", "")?
+        // TDLib returns 404 for loadChats once all chats in the list are loaded.
+        if (code == 404 && (extra == "load_chats" || extra == "load_archived")) {
+            return TdEvent.Ignored
+        }
+        let message = cur.str_or("message", "Unknown TDLib error")?
+        TdEvent.ErrorEvent { code, message }
+    } else {
+        TdEvent.Ignored
+    }
+}
+
+priv fn parse_auth_state(auth_type: str) -> Option<AuthState> {
+    if (auth_type == "authorizationStateWaitTdlibParameters") {
+        .Some(AuthState.WaitTdlibParams)
+    } else if (auth_type == "authorizationStateWaitPhoneNumber") {
+        .Some(AuthState.WaitPhoneNumber)
+    } else if (auth_type == "authorizationStateWaitCode") {
+        .Some(AuthState.WaitCode)
+    } else if (auth_type == "authorizationStateWaitPassword") {
+        .Some(AuthState.WaitPassword)
+    } else if (auth_type == "authorizationStateReady") {
+        .Some(AuthState.Ready)
+    } else if (auth_type == "authorizationStateClosed") {
+        .Some(AuthState.Closed)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_chat(c: std.json.Cursor) -> Chat fails { std.json.Bad } {
+    let id = c.i64_or("id", 0)?
+    let title = c.str_or("title", "")?
+    let unread_count = c.i64_or("unread_count", 0)?
+    let last_read_outbox_id = c.i64_or("last_read_outbox_message_id", 0)?
+    let is_muted = parse_chat_is_muted(c)?
+    let (last_message, last_date, last_message_id, last_message_is_outgoing, last_message_sender_id) = parse_last_message_meta(c)?
+    let (order_opt, is_pinned, is_archived) = parse_chat_positions(c)?
+    let order = match order_opt {
+        .Some(o) => o
+        .None => 0
+    }
+    let (photo_file_id, photo_local_path) = parse_chat_photo_small(c)?
+    Chat {
+        id,
+        title,
+        last_message,
+        unread_count,
+        order,
+        last_date,
+        photo_file_id,
+        photo_local_path,
+        last_message_id,
+        last_message_is_outgoing,
+        last_message_sender_id,
+        last_read_outbox_id,
+        is_muted,
+        is_pinned,
+        is_archived,
+    }
+}
+
+priv fn parse_chat_is_muted(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match c.opt_field("notification_settings")? {
+        .Some(ns_cur) => {
+            if (ns_cur.kind()? == .Object) {
+                ns_cur.i64_or("mute_for", 0)? > 0
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn parse_last_message_meta(c: std.json.Cursor) -> (str, i64, i64, bool, i64) fails { std.json.Bad } {
+    match c.opt_field("last_message")? {
+        .Some(msg_cur) => {
+            if (msg_cur.kind()? == .Object) {
+                let text = parse_message_text(msg_cur)?
+                let date = msg_cur.i64_or("date", 0)?
+                let msg_id = msg_cur.i64_or("id", 0)?
+                let is_outgoing = msg_cur.bool_or("is_outgoing", false)?
+                let sender_id = parse_sender_user_id(msg_cur)?
+                (text, date, msg_id, is_outgoing, sender_id)
+            } else {
+                ("", 0, 0, false, 0)
+            }
+        }
+        .None => ("", 0, 0, false, 0)
+    }
+}
+
+priv fn parse_file_info(f_cur: std.json.Cursor) -> (i64, str, bool) fails { std.json.Bad } {
+    let file_id = f_cur.i64_or("id", 0)?
+    let local_path = ""
+    let downloaded = false
+    match f_cur.opt_field("local")? {
+        .Some(loc_cur) => {
+            if (loc_cur.kind()? == .Object) {
+                downloaded = loc_cur.bool_or("is_downloading_completed", false)?
+                let p = loc_cur.str_or("path", "")?
+                if (downloaded && !p.is_empty()) {
+                    local_path = p
+                }
+            }
+        }
+        .None => {}
+    }
+    (file_id, local_path, downloaded)
+}
+
+priv fn parse_chat_photo_small(c: std.json.Cursor) -> (i64, str) fails { std.json.Bad } {
+    match c.opt_field("photo")? {
+        .Some(photo_cur) => {
+            if (photo_cur.kind()? != .Object) {
+                return (0, "")
+            }
+            match photo_cur.opt_field("small")? {
+                .Some(small_cur) => {
+                    if (small_cur.kind()? != .Object) {
+                        return (0, "")
+                    }
+                    let (fid, path, _dl) = parse_file_info(small_cur)?
+                    (fid, path)
+                }
+                .None => (0, "")
+            }
+        }
+        .None => (0, "")
+    }
+}
+
+priv fn parse_first_order(c: std.json.Cursor) -> Option<i64> fails { std.json.Bad } {
+    let (order, _is_pinned, _is_archived) = parse_chat_positions(c)?
+    order
+}
+
+priv fn parse_chat_positions(c: std.json.Cursor) -> (Option<i64>, bool, bool) fails { std.json.Bad } {
+    match c.opt_field("positions")? {
+        .Some(arr_cur) => {
+            if (arr_cur.kind()? != .Array) {
+                return (Option.None, false, false)
+            }
+            let iter = arr_cur
+            let main_order: Option<i64> = Option.None
+            let fallback: Option<i64> = Option.None
+            let is_pinned = false
+            let is_archived = false
+            loop {
+                match iter.next_elem()? {
+                    .Some(pos_cur) => {
+                        if (pos_cur.kind()? != .Object) {
+                            continue
+                        }
+                        let ord = parse_td_i64_field(pos_cur, "order")?
+                        let list_type = chat_list_type(pos_cur)?
+                        if (list_type == "" || list_type == "chatListMain") {
+                            if (main_order.is_none()) {
+                                main_order = ord
+                            }
+                            if (pos_cur.bool_or("is_pinned", false)?) {
+                                is_pinned = true
+                            }
+                        } else if (list_type == "chatListArchive") {
+                            if (ord is .Some(o) && o > 0) {
+                                is_archived = true
+                            }
+                        }
+                        if (fallback.is_none()) {
+                            fallback = ord
+                        }
+                    }
+                    .None => break
+                }
+            }
+            let order = if (main_order.is_some()) {
+                main_order
+            } else {
+                fallback
+            }
+            (order, is_pinned, is_archived)
+        }
+        .None => (Option.None, false, false)
+    }
+}
+
+priv fn chat_list_type(pos_cur: std.json.Cursor) -> str fails { std.json.Bad } {
+    match pos_cur.opt_field("list")? {
+        .Some(list_cur) => {
+            if (list_cur.kind()? == .Object) {
+                list_cur.str_or("@type", "")?
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn is_main_or_unspecified_chat_list(pos_cur: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let list_type = chat_list_type(pos_cur)?
+    list_type == "" || list_type == "chatListMain"
+}
+
+// TDLib JSON encodes int64 fields (such as chatPosition.order) as strings.
+priv fn parse_td_i64_field(c: std.json.Cursor, key: str) -> Option<i64> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(val_cur) => {
+            match val_cur.kind()? {
+                .Number => .Some(val_cur.as_i64()?)
+                .Str => {
+                    let raw = val_cur.as_str()?
+                    let parsed: Option<i64> = try {
+                        .Some(std.num.parse_i64(raw)?)
+                    } catch {
+                        std.Malformed { .. } => Option.None
+                        std.Overflow { .. } => Option.None
+                    }
+                    parsed
+                }
+                _ => Option.None
+            }
+        }
+        .None => Option.None
+    }
+}
+
+priv fn parse_last_message_preview(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    match c.opt_field("last_message")? {
+        .Some(msg_cur) => {
+            if (msg_cur.kind()? == .Object) {
+                .Some(parse_message_text(msg_cur)?)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn parse_last_message_date(c: std.json.Cursor) -> Option<i64> fails { std.json.Bad } {
+    match c.opt_field("last_message")? {
+        .Some(msg_cur) => {
+            if (msg_cur.kind()? == .Object) {
+                msg_cur.opt_i64("date")?
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn parse_hist_extra_chat_id(extra: str) -> i64 {
+    if (!extra.starts_with("hist:")) {
+        return 0
+    }
+    let rest = extra[5..extra.len()]
+    try {
+        std.num.parse_i64(rest)?
+    } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn parse_user_loaded(c: std.json.Cursor) -> TdEvent fails { std.json.Bad } {
+    let id = c.i64_or("id", 0)?
+    if (id == 0) {
+        return TdEvent.Ignored
+    }
+    let first = c.str_or("first_name", "")?.trim()
+    let last = c.str_or("last_name", "")?.trim()
+    let display_name = if (!first.is_empty() && !last.is_empty()) {
+        "$first $last"
+    } else if (!first.is_empty()) {
+        first
+    } else if (!last.is_empty()) {
+        last
+    } else {
+        match c.opt_field("usernames")? {
+            .Some(u_cur) => {
+                if (u_cur.kind()? == .Object) {
+                    let uname = u_cur.str_or("editable_username", "")?.trim()
+                    if (!uname.is_empty()) {
+                        "@$uname"
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                }
+            }
+            .None => ""
+        }
+    }
+    if (display_name.is_empty()) {
+        return TdEvent.Ignored
+    }
+    TdEvent.UserLoaded { id, display_name }
+}
+
+priv fn parse_message(c: std.json.Cursor) -> Message fails { std.json.Bad } {
+    let id = c.i64_or("id", 0)?
+    let chat_id = c.i64_or("chat_id", 0)?
+    let is_outgoing = c.bool_or("is_outgoing", false)?
+    let date = c.i64_or("date", 0)?
+    let text = parse_message_text(c)?
+    let sender_user_id = parse_sender_user_id(c)?
+    let sender_name = parse_sender_name(c, is_outgoing)?
+    Message { id, chat_id, sender_name, is_outgoing, text, date, sender_user_id }
+}
+
+priv fn parse_sender_user_id(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match c.opt_field("sender_id")? {
+        .Some(s_cur) => {
+            let st = s_cur.str_or("@type", "")?
+            if (st == "messageSenderUser") {
+                s_cur.i64_or("user_id", 0)?
+            } else {
+                0
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn parse_sender_name(c: std.json.Cursor, is_outgoing: bool) -> str fails { std.json.Bad } {
+    if (is_outgoing) {
+        return "You"
+    }
+    match c.opt_field("sender_id")? {
+        .Some(s_cur) => {
+            let st = s_cur.str_or("@type", "")?
+            if (st == "messageSenderUser") {
+                let uid = s_cur.i64_or("user_id", 0)?
+                "User $uid"
+            } else if (st == "messageSenderChat") {
+                let cid = s_cur.i64_or("chat_id", 0)?
+                "Chat $cid"
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn parse_formatted_text_field(content_cur: std.json.Cursor, field: str) -> str fails { std.json.Bad } {
+    match content_cur.opt_field(field)? {
+        .Some(ft_cur) => {
+            if (ft_cur.kind()? == .Object) {
+                ft_cur.str_or("text", "")?
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn format_with_caption(content_cur: std.json.Cursor, label: str) -> str fails { std.json.Bad } {
+    let caption = parse_formatted_text_field(content_cur, "caption")?.trim()
+    if (!caption.is_empty()) {
+        "$label $caption"
+    } else {
+        label.clone()
+    }
+}
+
+priv fn parse_message_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.opt_field("content")? {
+        .Some(content_cur) => {
+            let ct = content_cur.str_or("@type", "")?
+            if (ct == "messageText") {
+                parse_formatted_text_field(content_cur, "text")?
+            } else if (ct == "messagePhoto") {
+                format_with_caption(content_cur, "Photo")?
+            } else if (ct == "messageVideo") {
+                format_with_caption(content_cur, "Video")?
+            } else if (ct == "messageVoiceNote") {
+                format_with_caption(content_cur, "Voice message")?
+            } else if (ct == "messageVideoNote") {
+                "Video message"
+            } else if (ct == "messageDocument") {
+                format_with_caption(content_cur, "Document")?
+            } else if (ct == "messageAnimation") {
+                format_with_caption(content_cur, "GIF")?
+            } else if (ct == "messageAudio") {
+                format_with_caption(content_cur, "Audio")?
+            } else if (ct == "messageCall") {
+                let is_outgoing = c.bool_or("is_outgoing", false)?
+                format_call_text(content_cur, is_outgoing)?
+            } else if (ct == "messageLocation") {
+                "Location"
+            } else if (ct == "messageContact") {
+                "Contact"
+            } else if (ct == "messagePoll") {
+                "Poll"
+            } else if (ct == "messageChatAddMembers") {
+                "Joined the group"
+            } else if (ct == "messageChatDeleteMember") {
+                "Left the group"
+            } else if (ct == "messagePinMessage") {
+                "Pinned a message"
+            } else if (ct == "messageUnsupported") {
+                "Unsupported message"
+            } else if (ct == "messageAnimatedEmoji") {
+                let emoji = content_cur.str_or("emoji", "")?.trim()
+                if (!emoji.is_empty()) {
+                    emoji
+                } else {
+                    "Emoji"
+                }
+            } else if (ct == "messageSticker") {
+                let emoji = match content_cur.opt_field("sticker")? {
+                    .Some(s_cur) => {
+                        if (s_cur.kind()? == .Object) {
+                            s_cur.str_or("emoji", "")?.trim()
+                        } else {
+                            ""
+                        }
+                    }
+                    .None => ""
+                }
+                if (!emoji.is_empty()) {
+                    "$emoji Sticker"
+                } else {
+                    "Sticker"
+                }
+            } else if (ct == "") {
+                ""
+            } else {
+                "[$ct]"
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn format_call_text(content_cur: std.json.Cursor, is_outgoing: bool) -> str fails { std.json.Bad } {
+    let duration = content_cur.i64_or("duration", 0)?
+    let reason = match content_cur.opt_field("discard_reason")? {
+        .Some(r_cur) => {
+            if (r_cur.kind()? == .Object) {
+                r_cur.str_or("@type", "")?
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+    if (reason == "callDiscardReasonMissed" || reason == "callDiscardReasonDeclined") {
+        if (is_outgoing) {
+            "Canceled Call"
+        } else {
+            "Missed Call"
+        }
+    } else if (reason == "callDiscardReasonEmpty" && duration <= 0) {
+        if (is_outgoing) {
+            "Canceled Call"
+        } else {
+            "Missed Call"
+        }
+    } else if (reason == "" && duration <= 0) {
+        "Call"
+    } else {
+        let base = if (is_outgoing) { "Outgoing Call" } else { "Incoming Call" }
+        if (duration >= 60) {
+            let mins = duration / 60
+            "$base ($mins min)"
+        } else if (duration > 0) {
+            "$base ($duration sec)"
+        } else {
+            base
+        }
+    }
+}
+
+priv fn finish_json(b: std.bytes.Bytes) -> str {
+    b.to_str() catch {
+        std.Malformed { .. } => "{}"
+    }
+}

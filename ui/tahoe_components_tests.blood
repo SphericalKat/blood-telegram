@@ -1,0 +1,328 @@
+namespace blood_telegram
+
+@derive(Eq)
+priv enum TahoeTestMsg {
+    SelectFolder(i64)
+    EditFolders
+    ToggleArchive
+    SelectNav(i64)
+    HeaderSearch
+    HeaderInfo
+    JumpPinned
+    PinAction
+    DraftChanged(str)
+    Attach
+    Emoji
+    Send
+    Mic
+    SelectChat(i64)
+    ClickMessage(i64)
+}
+
+@derive(Copy)
+priv struct TahoeFixture {
+    dark: bool
+    viewing_archive: bool
+    active_nav: i64
+    is_typing: bool
+    has_draft: bool
+}
+
+priv fn draw_tahoe_fixture(fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>) {
+    let t = design_tokens(.MacOs, fx.dark)
+    let folder_ids: Vec<i64> = [0, 1, 2, 3]
+    let folder_names: Vec<str> = ["All Chats", "Travel", "Not travel", "SFW"]
+    let folder_unreads: Vec<i64> = [0, 0, 40, 0]
+
+    let chat_pinned = Chat {
+        id: 101
+        title: "Milind Lele"
+        last_message: "Canceled Call"
+        unread_count: 0
+        order: 900
+    }
+    let chat_group = Chat {
+        id: 202
+        title: "Cats 😺"
+        last_message: "Hi cats, how's your health now?"
+        unread_count: 12
+        order: 800
+    }
+    let chat_selected = Chat {
+        id: 303
+        title: "// (Degenerate) Ecchi Chat"
+        last_message: "Gateway online"
+        unread_count: 0
+        order: 700
+    }
+
+    let msg_quote = Message {
+        id: 1
+        chat_id: 303
+        sender_name: "Morgan Lee"
+        is_outgoing: false
+        text: "is this not just raycast"
+        date: 1767027420
+        sender_user_id: 11
+    }
+    let msg_short_out = Message {
+        id: 2
+        chat_id: 303
+        sender_name: "You"
+        is_outgoing: true
+        text: "It is"
+        date: 1767027420
+        sender_user_id: 1
+    }
+    let msg_short_in = Message {
+        id: 3
+        chat_id: 303
+        sender_name: "Morgan Lee"
+        is_outgoing: false
+        text: "man"
+        date: 1767027480
+        sender_user_id: 11
+    }
+    let msg_long_in = Message {
+        id: 4
+        chat_id: 303
+        sender_name: "Morgan Lee"
+        is_outgoing: false
+        text: "what can be taken from you isnt yours in the first place"
+        date: 1767027480
+        sender_user_id: 11
+    }
+    let msg_media = Message {
+        id: 5
+        chat_id: 303
+        sender_name: "Morgan Lee"
+        is_outgoing: false
+        text: ""
+        date: 1767027480
+        sender_user_id: 11
+    }
+
+    let pink_accent = ui.Color.from_rgb(0xe85a9eu32, 1.0)
+    let pink_bg = ui.Color.srgb(232u8, 90u8, 158u8, 0.16)
+    let green_accent = ui.Color.from_rgb(0x4ade80u32, 1.0)
+    let green_bg = ui.Color.srgb(74u8, 222u8, 128u8, 0.16)
+    let draft = if fx.has_draft { "Hello Tahoe" } else { "" }
+
+    let root_st = v.style(ui.Style { bg: .Some(t.colors.canvas) })
+    v.row("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_folder_rail(mut v, folder_ids, folder_names, folder_unreads, 0, t, { id =>
+            TahoeTestMsg.SelectFolder(id)
+        }, TahoeTestMsg.EditFolders)
+
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 292.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+            tahoe_archived_row(mut v, 5, fx.viewing_archive, t, TahoeTestMsg.ToggleArchive)
+
+            tahoe_chat_row(mut v, chat_pinned, TahoeChatRowMeta {
+                time_label: "15:47"
+                is_pinned: true
+                is_outgoing_last: true
+                is_read_last: false
+            }, t, TahoeTestMsg.SelectChat(101))
+
+            tahoe_chat_row(mut v, chat_group, TahoeChatRowMeta {
+                time_label: "Mon"
+                is_muted: true
+                is_pinned: true
+                sender_prefix: "Bharati Lele"
+            }, t, TahoeTestMsg.SelectChat(202))
+
+            tahoe_chat_row(mut v, chat_selected, TahoeChatRowMeta {
+                time_label: "16:58"
+                selected: true
+                is_muted: true
+                typing_label: "Morgan is typing"
+            }, t, TahoeTestMsg.SelectChat(303))
+
+            tahoe_bottom_nav_pill(mut v, fx.active_nav, t) { tab =>
+                TahoeTestMsg.SelectNav(tab)
+            }
+        }
+
+        v.col("detail", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            tahoe_floating_header(
+                mut v,
+                303,
+                "// (Degenerate) Ecchi Chat (and yellow fever enthusiasts)",
+                if fx.is_typing { "Morgan is typing" } else { "42 members" },
+                fx.is_typing,
+                0u32,
+                t,
+                TahoeTestMsg.HeaderSearch,
+                TahoeTestMsg.HeaderInfo,
+            )
+
+            tahoe_pinned_banner(mut v, "Video", t, TahoeTestMsg.JumpPinned, TahoeTestMsg.PinAction)
+
+            v.col("messages", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                tahoe_message_bubble(mut v, msg_quote, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    is_last_in_group: true
+                    time_label: "16:57"
+                    reply_sender: "horbiswalls bot"
+                    reply_snippet: "Spherical Flying Kat: https://x.com/kitlang..."
+                    quote_accent: pink_accent
+                    quote_bg: pink_bg
+                }, t, TahoeTestMsg.ClickMessage(1))
+
+                tahoe_message_bubble(mut v, msg_short_out, TahoeBubbleMeta {
+                    is_read: true
+                    time_label: "16:57"
+                }, t, TahoeTestMsg.ClickMessage(2))
+
+                tahoe_message_bubble(mut v, msg_long_in, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    grouped_with_prev: false
+                    is_last_in_group: false
+                    time_label: "16:58"
+                    reply_sender: "Spherical Flying Kat"
+                    reply_snippet: "Also hello from bloodygram"
+                    quote_accent: green_accent
+                    quote_bg: green_bg
+                }, t, TahoeTestMsg.ClickMessage(4))
+
+                tahoe_message_bubble(mut v, msg_short_in, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    grouped_with_prev: true
+                    is_last_in_group: true
+                    time_label: "16:58"
+                }, t, TahoeTestMsg.ClickMessage(3))
+
+                tahoe_message_bubble(mut v, msg_media, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    is_last_in_group: true
+                    has_media: true
+                    media_kind: "Photo"
+                    media_file_name: "sunset.jpg"
+                    time_label: "16:59"
+                }, t, TahoeTestMsg.ClickMessage(5))
+            }
+
+            tahoe_floating_composer(
+                mut v,
+                draft,
+                t,
+                { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Attach,
+                TahoeTestMsg.Emoji,
+                TahoeTestMsg.Send,
+                TahoeTestMsg.Mic,
+            )
+        }
+    }
+}
+
+priv fn render_tahoe_fixture(fx: TahoeFixture) -> bool {
+    let win = if fx.dark { ui.Window.headless(.Dark) } else { ui.Window.headless(.Light) }
+    let scene = ui.Scene.open<TahoeTestMsg>(1024, 1280.0, 820.0)
+    let kind = scene.step_outline_with(fx, mut win, ui.OutlineText {}, draw_tahoe_fixture)
+    !(kind is .Idle)
+}
+
+test "tahoe components render cleanly in dark mode" {
+    assert render_tahoe_fixture(TahoeFixture {
+        dark: true
+        viewing_archive: false
+        active_nav: 2
+        is_typing: true
+        has_draft: false
+    })
+    assert render_tahoe_fixture(TahoeFixture {
+        dark: true
+        viewing_archive: true
+        active_nav: 0
+        is_typing: false
+        has_draft: true
+    })
+}
+
+test "tahoe components render cleanly in light mode" {
+    assert render_tahoe_fixture(TahoeFixture {
+        dark: false
+        viewing_archive: false
+        active_nav: 2
+        is_typing: true
+        has_draft: true
+    })
+    assert render_tahoe_fixture(TahoeFixture {
+        dark: false
+        viewing_archive: true
+        active_nav: 3
+        is_typing: false
+        has_draft: false
+    })
+}
+
+priv fn draw_tahoe_edge_fixture(_fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let empty_ids: Vec<i64> = []
+    let empty_names: Vec<str> = []
+    let empty_unreads: Vec<i64> = []
+    let short_ids: Vec<i64> = [0, 1]
+    let short_names: Vec<str> = ["All Chats", "Work"]
+    let short_unreads: Vec<i64> = [0]
+
+    let chat_muted_unread = Chat {
+        id: 500
+        title: "Hacker News"
+        last_message: "Show HN: Blood UI"
+        unread_count: 99
+        order: 10
+    }
+    let chat_unmuted_unread = Chat {
+        id: 501
+        title: "Direct"
+        last_message: "Ping"
+        unread_count: 3
+        order: 20
+    }
+    let msg_empty_date = Message {
+        id: 99
+        chat_id: 500
+        sender_name: ""
+        is_outgoing: true
+        text: "ok"
+        date: 0
+        sender_user_id: 0
+    }
+
+    v.col("edge_root", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        tahoe_folder_rail(mut v, empty_ids, empty_names, empty_unreads, 0, t, { id =>
+            TahoeTestMsg.SelectFolder(id)
+        }, TahoeTestMsg.EditFolders)
+        tahoe_folder_rail(mut v, short_ids, short_names, short_unreads, 1, t, { id =>
+            TahoeTestMsg.SelectFolder(id)
+        }, TahoeTestMsg.EditFolders)
+        tahoe_archived_row(mut v, 0, false, t, TahoeTestMsg.ToggleArchive)
+        tahoe_chat_row(mut v, chat_muted_unread, TahoeChatRowMeta {
+            last_date: 1767027480
+            is_muted: true
+        }, t, TahoeTestMsg.SelectChat(500))
+        tahoe_chat_row(mut v, chat_unmuted_unread, TahoeChatRowMeta {
+            last_date: 1767027480
+            selected: true
+        }, t, TahoeTestMsg.SelectChat(501))
+        tahoe_message_bubble(mut v, msg_empty_date, TahoeBubbleMeta {
+            grouped_with_prev: true
+            is_last_in_group: false
+            is_read: false
+        }, t, TahoeTestMsg.ClickMessage(99))
+    }
+}
+
+test "tahoe components handle empty and mismatched inputs safely" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<TahoeTestMsg>(512, 900.0, 700.0)
+    let kind = scene.step_outline_with(TahoeFixture {
+        dark: true
+        viewing_archive: false
+        active_nav: 1
+        is_typing: false
+        has_draft: false
+    }, mut win, ui.OutlineText {}, draw_tahoe_edge_fixture)
+    assert !(kind is .Idle)
+}

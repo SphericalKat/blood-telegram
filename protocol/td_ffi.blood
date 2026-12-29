@@ -1,0 +1,73 @@
+namespace blood_telegram
+
+pub extern service TdJson {
+    fn td_create_client_id() -> i32 = "td_create_client_id"
+    fn td_send(client_id: i32, request: std.ffi.CStr) = "td_send"
+    fn td_receive(timeout: f64) -> Option<std.ffi.CStr> = "td_receive"
+    fn td_execute(request: std.ffi.CStr) -> Option<std.ffi.CStr> = "td_execute"
+}
+
+pub fn create_client() -> i32 needs { TdJson } {
+    TdJson.td_create_client_id()
+}
+
+pub fn send_json(client_id: i32, request: str) needs { TdJson } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let req = std.ffi.CStr.from_str(request)?
+        TdJson.td_send(client_id, req)
+    }
+}
+
+pub fn receive_json(timeout: f64) -> Option<str> needs { TdJson } fails { std.Malformed } {
+    match TdJson.td_receive(timeout) {
+        .Some(c) => .Some(c.to_str()?)
+        .None => .None
+    }
+}
+
+pub fn execute_json(request: str) -> Option<str> needs { TdJson } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let req = std.ffi.CStr.from_str(request)?
+        match TdJson.td_execute(req) {
+            .Some(c) => .Some(c.to_str()?)
+            .None => .None
+        }
+    }
+}
+
+pub fn set_log_verbosity(level: i64) -> Option<str> needs { TdJson } fails { std.Malformed } {
+    execute_json(req_set_log_verbosity(level))?
+}
+
+pub fn default_tdlib_dirs(
+    xdg_data_home: Option<str>,
+    appdata: Option<str>,
+    home: Option<str>,
+    userprofile: Option<str>,
+) -> TdlibDirs {
+    let base = match xdg_data_home {
+        .Some(dir) if !dir.is_empty() => std.path.join(dir, "blood-telegram")
+        _ => match appdata {
+            .Some(dir) if !dir.is_empty() => std.path.join(dir, "blood-telegram")
+            _ => match home {
+                .Some(dir) if !dir.is_empty() => std.path.join(std.path.join(dir, ".local"), std.path.join("share", "blood-telegram"))
+                _ => match userprofile {
+                    .Some(dir) if !dir.is_empty() => std.path.join(dir, "blood-telegram")
+                    _ => "blood-telegram-data"
+                }
+            }
+        }
+    }
+    TdlibDirs {
+        db_dir: std.path.join(base, "db"),
+        files_dir: std.path.join(base, "files"),
+    }
+}
+
+pub fn resolve_tdlib_dirs() -> TdlibDirs needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_DATA_HOME")
+    let appdata = std.sys.Env.var("APPDATA")
+    let home = std.sys.Env.var("HOME")
+    let userprofile = std.sys.Env.var("USERPROFILE")
+    default_tdlib_dirs(xdg, appdata, home, userprofile)
+}

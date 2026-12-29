@@ -1,0 +1,246 @@
+namespace blood_telegram
+
+@derive(Copy, Eq)
+pub enum PlatformStyle {
+    MacOs
+    Windows
+    Linux
+}
+
+@derive(Eq)
+pub enum AuthState {
+    WaitTdlibParams
+    WaitPhoneNumber
+    WaitCode
+    WaitPassword
+    Ready
+    Closed
+    Error(str)
+}
+
+@derive(Eq)
+pub struct Chat {
+    id: i64
+    title: str
+    last_message: str
+    unread_count: i64
+    order: i64
+    last_date: i64 = 0
+    photo_file_id: i64 = 0
+    photo_local_path: str = ""
+    last_message_id: i64 = 0
+    last_message_is_outgoing: bool = false
+    last_message_sender_id: i64 = 0
+    last_read_outbox_id: i64 = 0
+    is_muted: bool = false
+    is_pinned: bool = false
+    is_archived: bool = false
+}
+
+@derive(Eq)
+pub struct AvatarUploadJob {
+    file_id: i64
+    path: str
+}
+
+@derive(Eq)
+pub struct Message {
+    id: i64
+    chat_id: i64
+    sender_name: str
+    is_outgoing: bool
+    text: str
+    date: i64
+    sender_user_id: i64 = 0
+}
+
+@derive(Eq)
+pub struct TdlibDirs {
+    db_dir: str
+    files_dir: str
+}
+
+@derive(Eq)
+pub enum TdEvent {
+    AuthStateChanged(AuthState)
+    ChatLoaded(Chat)
+    ChatUpdated {
+        chat_id: i64
+        last_message: Option<str>
+        unread_count: Option<i64>
+        order: Option<i64>
+        last_date: Option<i64>
+    }
+    HistoryLoaded {
+        chat_id: i64
+        messages: Vec<Message>
+    }
+    UserLoaded {
+        id: i64
+        display_name: str
+    }
+    FileUpdated {
+        file_id: i64
+        local_path: str
+        downloaded: bool
+    }
+    ChatPhotoUpdated {
+        chat_id: i64
+        photo_file_id: i64
+        local_path: str
+    }
+    NewMessage(Message)
+    ErrorEvent {
+        code: i64
+        message: str
+    }
+    Ignored
+}
+
+@derive(Copy, Eq)
+pub enum UserPresence {
+    Online
+    Recently
+    Offline(i64)
+    LastWeek
+    LastMonth
+    Empty
+}
+
+@derive(Eq)
+pub struct ChatFolder {
+    id: i64 = 0
+    title: str = ""
+}
+
+@derive(Eq)
+pub struct ReactionChip {
+    emoji: str = ""
+    count: i64 = 0
+    is_chosen: bool = false
+}
+
+@derive(Eq)
+pub struct MediaAttachment {
+    file_id: i64 = 0
+    local_path: str = ""
+    width: i64 = 0
+    height: i64 = 0
+    kind: str = ""
+    file_name: str = ""
+}
+
+@derive(Eq)
+pub enum RichTdEvent {
+    UserStatusUpdated {
+        user_id: i64
+        status: UserPresence
+    }
+    ChatActionUpdated {
+        chat_id: i64
+        sender_user_id: i64
+        is_typing: bool
+    }
+    ChatReadOutbox {
+        chat_id: i64
+        last_read_outbox_message_id: i64
+    }
+    ChatFoldersUpdated {
+        folders: Vec<ChatFolder>
+    }
+    ChatNotificationSettings {
+        chat_id: i64
+        mute_for: i64
+    }
+    ChatPinnedUpdated {
+        chat_id: i64
+        is_pinned: bool
+    }
+    MessageReactionsUpdated {
+        chat_id: i64
+        message_id: i64
+        reactions: Vec<ReactionChip>
+    }
+    MessageMediaParsed {
+        message_id: i64
+        chat_id: i64
+        media: MediaAttachment
+        reply_to_message_id: i64
+    }
+    MessageEdited {
+        chat_id: i64
+        message_id: i64
+        new_text: str
+    }
+    MessagesDeleted {
+        chat_id: i64
+        message_ids: Vec<i64>
+    }
+    SearchMessagesResult {
+        chat_id: i64
+        messages: Vec<Message>
+    }
+    UserPhotoUpdated {
+        user_id: i64
+        photo_file_id: i64
+        local_path: str
+    }
+    ChatFolderDetails {
+        folder_id: i64
+        title: str
+        included_chat_ids: Vec<i64>
+        excluded_chat_ids: Vec<i64>
+        include_groups: bool
+        include_channels: bool
+        include_bots: bool
+        include_contacts: bool
+        exclude_muted: bool
+        exclude_read: bool
+        exclude_archived: bool
+    }
+    PinnedMessageLoaded {
+        chat_id: i64
+        message_id: i64
+        text: str
+    }
+    None
+}
+
+pub fn format_smart_chat_time(unix_ts: i64, now_ts: i64) -> str {
+    if (unix_ts <= 0) {
+        return ""
+    }
+    let msg_day = unix_ts / 86400
+    let now_day = now_ts / 86400
+    let diff_days = now_day - msg_day
+    if (now_ts <= 0 || diff_days == 0) {
+        return format_hh_mm(unix_ts)
+    }
+    if (msg_day < std.time.CIVIL_MIN_DAY || msg_day > std.time.CIVIL_MAX_DAY) {
+        return ""
+    }
+    let d = std.time.civil_from_days(msg_day)
+    if (diff_days >= 1 && diff_days <= 6) {
+        return std.time.weekday_short(std.time.weekday(d))
+    }
+    let month = pad_two(d.month.to_i64())
+    let day = pad_two(d.day.to_i64())
+    let year_short = pad_two((((d.year % 100) + 100) % 100).to_i64())
+    "$month/$day/$year_short"
+}
+
+priv fn format_hh_mm(unix_ts: i64) -> str {
+    let day_secs = unix_ts % 86400
+    let norm = if (day_secs < 0) { day_secs + 86400 } else { day_secs }
+    let hh = pad_two(norm / 3600)
+    let mm = pad_two((norm % 3600) / 60)
+    "$hh:$mm"
+}
+
+priv fn pad_two(n: i64) -> str {
+    if (n < 10) {
+        "0$n"
+    } else {
+        "$n"
+    }
+}

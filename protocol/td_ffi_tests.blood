@@ -1,0 +1,34 @@
+namespace blood_telegram
+
+test "td_execute links and sets log verbosity" {
+    provide { TdJson } {
+        let res = set_log_verbosity(1) catch {
+            std.Malformed { .. } => {
+                assert false
+                .None
+            }
+        }
+        assert res is .Some(_)
+        match move res {
+            .Some(raw) => assert raw.contains("\"@type\":\"ok\"")
+            .None => assert false
+        }
+    }
+}
+
+test "default_tdlib_dirs resolves cross-platform paths" {
+    let xdg = default_tdlib_dirs(.Some("/xdg"), .None, .Some("/home/u"), .None)
+    assert xdg.db_dir == "/xdg/blood-telegram/db"
+    assert xdg.files_dir == "/xdg/blood-telegram/files"
+
+    let win = default_tdlib_dirs(.None, .Some("C:/Users/u/AppData/Roaming"), .None, .Some("C:/Users/u"))
+    assert win.db_dir.contains("blood-telegram")
+    assert win.files_dir.contains("files")
+
+    let unix = default_tdlib_dirs(.None, .None, .Some("/home/u"), .None)
+    assert unix.db_dir == "/home/u/.local/share/blood-telegram/db"
+    assert unix.files_dir == "/home/u/.local/share/blood-telegram/files"
+
+    let fallback = default_tdlib_dirs(.None, .None, .None, .None)
+    assert fallback.db_dir == "blood-telegram-data/db"
+}

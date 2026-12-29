@@ -1,0 +1,940 @@
+namespace blood_telegram
+
+// Request builders
+
+pub fn req_send_reply_message(chat_id: i64, reply_to_message_id: i64, text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"sendMessage\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"reply_to\":{\"@type\":\"inputMessageReplyToMessage\",\"message_id\":")
+    b.push_i64(reply_to_message_id)
+    b.push_str("},\"input_message_content\":{\"@type\":\"inputMessageText\",\"text\":{\"@type\":\"formattedText\",\"text\":")
+    std.json.push_str(mut b, text)
+    b.push_str("}}}")
+    encode_rich_json(b)
+}
+
+pub fn req_edit_text_message(chat_id: i64, message_id: i64, text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"editMessageText\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"message_id\":")
+    b.push_i64(message_id)
+    b.push_str(",\"input_message_content\":{\"@type\":\"inputMessageText\",\"text\":{\"@type\":\"formattedText\",\"text\":")
+    std.json.push_str(mut b, text)
+    b.push_str("}}}")
+    encode_rich_json(b)
+}
+
+pub fn req_delete_messages(chat_id: i64, message_ids: Vec<i64>, revoke: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"deleteMessages\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"message_ids\":[")
+    append_message_ids_json(mut b, message_ids)
+    b.push_str("],\"revoke\":")
+    if (revoke) {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+    b.push_str("}")
+    encode_rich_json(b)
+}
+
+pub fn req_add_reaction(chat_id: i64, message_id: i64, emoji: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"addMessageReaction\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"message_id\":")
+    b.push_i64(message_id)
+    b.push_str(",\"reaction_type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":")
+    std.json.push_str(mut b, emoji)
+    b.push_str("},\"is_big\":false,\"update_recent_reactions\":true}")
+    encode_rich_json(b)
+}
+
+pub fn req_remove_reaction(chat_id: i64, message_id: i64, emoji: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"removeMessageReaction\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"message_id\":")
+    b.push_i64(message_id)
+    b.push_str(",\"reaction_type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":")
+    std.json.push_str(mut b, emoji)
+    b.push_str("}}")
+    encode_rich_json(b)
+}
+
+pub fn req_send_typing_action(chat_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"sendChatAction\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"action\":{\"@type\":\"chatActionTyping\"}}")
+    encode_rich_json(b)
+}
+
+pub fn req_search_chat_messages(chat_id: i64, query: str, limit: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"searchChatMessages\",\"@extra\":\"search:")
+    b.push_i64(chat_id)
+    b.push_str("\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"query\":")
+    std.json.push_str(mut b, query)
+    b.push_str(",\"from_message_id\":0,\"offset\":0,\"limit\":")
+    b.push_i64(limit)
+    b.push_str("}")
+    encode_rich_json(b)
+}
+
+pub fn req_toggle_chat_mute(chat_id: i64, mute: bool) -> str {
+    let mute_for: i64 = if (mute) {
+        2147483647
+    } else {
+        0
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"setChatNotificationSettings\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"notification_settings\":{\"@type\":\"chatNotificationSettings\",\"use_default_mute_for\":false,\"mute_for\":")
+    b.push_i64(mute_for)
+    b.push_str("}}")
+    encode_rich_json(b)
+}
+
+pub fn req_toggle_chat_pinned(chat_id: i64, is_pinned: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"toggleChatIsPinned\",\"chat_list\":{\"@type\":\"chatListMain\"},\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"is_pinned\":")
+    if (is_pinned) {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+    b.push_str("}")
+    encode_rich_json(b)
+}
+
+pub fn req_get_chat_folder(folder_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getChatFolder\",\"@extra\":\"folder:")
+    b.push_i64(folder_id)
+    b.push_str("\",\"chat_folder_id\":")
+    b.push_i64(folder_id)
+    b.push_str("}")
+    encode_rich_json(b)
+}
+
+pub fn req_load_archived_chats(limit: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"loadChats\",\"@extra\":\"load_archived\",\"chat_list\":{\"@type\":\"chatListArchive\"},\"limit\":")
+    b.push_i64(limit)
+    b.push_str("}")
+    encode_rich_json(b)
+}
+
+pub fn req_get_pinned_message(chat_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"searchChatMessages\",\"@extra\":\"pinned:")
+    b.push_i64(chat_id)
+    b.push_str("\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"query\":\"\",\"from_message_id\":0,\"offset\":0,\"limit\":1,\"filter\":{\"@type\":\"searchMessagesFilterPinned\"}}")
+    encode_rich_json(b)
+}
+
+pub fn req_pin_message(chat_id: i64, message_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"pinChatMessage\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"message_id\":")
+    b.push_i64(message_id)
+    b.push_str(",\"disable_notification\":false,\"only_for_self\":false}")
+    encode_rich_json(b)
+}
+
+pub fn req_archive_chat(chat_id: i64, archive: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"addChatToList\",\"chat_id\":")
+    b.push_i64(chat_id)
+    if (archive) {
+        b.push_str(",\"chat_list\":{\"@type\":\"chatListArchive\"}}")
+    } else {
+        b.push_str(",\"chat_list\":{\"@type\":\"chatListMain\"}}")
+    }
+    encode_rich_json(b)
+}
+
+// Event parsers
+
+pub fn parse_rich_td_event(raw_json: str) -> RichTdEvent {
+    parse_rich_event_inner(raw_json) catch {
+        std.json.Bad { .. } => RichTdEvent.None
+    }
+}
+
+pub fn parse_message_media_and_reply(raw_json: str) -> Vec<RichTdEvent> {
+    parse_message_media_and_reply_inner(raw_json) catch {
+        std.json.Bad { .. } => []
+    }
+}
+
+// Private parsing helpers
+
+priv fn parse_rich_event_inner(raw_json: str) -> RichTdEvent fails { std.json.Bad } {
+    let raw_bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let kind = cur.str_or("@type", "")?
+    if (kind == "updateUserStatus") {
+        let user_id = cur.i64_or("user_id", 0)?
+        let status = match cur.opt_field("status")? {
+            .Some(st_cur) => {
+                if (st_cur.kind()? == .Object) {
+                    parse_user_presence(st_cur)?
+                } else {
+                    UserPresence.Empty
+                }
+            }
+            .None => UserPresence.Empty
+        }
+        RichTdEvent.UserStatusUpdated { user_id, status }
+    } else if (kind == "updateChatAction") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let sender_user_id = parse_rich_sender_user_id(cur)?
+        let is_typing = match cur.opt_field("action")? {
+            .Some(act_cur) => {
+                if (act_cur.kind()? == .Object) {
+                    act_cur.str_or("@type", "")? == "chatActionTyping"
+                } else {
+                    false
+                }
+            }
+            .None => false
+        }
+        RichTdEvent.ChatActionUpdated { chat_id, sender_user_id, is_typing }
+    } else if (kind == "updateChatReadOutbox") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let last_read_outbox_message_id = cur.i64_or("last_read_outbox_message_id", 0)?
+        RichTdEvent.ChatReadOutbox { chat_id, last_read_outbox_message_id }
+    } else if (kind == "updateChatFolders") {
+        let folders = parse_chat_folders(cur)?
+        RichTdEvent.ChatFoldersUpdated { folders }
+    } else if (kind == "updateChatNotificationSettings") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let mute_for = match cur.opt_field("notification_settings")? {
+            .Some(ns_cur) => {
+                if (ns_cur.kind()? == .Object) {
+                    ns_cur.i64_or("mute_for", 0)?
+                } else {
+                    0
+                }
+            }
+            .None => 0
+        }
+        RichTdEvent.ChatNotificationSettings { chat_id, mute_for }
+    } else if (kind == "updateChatPosition") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        match cur.opt_field("position")? {
+            .Some(pos_cur) => {
+                if (pos_cur.kind()? == .Object && is_rich_main_chat_list(pos_cur)?) {
+                    match pos_cur.opt_bool("is_pinned")? {
+                        .Some(is_pinned) => RichTdEvent.ChatPinnedUpdated { chat_id, is_pinned }
+                        .None => RichTdEvent.None
+                    }
+                } else {
+                    RichTdEvent.None
+                }
+            }
+            .None => RichTdEvent.None
+        }
+    } else if (kind == "updateMessageInteractionInfo") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let message_id = cur.i64_or("message_id", 0)?
+        let reactions = parse_interaction_reactions(cur)?
+        RichTdEvent.MessageReactionsUpdated { chat_id, message_id, reactions }
+    } else if (kind == "updateMessageContent") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let message_id = cur.i64_or("message_id", 0)?
+        let new_text = match cur.opt_field("new_content")? {
+            .Some(content_cur) => {
+                if (content_cur.kind()? == .Object) {
+                    parse_rich_content_text(content_cur)?
+                } else {
+                    ""
+                }
+            }
+            .None => ""
+        }
+        RichTdEvent.MessageEdited { chat_id, message_id, new_text }
+    } else if (kind == "updateDeleteMessages") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let message_ids = parse_i64_array(cur, "message_ids")?
+        RichTdEvent.MessagesDeleted { chat_id, message_ids }
+    } else if (kind == "foundChatMessages") {
+        let extra = cur.str_or("@extra", "")?
+        if (extra.starts_with("pinned:")) {
+            let chat_id = parse_prefixed_i64(extra, "pinned:")
+            let message_id: i64 = 0
+            let text = ""
+            match cur.opt_field("messages")? {
+                .Some(arr_cur) => {
+                    if (arr_cur.kind()? == .Array) {
+                        let iter = arr_cur
+                        if (iter.next_elem()? is .Some(elem)) {
+                            let m = parse_rich_message(elem)?
+                            if (chat_id == 0) {
+                                chat_id = m.chat_id
+                            }
+                            message_id = m.id
+                            text = m.text
+                        }
+                    }
+                }
+                .None => {}
+            }
+            return RichTdEvent.PinnedMessageLoaded { chat_id, message_id, text }
+        }
+        let chat_id = parse_prefixed_i64(extra, "search:")
+        let messages: Vec<Message> = []
+        match cur.opt_field("messages")? {
+            .Some(arr_cur) => {
+                if (arr_cur.kind()? == .Array) {
+                    let iter = arr_cur
+                    loop {
+                        match iter.next_elem()? {
+                            .Some(elem) => {
+                                let m = parse_rich_message(elem)?
+                                if (chat_id == 0) {
+                                    chat_id = m.chat_id
+                                }
+                                messages.push(move m)
+                            }
+                            .None => break
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        RichTdEvent.SearchMessagesResult { chat_id, messages }
+    } else if (kind == "updateUser") {
+        match cur.opt_field("user")? {
+            .Some(user_cur) => {
+                if (user_cur.kind()? != .Object) {
+                    return RichTdEvent.None
+                }
+                let user_id = user_cur.i64_or("id", 0)?
+                if (user_id == 0) {
+                    return RichTdEvent.None
+                }
+                let (photo_file_id, local_path) = parse_user_profile_photo_small(user_cur)?
+                if (photo_file_id > 0) {
+                    RichTdEvent.UserPhotoUpdated { user_id, photo_file_id, local_path }
+                } else {
+                    RichTdEvent.None
+                }
+            }
+            .None => RichTdEvent.None
+        }
+    } else if (kind == "chatFolder") {
+        let extra = cur.str_or("@extra", "")?
+        let folder_id = parse_prefixed_i64(extra, "folder:")
+        let title = parse_folder_title(cur)?
+        let included_chat_ids = parse_i64_array(cur, "included_chat_ids")?
+        let excluded_chat_ids = parse_i64_array(cur, "excluded_chat_ids")?
+        let include_groups = cur.bool_or("include_groups", false)?
+        let include_channels = cur.bool_or("include_channels", false)?
+        let include_bots = cur.bool_or("include_bots", false)?
+        let include_contacts = cur.bool_or("include_contacts", false)?
+        let exclude_muted = cur.bool_or("exclude_muted", false)?
+        let exclude_read = cur.bool_or("exclude_read", false)?
+        let exclude_archived = cur.bool_or("exclude_archived", false)?
+        RichTdEvent.ChatFolderDetails {
+            folder_id,
+            title,
+            included_chat_ids,
+            excluded_chat_ids,
+            include_groups,
+            include_channels,
+            include_bots,
+            include_contacts,
+            exclude_muted,
+            exclude_read,
+            exclude_archived,
+        }
+    } else {
+        RichTdEvent.None
+    }
+}
+
+priv fn parse_message_media_and_reply_inner(raw_json: str) -> Vec<RichTdEvent> fails { std.json.Bad } {
+    let raw_bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let kind = cur.str_or("@type", "")?
+    let events: Vec<RichTdEvent> = []
+    if (kind == "updateNewMessage") {
+        match cur.opt_field("message")? {
+            .Some(msg_cur) => {
+                if (msg_cur.kind()? == .Object) {
+                    collect_message_rich_events(msg_cur, mut events)?
+                }
+            }
+            .None => {}
+        }
+    } else if (kind == "messages") {
+        match cur.opt_field("messages")? {
+            .Some(arr_cur) => {
+                if (arr_cur.kind()? == .Array) {
+                    let iter = arr_cur
+                    loop {
+                        match iter.next_elem()? {
+                            .Some(msg_cur) => {
+                                if (msg_cur.kind()? == .Object) {
+                                    collect_message_rich_events(msg_cur, mut events)?
+                                }
+                            }
+                            .None => break
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    events
+}
+
+priv fn collect_message_rich_events(msg_cur: std.json.Cursor, mut out: Vec<RichTdEvent>) fails { std.json.Bad } {
+    let message_id = msg_cur.i64_or("id", 0)?
+    let chat_id = msg_cur.i64_or("chat_id", 0)?
+    let media = parse_media_attachment(msg_cur)?
+    let reply_to_message_id = parse_reply_to_message_id(msg_cur)?
+    if (media.file_id > 0 || !media.kind.is_empty() || reply_to_message_id > 0) {
+        out.push(RichTdEvent.MessageMediaParsed { message_id, chat_id, media, reply_to_message_id })
+    }
+    let reactions = parse_interaction_reactions(msg_cur)?
+    if (!reactions.is_empty()) {
+        out.push(RichTdEvent.MessageReactionsUpdated { chat_id, message_id, reactions })
+    }
+}
+
+priv fn parse_user_presence(st_cur: std.json.Cursor) -> UserPresence fails { std.json.Bad } {
+    let st_type = st_cur.str_or("@type", "")?
+    if (st_type == "userStatusOnline") {
+        UserPresence.Online
+    } else if (st_type == "userStatusRecently") {
+        UserPresence.Recently
+    } else if (st_type == "userStatusOffline") {
+        UserPresence.Offline(st_cur.i64_or("was_online", 0)?)
+    } else if (st_type == "userStatusLastWeek") {
+        UserPresence.LastWeek
+    } else if (st_type == "userStatusLastMonth") {
+        UserPresence.LastMonth
+    } else {
+        UserPresence.Empty
+    }
+}
+
+priv fn parse_chat_folders(cur: std.json.Cursor) -> Vec<ChatFolder> fails { std.json.Bad } {
+    let folders: Vec<ChatFolder> = []
+    match cur.opt_field("chat_folders")? {
+        .Some(arr_cur) => {
+            if (arr_cur.kind()? == .Array) {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(f_cur) => {
+                            if (f_cur.kind()? != .Object) {
+                                continue
+                            }
+                            let id = f_cur.i64_or("id", 0)?
+                            let title = parse_folder_title(f_cur)?
+                            if (id != 0 || !title.is_empty()) {
+                                folders.push(ChatFolder { id, title })
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    folders
+}
+
+priv fn parse_folder_title(f_cur: std.json.Cursor) -> str fails { std.json.Bad } {
+    match f_cur.opt_field("name")? {
+        .Some(name_cur) => {
+            match name_cur.kind()? {
+                .Object => parse_rich_formatted_text(name_cur, "text")?
+                .Str => name_cur.as_str()?
+                _ => f_cur.str_or("title", "")?
+            }
+        }
+        .None => f_cur.str_or("title", "")?
+    }
+}
+
+priv fn is_rich_main_chat_list(pos_cur: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match pos_cur.opt_field("list")? {
+        .Some(list_cur) => {
+            if (list_cur.kind()? == .Object) {
+                list_cur.str_or("@type", "")? == "chatListMain"
+            } else {
+                true
+            }
+        }
+        .None => true
+    }
+}
+
+priv fn parse_interaction_reactions(cur: std.json.Cursor) -> Vec<ReactionChip> fails { std.json.Bad } {
+    match cur.opt_field("interaction_info")? {
+        .Some(info_cur) => {
+            if (info_cur.kind()? != .Object) {
+                return []
+            }
+            match info_cur.opt_field("reactions")? {
+                .Some(rx_cur) => {
+                    if (rx_cur.kind()? == .Object) {
+                        parse_reaction_chips(rx_cur)?
+                    } else {
+                        []
+                    }
+                }
+                .None => []
+            }
+        }
+        .None => []
+    }
+}
+
+priv fn parse_reaction_chips(rx_cur: std.json.Cursor) -> Vec<ReactionChip> fails { std.json.Bad } {
+    let chips: Vec<ReactionChip> = []
+    match rx_cur.opt_field("reactions")? {
+        .Some(arr_cur) => {
+            if (arr_cur.kind()? == .Array) {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(item_cur) => {
+                            if (item_cur.kind()? != .Object) {
+                                continue
+                            }
+                            let emoji = match item_cur.opt_field("type")? {
+                                .Some(type_cur) => {
+                                    if (type_cur.kind()? == .Object && type_cur.str_or("@type", "")? == "reactionTypeEmoji") {
+                                        type_cur.str_or("emoji", "")?
+                                    } else {
+                                        ""
+                                    }
+                                }
+                                .None => ""
+                            }
+                            if (!emoji.is_empty()) {
+                                let count = item_cur.i64_or("total_count", 0)?
+                                let is_chosen = item_cur.bool_or("is_chosen", false)?
+                                chips.push(ReactionChip { emoji, count, is_chosen })
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    chips
+}
+
+priv fn parse_media_attachment(msg_cur: std.json.Cursor) -> MediaAttachment fails { std.json.Bad } {
+    match msg_cur.opt_field("content")? {
+        .Some(content_cur) => {
+            if (content_cur.kind()? != .Object) {
+                return MediaAttachment {}
+            }
+            let ct = content_cur.str_or("@type", "")?
+            if (ct == "messagePhoto") {
+                parse_photo_attachment(content_cur)?
+            } else if (ct == "messageSticker") {
+                parse_sticker_attachment(content_cur)?
+            } else if (ct == "messageDocument") {
+                parse_document_attachment(content_cur)?
+            } else {
+                MediaAttachment {}
+            }
+        }
+        .None => MediaAttachment {}
+    }
+}
+
+priv fn parse_photo_attachment(content_cur: std.json.Cursor) -> MediaAttachment fails { std.json.Bad } {
+    let photo_cur = match content_cur.opt_field("photo")? {
+        .Some(p) => {
+            if (p.kind()? == .Object) {
+                p
+            } else {
+                return MediaAttachment {}
+            }
+        }
+        .None => return MediaAttachment {}
+    }
+    let sizes_cur = match photo_cur.opt_field("sizes")? {
+        .Some(s) => {
+            if (s.kind()? == .Array) {
+                s
+            } else {
+                return MediaAttachment {}
+            }
+        }
+        .None => return MediaAttachment {}
+    }
+    let best_le = MediaAttachment {}
+    let best_le_area: i64 = -1
+    let best_any = MediaAttachment {}
+    let best_any_area: i64 = -1
+    let iter = sizes_cur
+    loop {
+        match iter.next_elem()? {
+            .Some(sz_cur) => {
+                if (sz_cur.kind()? != .Object) {
+                    continue
+                }
+                let width = sz_cur.i64_or("width", 0)?
+                let height = sz_cur.i64_or("height", 0)?
+                let (file_id, local_path) = parse_rich_file_field(sz_cur, "photo")?
+                if (file_id <= 0) {
+                    continue
+                }
+                let area = width * height
+                if (area > best_any_area) {
+                    best_any_area = area
+                    best_any = MediaAttachment { file_id, local_path: local_path.clone(), width, height, kind: "photo", file_name: "" }
+                }
+                if (width <= 640 && height <= 640 && area > best_le_area) {
+                    best_le_area = area
+                    best_le = MediaAttachment { file_id, local_path, width, height, kind: "photo", file_name: "" }
+                }
+            }
+            .None => break
+        }
+    }
+    if (best_le_area >= 0) {
+        best_le
+    } else if (best_any_area >= 0) {
+        best_any
+    } else {
+        MediaAttachment {}
+    }
+}
+
+priv fn parse_sticker_attachment(content_cur: std.json.Cursor) -> MediaAttachment fails { std.json.Bad } {
+    let s_cur = match content_cur.opt_field("sticker")? {
+        .Some(s) => {
+            if (s.kind()? == .Object) {
+                s
+            } else {
+                return MediaAttachment {}
+            }
+        }
+        .None => return MediaAttachment {}
+    }
+    let format_type = match s_cur.opt_field("format")? {
+        .Some(fmt_cur) => {
+            if (fmt_cur.kind()? == .Object) {
+                fmt_cur.str_or("@type", "")?
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+    let s_width = s_cur.i64_or("width", 0)?
+    let s_height = s_cur.i64_or("height", 0)?
+    let (main_id, main_path) = parse_rich_file_field(s_cur, "sticker")?
+    let (thumb_id, thumb_path, thumb_w, thumb_h) = parse_rich_thumbnail(s_cur)?
+    let is_animated = format_type == "stickerFormatTgs" || format_type == "stickerFormatWebm"
+    if (is_animated && thumb_id > 0) {
+        MediaAttachment { file_id: thumb_id, local_path: thumb_path, width: thumb_w, height: thumb_h, kind: "sticker", file_name: "" }
+    } else if (main_id > 0) {
+        MediaAttachment { file_id: main_id, local_path: main_path, width: s_width, height: s_height, kind: "sticker", file_name: "" }
+    } else if (thumb_id > 0) {
+        MediaAttachment { file_id: thumb_id, local_path: thumb_path, width: thumb_w, height: thumb_h, kind: "sticker", file_name: "" }
+    } else {
+        MediaAttachment {}
+    }
+}
+
+priv fn parse_document_attachment(content_cur: std.json.Cursor) -> MediaAttachment fails { std.json.Bad } {
+    let d_cur = match content_cur.opt_field("document")? {
+        .Some(d) => {
+            if (d.kind()? == .Object) {
+                d
+            } else {
+                return MediaAttachment {}
+            }
+        }
+        .None => return MediaAttachment {}
+    }
+    let file_name = d_cur.str_or("file_name", "")?
+    let (file_id, local_path) = parse_rich_file_field(d_cur, "document")?
+    let (_thumb_id, _thumb_path, width, height) = parse_rich_thumbnail(d_cur)?
+    if (file_id > 0 || !file_name.is_empty()) {
+        MediaAttachment { file_id, local_path, width, height, kind: "document", file_name }
+    } else {
+        MediaAttachment {}
+    }
+}
+
+priv fn parse_rich_thumbnail(parent_cur: std.json.Cursor) -> (i64, str, i64, i64) fails { std.json.Bad } {
+    match parent_cur.opt_field("thumbnail")? {
+        .Some(t_cur) => {
+            if (t_cur.kind()? != .Object) {
+                return (0, "", 0, 0)
+            }
+            let width = t_cur.i64_or("width", 0)?
+            let height = t_cur.i64_or("height", 0)?
+            let (file_id, local_path) = parse_rich_file_field(t_cur, "file")?
+            (file_id, local_path, width, height)
+        }
+        .None => (0, "", 0, 0)
+    }
+}
+
+priv fn parse_rich_file_field(parent_cur: std.json.Cursor, key: str) -> (i64, str) fails { std.json.Bad } {
+    match parent_cur.opt_field(key)? {
+        .Some(f_cur) => {
+            if (f_cur.kind()? == .Object) {
+                parse_rich_file_info(f_cur)?
+            } else {
+                (0, "")
+            }
+        }
+        .None => (0, "")
+    }
+}
+
+priv fn parse_rich_file_info(f_cur: std.json.Cursor) -> (i64, str) fails { std.json.Bad } {
+    let file_id = f_cur.i64_or("id", 0)?
+    let local_path = ""
+    match f_cur.opt_field("local")? {
+        .Some(loc_cur) => {
+            if (loc_cur.kind()? == .Object) {
+                let done = loc_cur.bool_or("is_downloading_completed", false)?
+                let p = loc_cur.str_or("path", "")?
+                if (done && !p.is_empty()) {
+                    local_path = p
+                }
+            }
+        }
+        .None => {}
+    }
+    (file_id, local_path)
+}
+
+priv fn parse_reply_to_message_id(msg_cur: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match msg_cur.opt_field("reply_to")? {
+        .Some(r_cur) => {
+            if (r_cur.kind()? == .Object && r_cur.str_or("@type", "")? == "messageReplyToMessage") {
+                r_cur.i64_or("message_id", 0)?
+            } else {
+                0
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn parse_i64_array(cur: std.json.Cursor, key: str) -> Vec<i64> fails { std.json.Bad } {
+    let ids: Vec<i64> = []
+    match cur.opt_field(key)? {
+        .Some(arr_cur) => {
+            if (arr_cur.kind()? == .Array) {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(elem) => {
+                            if (elem.kind()? == .Number) {
+                                ids.push(elem.as_i64()?)
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    ids
+}
+
+priv fn parse_user_profile_photo_small(user_cur: std.json.Cursor) -> (i64, str) fails { std.json.Bad } {
+    match user_cur.opt_field("profile_photo")? {
+        .Some(pp_cur) => {
+            if (pp_cur.kind()? != .Object) {
+                return (0, "")
+            }
+            parse_rich_file_field(pp_cur, "small")?
+        }
+        .None => (0, "")
+    }
+}
+
+priv fn parse_prefixed_i64(extra: str, prefix: str) -> i64 {
+    if (!extra.starts_with(prefix)) {
+        return 0
+    }
+    let rest = extra[prefix.len()..extra.len()]
+    try {
+        std.num.parse_i64(rest)?
+    } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn parse_rich_message(c: std.json.Cursor) -> Message fails { std.json.Bad } {
+    let id = c.i64_or("id", 0)?
+    let chat_id = c.i64_or("chat_id", 0)?
+    let is_outgoing = c.bool_or("is_outgoing", false)?
+    let date = c.i64_or("date", 0)?
+    let text = match c.opt_field("content")? {
+        .Some(content_cur) => {
+            if (content_cur.kind()? == .Object) {
+                parse_rich_content_text(content_cur)?
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+    let sender_user_id = parse_rich_sender_user_id(c)?
+    let sender_name = parse_rich_sender_name(c, is_outgoing)?
+    Message { id, chat_id, sender_name, is_outgoing, text, date, sender_user_id }
+}
+
+priv fn parse_rich_sender_user_id(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match c.opt_field("sender_id")? {
+        .Some(s_cur) => {
+            if (s_cur.kind()? == .Object && s_cur.str_or("@type", "")? == "messageSenderUser") {
+                s_cur.i64_or("user_id", 0)?
+            } else {
+                0
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn parse_rich_sender_name(c: std.json.Cursor, is_outgoing: bool) -> str fails { std.json.Bad } {
+    if (is_outgoing) {
+        return "You"
+    }
+    match c.opt_field("sender_id")? {
+        .Some(s_cur) => {
+            if (s_cur.kind()? != .Object) {
+                return ""
+            }
+            let st = s_cur.str_or("@type", "")?
+            if (st == "messageSenderUser") {
+                let uid = s_cur.i64_or("user_id", 0)?
+                "User $uid"
+            } else if (st == "messageSenderChat") {
+                let cid = s_cur.i64_or("chat_id", 0)?
+                "Chat $cid"
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn parse_rich_content_text(content_cur: std.json.Cursor) -> str fails { std.json.Bad } {
+    let ct = content_cur.str_or("@type", "")?
+    if (ct == "messageText") {
+        parse_rich_formatted_text(content_cur, "text")?
+    } else if (ct == "messagePhoto") {
+        parse_rich_caption(content_cur, "Photo")?
+    } else if (ct == "messageVideo") {
+        parse_rich_caption(content_cur, "Video")?
+    } else if (ct == "messageVoiceNote") {
+        parse_rich_caption(content_cur, "Voice message")?
+    } else if (ct == "messageVideoNote") {
+        "Video message"
+    } else if (ct == "messageDocument") {
+        parse_rich_caption(content_cur, "Document")?
+    } else if (ct == "messageAnimation") {
+        parse_rich_caption(content_cur, "GIF")?
+    } else if (ct == "messageAudio") {
+        parse_rich_caption(content_cur, "Audio")?
+    } else if (ct == "messageCall") {
+        "Call"
+    } else if (ct == "messageLocation") {
+        "Location"
+    } else if (ct == "messageContact") {
+        "Contact"
+    } else if (ct == "messagePoll") {
+        "Poll"
+    } else if (ct == "messageSticker") {
+        let emoji = match content_cur.opt_field("sticker")? {
+            .Some(s_cur) => {
+                if (s_cur.kind()? == .Object) {
+                    s_cur.str_or("emoji", "")?.trim()
+                } else {
+                    ""
+                }
+            }
+            .None => ""
+        }
+        if (!emoji.is_empty()) {
+            "$emoji Sticker"
+        } else {
+            "Sticker"
+        }
+    } else if (ct == "") {
+        ""
+    } else {
+        "[$ct]"
+    }
+}
+
+priv fn parse_rich_caption(content_cur: std.json.Cursor, label: str) -> str fails { std.json.Bad } {
+    let caption = parse_rich_formatted_text(content_cur, "caption")?.trim()
+    if (!caption.is_empty()) {
+        "$label $caption"
+    } else {
+        label.clone()
+    }
+}
+
+priv fn parse_rich_formatted_text(content_cur: std.json.Cursor, field: str) -> str fails { std.json.Bad } {
+    match content_cur.opt_field(field)? {
+        .Some(ft_cur) => {
+            if (ft_cur.kind()? == .Object) {
+                ft_cur.str_or("text", "")?
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+}
+
+priv fn append_message_ids_json(mut b: std.bytes.Bytes, message_ids: Vec<i64>) {
+    for i in 0..message_ids.len() {
+        if (i > 0) {
+            b.push_str(",")
+        }
+        b.push_i64(message_ids[i])
+    }
+}
+
+priv fn encode_rich_json(b: std.bytes.Bytes) -> str {
+    b.to_str() catch {
+        std.Malformed { .. } => "{}"
+    }
+}

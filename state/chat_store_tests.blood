@@ -1,0 +1,293 @@
+namespace blood_telegram
+
+test "chat store prepends built-in folders and deduplicates custom folders" {
+    let store = new_rich_store()
+    let base_tabs = folder_tabs(store)
+    assert base_tabs.len() == 2
+    assert base_tabs[0].id == 0
+    assert base_tabs[0].title == "All"
+    assert base_tabs[1].id == -1
+    assert base_tabs[1].title == "Unread"
+
+    set_folders(mut store, [
+        FolderTab { id: 0, title: "Ignored All" },
+        FolderTab { id: -1, title: "Ignored Unread" },
+        FolderTab { id: 2, title: "Work" },
+        FolderTab { id: 2, title: "Duplicate Work" },
+        FolderTab { id: 3, title: "   " },
+        FolderTab { id: 4, title: "Friends" },
+    ])
+    let tabs = folder_tabs(store)
+    assert tabs.len() == 4
+    assert tabs[0].id == 0
+    assert tabs[1].id == -1
+    assert tabs[2].id == 2
+    assert tabs[2].title == "Work"
+    assert tabs[3].id == 4
+    assert tabs[3].title == "Friends"
+
+    select_folder(mut store, 4)
+    assert store.active_folder_id == 4
+
+    // Replacing folders without active ID resets selection back to All (0).
+    set_folders(mut store, [FolderTab { id: 9, title: "News" }])
+    assert store.active_folder_id == 0
+
+    // Unknown folder ID falls back to All (0).
+    select_folder(mut store, 99)
+    assert store.active_folder_id == 0
+
+    select_folder(mut store, -1)
+    assert store.active_folder_id == -1
+}
+
+test "chat store filters unread folder and sorts pinned chats first stably" {
+    let store = new_rich_store()
+    let chats: Vec<Chat> = [
+        Chat { id: 1, title: "Alpha", last_message: "", unread_count: 0, order: 300 },
+        Chat { id: 2, title: "Beta", last_message: "", unread_count: 4, order: 200 },
+        Chat { id: 3, title: "Gamma", last_message: "", unread_count: 0, order: 150 },
+        Chat { id: 4, title: "Delta", last_message: "", unread_count: 1, order: 100 },
+    ]
+    set_chat_pinned(mut store, 3, true)
+    set_chat_pinned(mut store, 4, true)
+    assert is_chat_pinned(store, 3)
+    assert is_chat_pinned(store, 4)
+    assert !is_chat_pinned(store, 1)
+
+    let all_sorted = filter_chats_by_folder(chats, store)
+    assert all_sorted.len() == 4
+    assert all_sorted[0].id == 3
+    assert all_sorted[1].id == 4
+    assert all_sorted[2].id == 1
+    assert all_sorted[3].id == 2
+
+    select_folder(mut store, -1)
+    let unread_sorted = filter_chats_by_folder(chats, store)
+    assert unread_sorted.len() == 2
+    assert unread_sorted[0].id == 4
+    assert unread_sorted[1].id == 2
+
+    set_chat_pinned(mut store, 4, false)
+    assert !is_chat_pinned(store, 4)
+    let unread_after = filter_chats_by_folder(chats, store)
+    assert unread_after[0].id == 2
+    assert unread_after[1].id == 4
+}
+
+test "chat store tracks muted state and monotonic outgoing read receipts" {
+    let store = new_rich_store()
+    assert !is_chat_muted(store, 42)
+    set_chat_muted(mut store, 42, true)
+    assert is_chat_muted(store, 42)
+    set_chat_muted(mut store, 42, false)
+    assert !is_chat_muted(store, 42)
+
+    assert !is_outgoing_message_read(store, 42, 100)
+    set_last_read_outbox(mut store, 42, 200)
+    assert is_outgoing_message_read(store, 42, 100)
+    assert is_outgoing_message_read(store, 42, 200)
+    assert !is_outgoing_message_read(store, 42, 201)
+    assert !is_outgoing_message_read(store, 42, 0)
+
+    // Out-of-order older watermark does not regress read state.
+    set_last_read_outbox(mut store, 42, 150)
+    assert is_outgoing_message_read(store, 42, 200)
+}
+
+test "chat store prioritizes typing, online status, saved messages, loading, and counts" {
+    let store = new_rich_store()
+    let chat = Chat { id: 7, title: "Alice", last_message: "", unread_count: 0, order: 1 }
+    let saved = Chat { id: 8, title: "Saved Messages", last_message: "", unread_count: 0, order: 2 }
+
+    assert chat_subtitle(store, chat, 0, false) == "No messages"
+    assert chat_subtitle(store, chat, 1, false) == "1 message"
+    assert chat_subtitle(store, chat, 12, false) == "12 messages"
+    assert chat_subtitle(store, chat, 12, true) == "Loading history..."
+    assert chat_subtitle(store, saved, 5, true) == "Saved Messages"
+
+    set_user_status(mut store, 7, "last seen recently")
+    assert chat_subtitle(store, chat, 12, true) == "last seen recently"
+
+    set_typing(mut store, 7, "typing...")
+    assert chat_subtitle(store, chat, 12, true) == "typing..."
+
+    clear_typing(mut store, 7)
+    assert chat_subtitle(store, chat, 12, false) == "last seen recently"
+
+    set_typing(mut store, 7, "Alice is typing...")
+    set_typing(mut store, 7, "   ")
+    assert chat_subtitle(store, chat, 12, false) == "last seen recently"
+
+    set_user_status(mut store, 7, "")
+    assert chat_subtitle(store, chat, 3, false) == "3 messages"
+}
+
+test "chat store transitions reply and edit composer modes" {
+    let store = new_rich_store()
+    assert store.composer_mode == ComposerMode.Normal
+
+    start_reply(mut store, 55, "Alice", "See you at 5")
+    assert store.composer_mode == ComposerMode.Replying {
+        message_id: 55,
+        sender: "Alice",
+        snippet: "See you at 5",
+    }
+
+    start_edit(mut store, 77, "Original text")
+    assert store.composer_mode == ComposerMode.Editing {
+        message_id: 77,
+        original_text: "Original text",
+    }
+
+    cancel_composer_mode(mut store)
+    assert store.composer_mode == ComposerMode.Normal
+}
+
+test "chat store manages reactions and reply previews" {
+    let store = new_rich_store()
+    assert message_reactions(store, 10).is_empty()
+
+    set_message_reactions(mut store, 10, [
+        ReactionBadge { emoji: "👍", count: 3, chosen: true },
+        ReactionBadge { emoji: "❤️", count: 1, chosen: false },
+    ])
+    let rx = message_reactions(store, 10)
+    assert rx.len() == 2
+    assert rx[0].emoji == "👍"
+    assert rx[0].count == 3
+    assert rx[0].chosen
+
+    set_message_reactions(mut store, 10, [])
+    assert message_reactions(store, 10).is_empty()
+
+    let msgs: Vec<Message> = [
+        Message { id: 1, chat_id: 5, sender_name: "Alice", is_outgoing: false, text: "  Hello there  ", date: 10 },
+        Message { id: 2, chat_id: 5, sender_name: "Bob", is_outgoing: true, text: "", date: 20 },
+        Message { id: 3, chat_id: 5, sender_name: "Alice", is_outgoing: false, text: "reply", date: 30 },
+    ]
+    set_message_reply_target(mut store, 3, 1)
+    assert find_reply_preview(store, msgs, 3) == .Some("Hello there")
+
+    // Empty text message falls back to media label when registered.
+    register_message_media(mut store, 2, InlineMedia {
+        file_id: 101,
+        kind: "photo",
+        width: 400,
+        height: 300,
+    })
+    set_message_reply_target(mut store, 3, 2)
+    assert find_reply_preview(store, msgs, 3) == .Some("[Photo]")
+
+    // Missing target message returns None.
+    set_message_reply_target(mut store, 3, 999)
+    assert find_reply_preview(store, msgs, 3) == .None
+
+    set_message_reply_target(mut store, 3, 0)
+    assert find_reply_preview(store, msgs, 3) == .None
+}
+
+test "chat store deduplicates media downloads and uploads and resolves GPU image IDs" {
+    let store = new_rich_store()
+    let msgs: Vec<Message> = [
+        Message { id: 10, chat_id: 1, sender_name: "A", is_outgoing: false, text: "", date: 1 },
+        Message { id: 11, chat_id: 1, sender_name: "B", is_outgoing: false, text: "", date: 2 },
+        Message { id: 12, chat_id: 1, sender_name: "C", is_outgoing: false, text: "", date: 3 },
+        Message { id: 13, chat_id: 1, sender_name: "D", is_outgoing: false, text: "", date: 4 },
+    ]
+
+    // Messages 10 and 11 share sticker file_id 50; 12 is already downloaded; 13 is a document.
+    register_message_media(mut store, 10, InlineMedia { file_id: 50, kind: "sticker" })
+    register_message_media(mut store, 11, InlineMedia { file_id: 50, kind: "sticker" })
+    register_message_media(mut store, 12, InlineMedia {
+        file_id: 60,
+        local_path: "/tmp/60.jpg",
+        width: 640,
+        height: 480,
+        kind: "photo",
+    })
+    register_message_media(mut store, 13, InlineMedia {
+        file_id: 70,
+        local_path: "/tmp/spec.pdf",
+        kind: "document",
+        file_name: "spec.pdf",
+    })
+
+    let dl1 = next_media_downloads(mut store, msgs)
+    assert dl1.len() == 1
+    assert dl1[0] == 50
+
+    let dl2 = next_media_downloads(mut store, msgs)
+    assert dl2.is_empty()
+
+    // Document file 70 is skipped by pending_media_uploads.
+    let up1 = pending_media_uploads(store, 4)
+    assert up1.len() == 1
+    assert up1[0].file_id == 60
+    assert up1[0].path == "/tmp/60.jpg"
+
+    mark_media_file_ready(mut store, 50, "/tmp/50.webp")
+    let up2 = pending_media_uploads(store, 1)
+    assert up2.len() == 1
+    let up_all = pending_media_uploads(store, 4)
+    assert up_all.len() == 2
+
+    match store.media_by_msg.get_view(10) {
+        .Some(m) => {
+            assert m.local_path == "/tmp/50.webp"
+        }
+        .None => {
+            assert false
+        }
+    }
+
+    assert message_media_raw_id(store, 10) == 0u32
+    store.media_images.insert(50, 12u32)
+    assert message_media_raw_id(store, 10) == 12u32
+    assert message_media_raw_id(store, 11) == 12u32
+
+    let _ = store.failed_media_files.insert(60)
+    assert pending_media_uploads(store, 4).is_empty()
+}
+
+test "chat store toggles search, info drawer, and active message bar" {
+    let store = new_rich_store()
+    assert !store.chat_search_open
+    toggle_chat_search(mut store)
+    assert store.chat_search_open
+
+    set_chat_search_query(mut store, "blood")
+    set_chat_search_results(mut store, [
+        Message { id: 9, chat_id: 1, sender_name: "Alice", is_outgoing: false, text: "blood rocks", date: 1 },
+    ])
+    assert store.chat_search_query == "blood"
+    assert store.chat_search_results.len() == 1
+
+    set_chat_search_query(mut store, "   ")
+    assert store.chat_search_results.is_empty()
+
+    set_chat_search_query(mut store, "lang")
+    set_chat_search_results(mut store, [
+        Message { id: 10, chat_id: 1, sender_name: "Alice", is_outgoing: false, text: "lang", date: 2 },
+    ])
+    toggle_chat_search(mut store)
+    assert !store.chat_search_open
+    assert store.chat_search_query == ""
+    assert store.chat_search_results.is_empty()
+
+    assert !store.info_drawer_open
+    toggle_info_drawer(mut store)
+    assert store.info_drawer_open
+    toggle_info_drawer(mut store)
+    assert !store.info_drawer_open
+
+    assert store.hovered_or_active_msg_id == 0
+    toggle_active_message(mut store, 44)
+    assert store.hovered_or_active_msg_id == 44
+    toggle_active_message(mut store, 44)
+    assert store.hovered_or_active_msg_id == 0
+    toggle_active_message(mut store, 45)
+    assert store.hovered_or_active_msg_id == 45
+    toggle_active_message(mut store, -1)
+    assert store.hovered_or_active_msg_id == 0
+}

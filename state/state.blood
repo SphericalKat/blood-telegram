@@ -1,0 +1,959 @@
+namespace blood_telegram
+
+pub struct AppState {
+    auth: AuthState = AuthState.WaitTdlibParams
+    chats: Vec<Chat> = []
+    selected_chat_id: Option<i64> = .None
+    messages_by_chat: Map<i64, Vec<Message>> = Map.new()
+    users_by_id: Map<i64, str> = Map.new()
+    file_paths: Map<i64, str> = Map.new()
+    file_downloads_requested: Set<i64> = Set.new()
+    avatar_images: Map<i64, u32> = Map.new()
+    user_photo_file_ids: Map<i64, i64> = Map.new()
+    user_avatar_images: Map<i64, u32> = Map.new()
+    failed_avatar_files: Set<i64> = Set.new()
+    history_exhausted: Set<i64> = Set.new()
+    history_in_flight: Set<i64> = Set.new()
+    history_auto_pages: Map<i64, i64> = Map.new()
+    composer_text: str = ""
+    status_banner: str = ""
+    dark_mode: bool = true
+    platform: PlatformStyle = .MacOs
+    search_query: str = ""
+    api_id_input: str = ""
+    api_hash_input: str = ""
+    db_dir: str = ""
+    files_dir: str = ""
+    phone_input: str = ""
+    code_input: str = ""
+    password_input: str = ""
+    connected: bool = false
+    live_vibrancy: bool = false
+    td_client_id: i32 = 0
+    tdlib_params_sent: bool = false
+    chats_requested: bool = false
+    typing_cooldown_ticks: i64 = 0
+    now_unix: i64 = 0
+    tz_offset_secs: i64 = 0
+    pending_clipboard_text: Option<str> = .None
+    stick_to_bottom: bool = true
+    last_scroll_y: f32 = 0.0
+    last_scroll_most: f32 = 0.0
+    last_scroll_chat_id: i64 = 0
+    rich: RichChatStore = new_rich_store()
+}
+
+pub fn new_app_state() -> AppState {
+    AppState {}
+}
+
+pub fn apply_event(mut s: AppState, move ev: TdEvent) {
+    match move ev {
+        TdEvent.AuthStateChanged(next_auth) => {
+            if next_auth is AuthState.Closed {
+                s.tdlib_params_sent = false
+                s.chats_requested = false
+                s.connected = false
+            }
+            s.auth = move next_auth
+            s.status_banner = ""
+        }
+        TdEvent.ChatLoaded(chat) => {
+            if (chat.photo_file_id > 0 && !chat.photo_local_path.is_empty()) {
+                s.file_paths.insert(chat.photo_file_id, chat.photo_local_path.clone())
+            }
+            if (chat.is_muted) {
+                set_chat_muted(mut s.rich, chat.id, true)
+            }
+            if (chat.is_pinned) {
+                set_chat_pinned(mut s.rich, chat.id, true)
+            }
+            if (chat.last_read_outbox_id > 0) {
+                set_last_read_outbox(mut s.rich, chat.id, chat.last_read_outbox_id)
+            }
+            upsert_chat(mut s.chats, move chat)
+            sort_chats_desc(mut s.chats)
+        }
+        TdEvent.ChatUpdated { chat_id, last_message, unread_count, order, last_date } => {
+            update_chat_fields(mut s.chats, chat_id, last_message, unread_count, order, last_date)
+            sort_chats_desc(mut s.chats)
+        }
+        TdEvent.HistoryLoaded { chat_id, messages } => {
+            if (chat_id != 0) {
+                let _ = s.history_in_flight.remove(chat_id)
+                if (messages.is_empty()) {
+                    let _ = s.history_exhausted.insert(chat_id)
+                } else {
+                    let existing = s.messages_by_chat.remove(chat_id)
+                    let list = match move existing {
+                        .Some(xs) => move xs
+                        .None => []
+                    }
+                    let added: i64 = 0
+                    for i in 0..messages.len() {
+                        if (upsert_message(mut list, messages[i].clone())) {
+                            added += 1
+                        }
+                    }
+                    sort_messages_asc(mut list)
+                    s.messages_by_chat.insert(chat_id, move list)
+                    if (added == 0) {
+                        let _ = s.history_exhausted.insert(chat_id)
+                    }
+                }
+            }
+        }
+        TdEvent.UserLoaded { id, display_name } => {
+            if (id != 0 && !display_name.is_empty()) {
+                s.users_by_id.insert(id, move display_name)
+            }
+        }
+        TdEvent.FileUpdated { file_id, local_path, downloaded } => {
+            if (file_id > 0 && downloaded && !local_path.is_empty()) {
+                s.file_paths.insert(file_id, local_path.clone())
+                mark_media_file_ready(mut s.rich, file_id, local_path.clone())
+                for i in 0..s.chats.len() {
+                    if (s.chats[i].photo_file_id == file_id) {
+                        let cur = s.chats[i].clone()
+                        s.chats[i] = Chat {
+                            id: cur.id,
+                            title: cur.title,
+                            last_message: cur.last_message,
+                            unread_count: cur.unread_count,
+                            order: cur.order,
+                            last_date: cur.last_date,
+                            photo_file_id: cur.photo_file_id,
+                            photo_local_path: local_path.clone(),
+                            last_message_id: cur.last_message_id,
+                            last_message_is_outgoing: cur.last_message_is_outgoing,
+                            last_message_sender_id: cur.last_message_sender_id,
+                            last_read_outbox_id: cur.last_read_outbox_id,
+                            is_muted: cur.is_muted,
+                            is_pinned: cur.is_pinned,
+                            is_archived: cur.is_archived,
+                        }
+                    }
+                }
+            }
+        }
+        TdEvent.ChatPhotoUpdated { chat_id, photo_file_id, local_path } => {
+            if (photo_file_id > 0 && !local_path.is_empty()) {
+                s.file_paths.insert(photo_file_id, local_path.clone())
+            }
+            for i in 0..s.chats.len() {
+                if (s.chats[i].id == chat_id) {
+                    let cur = s.chats[i].clone()
+                    s.chats[i] = Chat {
+                        id: cur.id,
+                        title: cur.title,
+                        last_message: cur.last_message,
+                        unread_count: cur.unread_count,
+                        order: cur.order,
+                        last_date: cur.last_date,
+                        photo_file_id,
+                        photo_local_path: local_path.clone(),
+                        last_message_id: cur.last_message_id,
+                        last_message_is_outgoing: cur.last_message_is_outgoing,
+                        last_message_sender_id: cur.last_message_sender_id,
+                        last_read_outbox_id: cur.last_read_outbox_id,
+                        is_muted: cur.is_muted,
+                        is_pinned: cur.is_pinned,
+                        is_archived: cur.is_archived,
+                    }
+                    break
+                }
+            }
+        }
+        TdEvent.NewMessage(msg) => {
+            let chat_id = msg.chat_id
+            let msg_id = msg.id
+            let is_out = msg.is_outgoing
+            let sender_uid = msg.sender_user_id
+            let preview = msg.text.clone()
+            let next_date: Option<i64> = if (msg.date > 0) { .Some(msg.date) } else { .None }
+            if (is_out && s.selected_chat_id == .Some(chat_id)) {
+                s.stick_to_bottom = true
+            }
+            let existing = s.messages_by_chat.remove(chat_id)
+            let list = match move existing {
+                .Some(xs) => move xs
+                .None => []
+            }
+            upsert_message(mut list, move msg)
+            s.messages_by_chat.insert(chat_id, move list)
+            update_chat_fields(mut s.chats, chat_id, .Some(preview), .None, .None, next_date)
+            update_chat_last_message_meta(mut s.chats, chat_id, msg_id, is_out, sender_uid)
+        }
+        TdEvent.ErrorEvent { code, message } => {
+            if s.auth is AuthState.WaitTdlibParams {
+                s.tdlib_params_sent = false
+            }
+            s.status_banner = "Error $code: $message"
+        }
+        TdEvent.Ignored => {}
+    }
+}
+
+pub fn apply_rich_event(mut s: AppState, move ev: RichTdEvent) {
+    match move ev {
+        RichTdEvent.UserStatusUpdated { user_id, status } => {
+            set_user_status(mut s.rich, user_id, format_user_presence(status))
+        }
+        RichTdEvent.ChatActionUpdated { chat_id, sender_user_id, is_typing } => {
+            if (is_typing) {
+                let label = if (sender_user_id != 0 && sender_user_id != chat_id) {
+                    match s.users_by_id.lookup(sender_user_id) {
+                        .Some(name) => {
+                            if (!name.is_empty()) { "$name is typing..." } else { "typing..." }
+                        }
+                        .None => "typing..."
+                    }
+                } else {
+                    "typing..."
+                }
+                set_typing(mut s.rich, chat_id, label)
+            } else {
+                clear_typing(mut s.rich, chat_id)
+            }
+        }
+        RichTdEvent.ChatReadOutbox { chat_id, last_read_outbox_message_id } => {
+            set_last_read_outbox(mut s.rich, chat_id, last_read_outbox_message_id)
+        }
+        RichTdEvent.ChatFoldersUpdated { folders } => {
+            let tabs: Vec<FolderTab> = []
+            for i in 0..folders.len() {
+                tabs.push(FolderTab { id: folders[i].id, title: folders[i].title.clone() })
+            }
+            set_folders(mut s.rich, move tabs)
+        }
+        RichTdEvent.ChatNotificationSettings { chat_id, mute_for } => {
+            set_chat_muted(mut s.rich, chat_id, mute_for > 0)
+        }
+        RichTdEvent.ChatPinnedUpdated { chat_id, is_pinned } => {
+            set_chat_pinned(mut s.rich, chat_id, is_pinned)
+        }
+        RichTdEvent.MessageReactionsUpdated { chat_id: _, message_id, reactions } => {
+            let badges: Vec<ReactionBadge> = []
+            for i in 0..reactions.len() {
+                badges.push(ReactionBadge {
+                    emoji: reactions[i].emoji.clone(),
+                    count: reactions[i].count,
+                    chosen: reactions[i].is_chosen,
+                })
+            }
+            set_message_reactions(mut s.rich, message_id, move badges)
+        }
+        RichTdEvent.MessageMediaParsed { message_id, chat_id: _, media, reply_to_message_id } => {
+            if (reply_to_message_id > 0) {
+                set_message_reply_target(mut s.rich, message_id, reply_to_message_id)
+            }
+            if (media.file_id > 0 || !media.kind.is_empty()) {
+                register_message_media(mut s.rich, message_id, InlineMedia {
+                    file_id: media.file_id,
+                    local_path: media.local_path,
+                    width: media.width,
+                    height: media.height,
+                    kind: media.kind,
+                    file_name: media.file_name,
+                })
+            }
+        }
+        RichTdEvent.MessageEdited { chat_id, message_id, new_text } => {
+            edit_message_text(mut s, chat_id, message_id, new_text)
+        }
+        RichTdEvent.MessagesDeleted { chat_id, message_ids } => {
+            delete_messages_local(mut s, chat_id, move message_ids)
+        }
+        RichTdEvent.SearchMessagesResult { chat_id, messages } => {
+            if (s.selected_chat_id == .Some(chat_id) && s.rich.chat_search_open) {
+                set_chat_search_results(mut s.rich, move messages)
+            }
+        }
+        RichTdEvent.UserPhotoUpdated { user_id, photo_file_id, local_path } => {
+            if (user_id != 0 && photo_file_id > 0) {
+                s.user_photo_file_ids.insert(user_id, photo_file_id)
+                if (!local_path.is_empty()) {
+                    s.file_paths.insert(photo_file_id, local_path.clone())
+                }
+                match s.avatar_images.lookup(photo_file_id) {
+                    .Some(raw) => s.user_avatar_images.insert(user_id, raw)
+                    .None => {}
+                }
+            }
+        }
+        RichTdEvent.ChatFolderDetails {
+            folder_id,
+            title,
+            included_chat_ids,
+            excluded_chat_ids,
+            include_groups,
+            include_channels,
+            include_bots,
+            include_contacts,
+            exclude_muted,
+            exclude_read,
+            exclude_archived,
+        } => {
+            set_folder_rule(mut s.rich, ChatFolderRule {
+                folder_id,
+                title,
+                included_chat_ids,
+                excluded_chat_ids,
+                include_groups,
+                include_channels,
+                include_bots,
+                include_contacts,
+                exclude_muted,
+                exclude_read,
+                exclude_archived,
+            })
+        }
+        RichTdEvent.PinnedMessageLoaded { chat_id, message_id, text } => {
+            set_pinned_message(mut s.rich, chat_id, message_id, text)
+        }
+        RichTdEvent.None => {}
+    }
+}
+
+pub fn edit_message_text(mut s: AppState, chat_id: i64, message_id: i64, new_text: str) {
+    if (chat_id == 0 || message_id <= 0) {
+        return
+    }
+    let existing = s.messages_by_chat.remove(chat_id)
+    match move existing {
+        .Some(xs) => {
+            for i in 0..xs.len() {
+                if (xs[i].id == message_id) {
+                    let cur = xs[i].clone()
+                    xs[i] = Message {
+                        id: cur.id,
+                        chat_id: cur.chat_id,
+                        sender_name: cur.sender_name,
+                        is_outgoing: cur.is_outgoing,
+                        text: new_text.clone(),
+                        date: cur.date,
+                        sender_user_id: cur.sender_user_id,
+                    }
+                    break
+                }
+            }
+            s.messages_by_chat.insert(chat_id, move xs)
+        }
+        .None => {}
+    }
+}
+
+pub fn delete_messages_local(mut s: AppState, chat_id: i64, move message_ids: Vec<i64>) {
+    if (chat_id == 0 || message_ids.is_empty()) {
+        return
+    }
+    let drop_set: Set<i64> = Set.new()
+    for i in 0..message_ids.len() {
+        let _ = drop_set.insert(message_ids[i])
+    }
+    let existing = s.messages_by_chat.remove(chat_id)
+    match move existing {
+        .Some(xs) => {
+            let kept: Vec<Message> = []
+            for i in 0..xs.len() {
+                if (!drop_set.contains(xs[i].id)) {
+                    kept.push(xs[i].clone())
+                }
+            }
+            s.messages_by_chat.insert(chat_id, move kept)
+        }
+        .None => {}
+    }
+}
+
+pub fn toggle_reaction_local(mut s: AppState, message_id: i64, emoji: str) -> bool {
+    let cur = message_reactions(s.rich, message_id)
+    let next: Vec<ReactionBadge> = []
+    let found = false
+    let added = true
+    for i in 0..cur.len() {
+        if (cur[i].emoji == emoji) {
+            found = true
+            if (cur[i].chosen) {
+                added = false
+                if (cur[i].count > 1) {
+                    next.push(ReactionBadge {
+                        emoji: cur[i].emoji.clone(),
+                        count: cur[i].count - 1,
+                        chosen: false,
+                    })
+                }
+            } else {
+                added = true
+                next.push(ReactionBadge {
+                    emoji: cur[i].emoji.clone(),
+                    count: cur[i].count + 1,
+                    chosen: true,
+                })
+            }
+        } else {
+            next.push(cur[i].clone())
+        }
+    }
+    if (!found) {
+        next.push(ReactionBadge { emoji: emoji.clone(), count: 1, chosen: true })
+        added = true
+    }
+    set_message_reactions(mut s.rich, message_id, move next)
+    added
+}
+
+pub fn search_messages_local(s: AppState, query: str) -> Vec<Message> {
+    let q = ascii_lower(query.trim())
+    if (q.is_empty()) {
+        return []
+    }
+    let msgs = selected_messages(s)
+    let out: Vec<Message> = []
+    for i in 0..msgs.len() {
+        if (ascii_lower(msgs[i].text).contains(q)) {
+            out.push(msgs[i].clone())
+        }
+    }
+    out
+}
+
+pub fn select_chat(mut s: AppState, chat_id: i64) {
+    s.selected_chat_id = .Some(chat_id)
+    s.status_banner = ""
+    s.stick_to_bottom = true
+    s.last_scroll_y = 0.0
+    s.last_scroll_most = 0.0
+    s.rich.hovered_or_active_msg_id = 0
+    close_context_menu(mut s.rich)
+    cancel_composer_mode(mut s.rich)
+    if (s.rich.chat_search_open) {
+        toggle_chat_search(mut s.rich)
+    }
+    reset_chat_auto_pages(mut s, chat_id)
+}
+
+pub fn set_composer_text(mut s: AppState, text: str) {
+    s.composer_text = text.clone()
+}
+
+pub fn clear_status(mut s: AppState) {
+    s.status_banner = ""
+}
+
+pub fn toggle_theme(mut s: AppState) {
+    s.dark_mode = !s.dark_mode
+}
+
+pub fn set_search_query(mut s: AppState, move q: str) {
+    s.search_query = move q
+}
+
+pub fn filtered_chats(s: AppState) -> Vec<Chat> {
+    let foldered = filter_chats_by_folder(s.chats, s.rich)
+    let q = ascii_lower(s.search_query.trim())
+    if (q.is_empty()) {
+        return foldered
+    }
+    let out: Vec<Chat> = []
+    for i in 0..foldered.len() {
+        let title_l = ascii_lower(foldered[i].title)
+        let last_l = ascii_lower(foldered[i].last_message)
+        if (title_l.contains(q) || last_l.contains(q)) {
+            out.push(foldered[i].clone())
+        }
+    }
+    out
+}
+
+pub fn select_next_chat(mut s: AppState) {
+    let list = filtered_chats(s)
+    if (list.is_empty()) {
+        return
+    }
+    match s.selected_chat_id {
+        .None => {
+            select_chat(mut s, list[0].id)
+        }
+        .Some(cid) => {
+            for i in 0..list.len() {
+                if (list[i].id == cid) {
+                    if (i + 1 < list.len()) {
+                        select_chat(mut s, list[i + 1].id)
+                    }
+                    return
+                }
+            }
+            select_chat(mut s, list[0].id)
+        }
+    }
+}
+
+pub fn select_prev_chat(mut s: AppState) {
+    let list = filtered_chats(s)
+    if (list.is_empty()) {
+        return
+    }
+    match s.selected_chat_id {
+        .None => {
+            select_chat(mut s, list[0].id)
+        }
+        .Some(cid) => {
+            for i in 0..list.len() {
+                if (list[i].id == cid) {
+                    if (i > 0) {
+                        select_chat(mut s, list[i - 1].id)
+                    }
+                    return
+                }
+            }
+            select_chat(mut s, list[0].id)
+        }
+    }
+}
+
+priv fn format_user_presence(status: UserPresence) -> str {
+    match status {
+        .Online => "online"
+        .Recently => "last seen recently"
+        .Offline(_) => "last seen recently"
+        .LastWeek => "last seen within a week"
+        .LastMonth => "last seen within a month"
+        .Empty => ""
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch >= 65 && ch <= 90) {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+pub fn selected_messages(s: AppState) -> Vec<Message> {
+    match s.selected_chat_id {
+        .Some(cid) => {
+            match s.messages_by_chat.lookup(cid) {
+                .Some(xs) => xs
+                .None => []
+            }
+        }
+        .None => []
+    }
+}
+
+pub fn oldest_message_id(s: AppState, chat_id: i64) -> i64 {
+    match s.messages_by_chat.lookup(chat_id) {
+        .Some(xs) => {
+            if (xs.is_empty()) {
+                0
+            } else {
+                xs[0].id
+            }
+        }
+        .None => 0
+    }
+}
+
+pub fn is_history_exhausted(s: AppState, chat_id: i64) -> bool {
+    s.history_exhausted.contains(chat_id)
+}
+
+pub fn is_history_loading(s: AppState, chat_id: i64) -> bool {
+    s.history_in_flight.contains(chat_id)
+}
+
+pub fn should_auto_fetch_more_history(s: AppState, chat_id: i64) -> bool {
+    if (is_history_exhausted(s, chat_id) || is_history_loading(s, chat_id)) {
+        return false
+    }
+    let msg_count: u64 = match s.messages_by_chat.lookup(chat_id) {
+        .Some(xs) => xs.len()
+        .None => 0
+    }
+    let auto_pages: i64 = match s.history_auto_pages.lookup(chat_id) {
+        .Some(n) => n
+        .None => 0
+    }
+    msg_count < 40 && auto_pages < 8
+}
+
+pub fn mark_history_requested(mut s: AppState, chat_id: i64, is_auto: bool) {
+    let _ = s.history_in_flight.insert(chat_id)
+    if (is_auto) {
+        let prev: i64 = match s.history_auto_pages.lookup(chat_id) {
+            .Some(n) => n
+            .None => 0
+        }
+        s.history_auto_pages.insert(chat_id, prev + 1)
+    }
+}
+
+pub fn reset_chat_auto_pages(mut s: AppState, chat_id: i64) {
+    let _ = s.history_auto_pages.remove(chat_id)
+}
+
+pub fn resolve_sender_name(s: AppState, msg: Message) -> str {
+    if (msg.is_outgoing) {
+        return "You"
+    }
+    if (msg.sender_user_id != 0) {
+        match s.users_by_id.lookup(msg.sender_user_id) {
+            .Some(name) => {
+                if (!name.is_empty()) {
+                    return name
+                }
+            }
+            .None => {}
+        }
+    }
+    msg.sender_name.clone()
+}
+
+pub fn next_avatar_downloads(mut s: AppState) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..s.chats.len() {
+        let fid = s.chats[i].photo_file_id
+        if (fid > 0 && !s.file_paths.contains(fid) && !s.file_downloads_requested.contains(fid)) {
+            let _ = s.file_downloads_requested.insert(fid)
+            out.push(fid)
+        }
+    }
+    let ukeys = s.user_photo_file_ids.keys_view()
+    for i in 0..ukeys.len() {
+        match s.user_photo_file_ids.lookup(ukeys[i]) {
+            .Some(fid) => {
+                if (fid > 0 && !s.file_paths.contains(fid) && !s.file_downloads_requested.contains(fid)) {
+                    let _ = s.file_downloads_requested.insert(fid)
+                    out.push(fid)
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn pending_avatar_uploads(s: AppState, limit: u64) -> Vec<AvatarUploadJob> {
+    let out: Vec<AvatarUploadJob> = []
+    if (limit == 0) {
+        return out
+    }
+    for i in 0..s.chats.len() {
+        if (out.len() >= limit) {
+            break
+        }
+        let fid = s.chats[i].photo_file_id
+        if (fid <= 0 || s.avatar_images.contains(fid) || s.failed_avatar_files.contains(fid)) {
+            continue
+        }
+        let already = for j in 0..out.len() {
+            if (out[j].file_id == fid) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (already) {
+            continue
+        }
+        match s.file_paths.lookup(fid) {
+            .Some(path) => {
+                if (!path.is_empty()) {
+                    out.push(AvatarUploadJob { file_id: fid, path })
+                }
+            }
+            .None => {}
+        }
+    }
+    let ukeys = s.user_photo_file_ids.keys_view()
+    for i in 0..ukeys.len() {
+        if (out.len() >= limit) {
+            break
+        }
+        let fid = match s.user_photo_file_ids.lookup(ukeys[i]) {
+            .Some(f) => f
+            .None => 0
+        }
+        if (fid <= 0 || s.avatar_images.contains(fid) || s.failed_avatar_files.contains(fid)) {
+            continue
+        }
+        let already = for j in 0..out.len() {
+            if (out[j].file_id == fid) {
+                break true
+            }
+        } else {
+            false
+        }
+        if (already) {
+            continue
+        }
+        match s.file_paths.lookup(fid) {
+            .Some(path) => {
+                if (!path.is_empty()) {
+                    out.push(AvatarUploadJob { file_id: fid, path })
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn register_uploaded_avatar(mut s: AppState, file_id: i64, raw_id: u32) {
+    if (file_id <= 0 || raw_id == 0u32) {
+        return
+    }
+    s.avatar_images.insert(file_id, raw_id)
+    let matched_users: Vec<i64> = []
+    let ukeys = s.user_photo_file_ids.keys_view()
+    for i in 0..ukeys.len() {
+        let uid = ukeys[i]
+        match s.user_photo_file_ids.lookup(uid) {
+            .Some(fid) => {
+                if (fid == file_id) {
+                    matched_users.push(uid)
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..matched_users.len() {
+        s.user_avatar_images.insert(matched_users[i], raw_id)
+    }
+}
+
+pub fn user_avatar_raw_id(s: AppState, user_id: i64) -> u32 {
+    if (user_id == 0) {
+        return 0u32
+    }
+    match s.user_avatar_images.lookup(user_id) {
+        .Some(raw) => {
+            if (raw != 0u32) {
+                return raw
+            }
+        }
+        .None => {}
+    }
+    match s.user_photo_file_ids.lookup(user_id) {
+        .Some(fid) => {
+            if (fid > 0) {
+                match s.avatar_images.lookup(fid) {
+                    .Some(raw) => raw
+                    .None => 0u32
+                }
+            } else {
+                0u32
+            }
+        }
+        .None => 0u32
+    }
+}
+
+pub fn set_chat_archived_local(mut s: AppState, chat_id: i64, archived: bool) {
+    for i in 0..s.chats.len() {
+        if (s.chats[i].id == chat_id) {
+            let cur = s.chats[i].clone()
+            s.chats[i] = Chat {
+                id: cur.id,
+                title: cur.title,
+                last_message: cur.last_message,
+                unread_count: cur.unread_count,
+                order: cur.order,
+                last_date: cur.last_date,
+                photo_file_id: cur.photo_file_id,
+                photo_local_path: cur.photo_local_path,
+                last_message_id: cur.last_message_id,
+                last_message_is_outgoing: cur.last_message_is_outgoing,
+                last_message_sender_id: cur.last_message_sender_id,
+                last_read_outbox_id: cur.last_read_outbox_id,
+                is_muted: cur.is_muted,
+                is_pinned: cur.is_pinned,
+                is_archived: archived,
+            }
+            return
+        }
+    }
+}
+
+pub fn mark_chat_read_local(mut s: AppState, chat_id: i64) {
+    update_chat_fields(mut s.chats, chat_id, .None, .Some(0), .None, .None)
+}
+
+pub fn find_chat_by_id(s: AppState, chat_id: i64) -> Option<Chat> {
+    for i in 0..s.chats.len() {
+        if s.chats[i].id == chat_id {
+            return .Some(s.chats[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn find_message_by_id(s: AppState, chat_id: i64, msg_id: i64) -> Option<Message> {
+    match s.messages_by_chat.lookup(chat_id) {
+        .Some(xs) => {
+            for i in 0..xs.len() {
+                if xs[i].id == msg_id {
+                    return .Some(xs[i].clone())
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn find_message_text(s: AppState, chat_id: i64, msg_id: i64) -> str {
+    match find_message_by_id(s, chat_id, msg_id) {
+        .Some(m) => if m.text.trim().is_empty() { "[Media]" } else { m.text }
+        .None => ""
+    }
+}
+
+pub fn chat_avatar_raw_id(s: AppState, chat: Chat) -> u32 {
+    if (chat.photo_file_id <= 0) {
+        return 0u32
+    }
+    match s.avatar_images.lookup(chat.photo_file_id) {
+        .Some(raw) => raw
+        .None => 0u32
+    }
+}
+
+priv fn upsert_chat(mut chats: Vec<Chat>, move incoming: Chat) {
+    for i in 0..chats.len() {
+        if (chats[i].id == incoming.id) {
+            chats[i] = move incoming
+            return
+        }
+    }
+    chats.push(move incoming)
+}
+
+priv fn update_chat_fields(
+    mut chats: Vec<Chat>,
+    chat_id: i64,
+    last_message: Option<str>,
+    unread_count: Option<i64>,
+    order: Option<i64>,
+    last_date: Option<i64>,
+) {
+    for i in 0..chats.len() {
+        if (chats[i].id == chat_id) {
+            let cur = chats[i].clone()
+            let next_last = match last_message {
+                .Some(t) => t.clone()
+                .None => cur.last_message
+            }
+            let next_unread = match unread_count {
+                .Some(u) => u
+                .None => cur.unread_count
+            }
+            let next_order = match order {
+                .Some(o) => o
+                .None => cur.order
+            }
+            let next_date = match last_date {
+                .Some(d) => d
+                .None => cur.last_date
+            }
+            chats[i] = Chat {
+                id: cur.id,
+                title: cur.title,
+                last_message: next_last,
+                unread_count: next_unread,
+                order: next_order,
+                last_date: next_date,
+                photo_file_id: cur.photo_file_id,
+                photo_local_path: cur.photo_local_path,
+                last_message_id: cur.last_message_id,
+                last_message_is_outgoing: cur.last_message_is_outgoing,
+                last_message_sender_id: cur.last_message_sender_id,
+                last_read_outbox_id: cur.last_read_outbox_id,
+                is_muted: cur.is_muted,
+                is_pinned: cur.is_pinned,
+                is_archived: cur.is_archived,
+            }
+            return
+        }
+    }
+}
+
+priv fn update_chat_last_message_meta(
+    mut chats: Vec<Chat>,
+    chat_id: i64,
+    msg_id: i64,
+    is_outgoing: bool,
+    sender_user_id: i64,
+) {
+    for i in 0..chats.len() {
+        if (chats[i].id == chat_id) {
+            let cur = chats[i].clone()
+            chats[i] = Chat {
+                id: cur.id,
+                title: cur.title,
+                last_message: cur.last_message,
+                unread_count: cur.unread_count,
+                order: cur.order,
+                last_date: cur.last_date,
+                photo_file_id: cur.photo_file_id,
+                photo_local_path: cur.photo_local_path,
+                last_message_id: msg_id,
+                last_message_is_outgoing: is_outgoing,
+                last_message_sender_id: sender_user_id,
+                last_read_outbox_id: cur.last_read_outbox_id,
+                is_muted: cur.is_muted,
+                is_pinned: cur.is_pinned,
+                is_archived: cur.is_archived,
+            }
+            return
+        }
+    }
+}
+
+priv fn sort_chats_desc(mut chats: Vec<Chat>) {
+    chats.sort_by() { a, b =>
+        if (a.order > b.order) {
+            Ordering.Less
+        } else if (a.order < b.order) {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+priv fn sort_messages_asc(mut msgs: Vec<Message>) {
+    msgs.sort_by() { a, b =>
+        if (a.date < b.date) {
+            Ordering.Less
+        } else if (a.date > b.date) {
+            Ordering.Greater
+        } else if (a.id < b.id) {
+            Ordering.Less
+        } else if (a.id > b.id) {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+priv fn upsert_message(mut msgs: Vec<Message>, move incoming: Message) -> bool {
+    for i in 0..msgs.len() {
+        if (msgs[i].id == incoming.id) {
+            msgs[i] = move incoming
+            return false
+        }
+    }
+    msgs.push(move incoming)
+    true
+}

@@ -1,0 +1,203 @@
+namespace blood_telegram
+
+priv fn sample_messenger_state(dark: bool) -> AppState {
+    let s = new_app_state()
+    s.dark_mode = dark
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 101
+        title: "Blood Lang Core"
+        last_message: "Renderer frame pacing looks crisp now."
+        unread_count: 3
+        order: 300
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 202
+        title: "Maya Patel"
+        last_message: "Can you review the theme contrast numbers?"
+        unread_count: 1
+        order: 200
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 303
+        title: "Saved Messages"
+        last_message: "Remember to update architecture.json"
+        unread_count: 0
+        order: 100
+    }))
+    select_chat(mut s, 101)
+    let msgs: Vec<Message> = [
+        Message {
+            id: 1
+            chat_id: 101
+            sender_name: "Alice"
+            is_outgoing: false
+            text: "Morning everyone! How is the desktop client coming along?"
+            date: 1735401600
+        },
+        Message {
+            id: 2
+            chat_id: 101
+            sender_name: "Alice"
+            is_outgoing: false
+            text: "Just pulled the latest theme tokens."
+            date: 1735401660
+        },
+        Message {
+            id: 3
+            chat_id: 101
+            sender_name: "You"
+            is_outgoing: true
+            text: "Both dark and light palettes pass WCAG AA across all surfaces and bubbles."
+            date: 1735401720
+        },
+        Message {
+            id: 4
+            chat_id: 101
+            sender_name: "You"
+            is_outgoing: true
+            text: "Renderer frame pacing looks crisp now."
+            date: 1735401780
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 101, messages: move msgs })
+    s
+}
+
+test "auth screen renders headlessly in dark and light modes" {
+    let s = new_app_state()
+    let scene = ui.Scene.open<AppMsg>(256, 1120.0, 720.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+
+    toggle_theme(mut s)
+    assert !s.dark_mode
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+}
+
+test "messenger screen renders headlessly and handles core state transitions" {
+    let s = sample_messenger_state(true)
+    let scene = ui.Scene.open<AppMsg>(512, 1120.0, 720.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+
+    // Light mode render
+    toggle_theme(mut s)
+    assert !s.dark_mode
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+
+    // Search filtering
+    set_search_query(mut s, "Maya")
+    let filtered = filtered_chats(s)
+    assert filtered.len() == 1
+    assert filtered[0].id == 202
+
+    // Selection and composer updates
+    select_chat(mut s, 202)
+    assert s.selected_chat_id == .Some(202)
+    set_composer_text(mut s, "Checked, all passing.")
+    assert s.composer_text == "Checked, all passing."
+    s.status_banner = "Temporary notice"
+    clear_status(mut s)
+    assert s.status_banner.is_empty()
+}
+
+test "sticky-bottom scroll lands at bottom on open, new message, and chat switch" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 501
+        title: "Scroll Chat One"
+        last_message: "msg 30"
+        unread_count: 0
+        order: 200
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 502
+        title: "Scroll Chat Two"
+        last_message: "chat2 msg 25"
+        unread_count: 0
+        order: 100
+    }))
+
+    let msgs1: Vec<Message> = []
+    for i in 1..31 {
+        msgs1.push(Message {
+            id: i.to_i64()
+            chat_id: 501
+            sender_name: "Alice"
+            is_outgoing: (i % 2) == 0
+            text: "Message number $i in chat one with enough body text to span height cleanly."
+            date: 1735400000 + i.to_i64() * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 501, messages: move msgs1 })
+
+    let msgs2: Vec<Message> = []
+    for i in 1..26 {
+        msgs2.push(Message {
+            id: 1000 + i.to_i64()
+            chat_id: 502
+            sender_name: "Bob"
+            is_outgoing: (i % 3) == 0
+            text: "Second chat entry $i for verifying isolated per-chat scroll keys."
+            date: 1735410000 + i.to_i64() * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 502, messages: move msgs2 })
+
+    select_chat(mut s, 501)
+    let scene = ui.Scene.open<AppMsg>(2048, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+
+    let id1 = msg_list_scroll_id(.MacOs, 501)
+    let sr1 = scene.scroll_range_of(id1)
+    assert sr1 is .Some(_)
+    let most1 = match sr1 {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most1 > 0.0
+
+    let moved1 = sync_chat_scroll_frame(mut s, mut scene, 1_000_000u64)
+    assert moved1
+    assert scene.scroll_of(id1) >= most1 - 0.5
+
+    // Appending a newly sent message moves scroll_of to the new larger sr.most
+    apply_event(mut s, TdEvent.NewMessage(Message {
+        id: 31
+        chat_id: 501
+        sender_name: "You"
+        is_outgoing: true
+        text: "Just sent this brand new message at the bottom!"
+        date: 1735409000
+    }))
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let most1_after = match scene.scroll_range_of(id1) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most1_after > most1
+    let moved_after = sync_chat_scroll_frame(mut s, mut scene, 2_000_000u64)
+    assert moved_after
+    assert scene.scroll_of(id1) >= most1_after - 0.5
+
+    // Switching to chat 2 uses its own scroll key and lands at chat 2's bottom
+    select_chat(mut s, 502)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let id2 = msg_list_scroll_id(.MacOs, 502)
+    assert id2 != id1
+    let most2 = match scene.scroll_range_of(id2) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most2 > 0.0
+    let moved2 = sync_chat_scroll_frame(mut s, mut scene, 3_000_000u64)
+    assert moved2
+    assert scene.scroll_of(id2) >= most2 - 0.5
+}

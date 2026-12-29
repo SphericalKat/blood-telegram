@@ -1,0 +1,942 @@
+namespace blood_telegram
+
+priv const MEDIA_MAX_W: f32 = 280.0
+priv const MEDIA_MAX_H: f32 = 240.0
+priv const MEDIA_DEFAULT_W: f32 = 220.0
+priv const MEDIA_DEFAULT_H: f32 = 165.0
+priv const MEDIA_MIN_DIM: f32 = 48.0
+priv const INFO_DRAWER_W: f32 = 280.0
+priv const INFO_AVATAR_SIZE: f32 = 72.0
+
+/// Compact horizontal folder pill/tab strip placed below Search in the sidebar.
+/// Uses platform-native active styling: macOS rounded pill, Windows Fluent underline pill,
+/// and Linux Adwaita tonal pill.
+pub fn folder_tabs_bar<Msg>(
+    mut v: ui.View<Msg>,
+    tab_ids: Vec<i64>,
+    tab_labels: Vec<str>,
+    active_id: i64,
+    t: DesignTokens,
+    on_select: |i64| -> Msg,
+) {
+    let count = if tab_ids.len() < tab_labels.len() { tab_ids.len() } else { tab_labels.len() }
+    if count == 0 {
+        return
+    }
+    let bar_st = v.style(ui.Style {
+        pad: ui.Insets { left: SPACE_MD, top: 0.0, right: SPACE_MD, bottom: SPACE_SM }
+        clip_children: true
+    })
+    v.row("folder_tabs", ui.Box {
+        style: bar_st
+        w: .Fill
+        h: .Hug
+        gap: SPACE_XS
+        align: .Center
+    }) { mut v =>
+        for i in 0..count {
+            let tab_id = tab_ids[i]
+            let label = tab_labels[i]
+            let active = tab_id == active_id
+            folder_tab_pill(mut v, tab_id, label, active, t, on_select(tab_id))
+        }
+    }
+}
+
+/// Official Telegram in-bubble quoted reply bar with a `2.5pt` rounded vertical accent bar,
+/// bold sender name, and single-line ellipsized snippet.
+pub fn reply_quote_inline<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    sender: str,
+    snippet: str,
+    is_outgoing: bool,
+    t: DesignTokens,
+) {
+    let p = t.colors
+    let light_out_bubble = is_outgoing && !t.dark && !(t.platform is .MacOs)
+    let use_light_ink = is_outgoing && !light_out_bubble
+
+    let bg = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+    } else if is_outgoing {
+        p.accent.with_alpha(0.11)
+    } else if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+    }
+    let bar_color = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.85)
+    } else {
+        p.accent
+    }
+    let sender_color = if use_light_ink {
+        p.bubble_out_text
+    } else {
+        p.accent
+    }
+    let snippet_color = if use_light_ink {
+        p.bubble_out_meta
+    } else if is_outgoing {
+        p.bubble_out_meta
+    } else {
+        p.bubble_in_meta
+    }
+
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg)
+        corners: ui.CornerShape.Rounded
+        radius: 6.0
+        pad: ui.Insets { left: 6.0, top: 4.0, right: SPACE_SM, bottom: 4.0 }
+        clip_children: true
+    })
+    v.row(key, ui.Box {
+        style: box_st
+        w: .Fill
+        h: .Hug
+        gap: 6.0
+        align: .Center
+    }) { mut v =>
+        let bar_st = v.style(ui.Style {
+            bg: .Some(bar_color)
+            corners: ui.CornerShape.Capsule
+        })
+        v.rect("accent_bar", ui.Box {
+            style: bar_st
+            w: .Fixed { pt: 2.5 }
+            h: .Fixed { pt: 30.0 }
+        })
+        v.col("quote_text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            let sender_st = v.style(ui.Style {
+                color: .Some(sender_color)
+                font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_SEMIBOLD)
+                text_trim: .Cap
+            })
+            let shown_sender = if sender.trim().is_empty() { "Message" } else { sender }
+            v.text_box("sender", shown_sender, .Fill, .Fixed { pt: 15.0 }, sender_st)
+
+            let snippet_st = v.style(ui.Style {
+                color: .Some(snippet_color)
+                font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_REGULAR)
+                text_trim: .Cap
+            })
+            v.text_box("snippet", clean_single_line(snippet), .Fill, .Fixed { pt: 15.0 }, snippet_st)
+        }
+    }
+}
+
+/// Reply/edit banner docked directly above the composer input with vertical accent bar,
+/// mode heading, single-line snippet, and dismiss button.
+pub fn composer_mode_bar<Msg>(
+    mut v: ui.View<Msg>,
+    mode_title: str,
+    snippet: str,
+    t: DesignTokens,
+    move on_cancel: Msg,
+) {
+    let p = t.colors
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: HAIRLINE
+        border: .Some(p.border)
+        corners: t.corner_shape
+        radius: t.control_radius
+        pad: ui.Insets { left: SPACE_SM, top: 6.0, right: SPACE_XS, bottom: 6.0 }
+        fade_enter: true
+        fade_exit: true
+        enter_dy: 6.0
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+
+    v.row("composer_mode_bar", ui.Box {
+        style: bar_st
+        w: .Fill
+        h: .Hug
+        gap: SPACE_SM
+        align: .Center
+    }) { mut v =>
+        let accent_bar_st = v.style(ui.Style {
+            bg: .Some(p.accent)
+            corners: ui.CornerShape.Capsule
+        })
+        v.rect("mode_accent", ui.Box {
+            style: accent_bar_st
+            w: .Fixed { pt: 2.5 }
+            h: .Fixed { pt: 30.0 }
+        })
+
+        v.col("mode_copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let title_st = v.style(ui.Style {
+                color: .Some(p.accent)
+                font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_SEMIBOLD)
+                text_trim: .Cap
+            })
+            v.text_box("mode_title", mode_title, .Fill, .Fixed { pt: 15.0 }, title_st)
+
+            let snippet_st = v.style(ui.Style {
+                color: .Some(p.text_secondary)
+                font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_REGULAR)
+                text_trim: .Cap
+            })
+            v.text_box("mode_snippet", clean_single_line(snippet), .Fill, .Fixed { pt: 15.0 }, snippet_st)
+        }
+
+        dismiss_icon_button(mut v, "cancel_mode", t, move on_cancel)
+    }
+}
+
+/// Interactive emoji and tabular count reaction pills below a message bubble.
+pub fn reaction_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    emojis: Vec<str>,
+    counts: Vec<i64>,
+    chosens: Vec<bool>,
+    is_outgoing: bool,
+    t: DesignTokens,
+    on_toggle: |str| -> Msg,
+) {
+    let mut_len = min_u64(emojis.len(), min_u64(counts.len(), chosens.len()))
+    if mut_len == 0 {
+        return
+    }
+    let justify: ui.Justify = if is_outgoing { .End } else { .Start }
+    let row_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 2.0 }
+        fade_enter: true
+        transition: ui.Transition.Curve(motion.POP.enter)
+    })
+
+    v.row(key, ui.Box {
+        style: row_st
+        w: .Fill
+        h: .Hug
+        gap: SPACE_XS
+        justify
+        align: .Center
+    }) { mut v =>
+        for i in 0..mut_len {
+            let emoji = emojis[i]
+            let count = counts[i]
+            let chosen = chosens[i]
+            if !emoji.is_empty() && count >= 0 {
+                reaction_pill(mut v, i, emoji, count, chosen, t, on_toggle(emoji))
+            }
+        }
+    }
+}
+
+/// Displays a decoded GPU photo/sticker scaled proportionally within `280pt × 240pt`,
+/// or a crisp native placeholder card while downloading.
+pub fn inline_photo_box<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    img_raw_id: u32,
+    w_px: i64,
+    h_px: i64,
+    kind_label: str,
+    file_name: str,
+    t: DesignTokens,
+) {
+    let p = t.colors
+    let size = fit_media_size(w_px, h_px, MEDIA_MAX_W, MEDIA_MAX_H)
+    if img_raw_id != 0u32 {
+        let frame_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            corners: t.corner_shape
+            radius: t.control_radius + 2.0
+            clip_children: true
+            fade_enter: true
+            transition: ui.Transition.Curve(motion.SWIFT.enter)
+        })
+        v.row(key, ui.Box {
+            style: frame_st
+            w: .Fixed { pt: size.w }
+            h: .Fixed { pt: size.h }
+            justify: .Center
+            align: .Center
+        }) { mut v =>
+            v.image("media_img", size, ui.ImageId { raw: img_raw_id })
+        }
+        return
+    }
+
+    let shown_kind = if kind_label.trim().is_empty() { "Photo" } else { kind_label }
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface_elevated)
+        border_w: HAIRLINE
+        border: .Some(p.border)
+        corners: t.corner_shape
+        radius: t.control_radius + 2.0
+        pad: ui.Insets.xy(SPACE_MD, SPACE_MD)
+        clip_children: true
+    })
+    v.row(key, ui.Box {
+        style: card_st
+        w: .Fixed { pt: MEDIA_DEFAULT_W }
+        h: .Hug
+        min_h: 64.0
+        gap: SPACE_SM
+        align: .Center
+    }) { mut v =>
+        let badge_st = v.style(ui.Style {
+            bg: .Some(p.accent_subtle)
+            corners: ui.CornerShape.Circle
+        })
+        v.row("media_ico_bg", ui.Box {
+            style: badge_st
+            w: .Fixed { pt: 36.0 }
+            h: .Fixed { pt: 36.0 }
+            justify: .Center
+            align: .Center
+        }) { mut v =>
+            let ico_st = v.style(ui.Style { color: .Some(p.accent) })
+            if t.platform is .MacOs {
+                let sym = media_sf_symbol(shown_kind)
+                v.icon_styled("ico", sym, ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec {
+                    kind: ui.IconKind.Symbol
+                    weight: 1u8
+                    pt_size: 16.0
+                    tint: ui.IconTint.StyleInk
+                }, ico_st)
+            } else {
+                v.text("ico_txt", media_glyph(shown_kind), ico_st)
+            }
+        }
+
+        v.col("media_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let kind_st = v.style(ui.Style {
+                color: .Some(p.text_primary)
+                font: ui.Font.sized(t.font_body - 0.5, ui.FACE_SEMIBOLD)
+                text_trim: .Cap
+            })
+            v.text_box("kind", shown_kind, .Fill, .Fixed { pt: 16.0 }, kind_st)
+
+            let sub_text = if file_name.trim().is_empty() { "Downloading..." } else { file_name }
+            let sub_st = v.style(ui.Style {
+                color: .Some(p.text_secondary)
+                font: ui.Font.sized(t.font_meta, ui.FACE_REGULAR)
+                text_trim: .Cap
+            })
+            v.text_box("fname", clean_single_line(sub_text), .Fill, .Fixed { pt: 15.0 }, sub_st)
+        }
+    }
+}
+
+/// Compact floating action pill shown when a message is selected for quick Reply, React, Edit, or Delete.
+pub fn message_action_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    can_edit: bool,
+    t: DesignTokens,
+    move on_reply: Msg,
+    move on_edit: Msg,
+    move on_react_thumbs: Msg,
+    move on_react_heart: Msg,
+    move on_delete: Msg,
+) {
+    let p = t.colors
+    let pill_st = v.style(ui.Style {
+        bg: .Some(p.surface_elevated)
+        border_w: HAIRLINE
+        border: .Some(p.border_strong)
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(6.0, 3.0)
+        shadow_blur: 10.0
+        shadow_dy: 3.0
+        shadow_alpha: if t.dark { 0.35 } else { 0.14 }
+        animate: true
+        fade_enter: true
+        fade_exit: true
+        enter_dy: 4.0
+        transition: ui.Transition.Curve(motion.POP.enter)
+    })
+
+    v.row(key, ui.Box {
+        style: pill_st
+        w: .Hug
+        h: .Hug
+        gap: 2.0
+        align: .Center
+    }) { mut v =>
+        action_icon_button(mut v, "act_reply", "arrowshape.turn.up.left", "↩", p.text_primary, t, move on_reply)
+        action_emoji_button(mut v, "act_thumbs", "👍", t, move on_react_thumbs)
+        action_emoji_button(mut v, "act_heart", "❤️", t, move on_react_heart)
+        if can_edit {
+            action_icon_button(mut v, "act_edit", "pencil", "✎", p.text_primary, t, move on_edit)
+        }
+        action_icon_button(mut v, "act_delete", "trash", "×", p.danger, t, move on_delete)
+    }
+}
+
+/// Collapsible in-chat search strip docked under the chat header.
+pub fn chat_search_bar<Msg>(
+    mut v: ui.View<Msg>,
+    query: str,
+    result_count: u64,
+    t: DesignTokens,
+    on_change: |move str| -> Msg,
+    move on_close: Msg,
+) {
+    let p = t.colors
+    let strip_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: HAIRLINE
+        border: .Some(p.border)
+        pad: ui.Insets.xy(SPACE_MD, 6.0)
+        fade_enter: true
+        fade_exit: true
+        enter_dy: -6.0
+        transition: ui.Transition.Curve(motion.SNAP.enter)
+    })
+
+    v.row("chat_search_bar", ui.Box {
+        style: strip_st
+        w: .Fill
+        h: .Hug
+        gap: SPACE_SM
+        align: .Center
+    }) { mut v =>
+        let field_wrap_st = v.style(ui.Style {
+            bg: .Some(p.surface_elevated)
+            border_w: HAIRLINE
+            border: .Some(p.border)
+            corners: t.corner_shape
+            radius: t.search_radius
+            pad: ui.Insets { left: SPACE_SM, top: 0.0, right: SPACE_XS, bottom: 0.0 }
+        })
+        v.row("cs_field_wrap", ui.Box {
+            style: field_wrap_st
+            w: .Fill
+            h: .Fixed { pt: 30.0 }
+            gap: 6.0
+            align: .Center
+        }) { mut v =>
+            let ico_st = v.style(ui.Style { color: .Some(p.text_muted) })
+            if t.platform is .MacOs {
+                v.icon_styled("cs_ico", "magnifyingglass", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec {
+                    kind: ui.IconKind.Symbol
+                    weight: 0u8
+                    pt_size: 12.5
+                    tint: ui.IconTint.StyleInk
+                }, ico_st)
+            } else {
+                v.text("cs_ico_txt", "⌕", ico_st)
+            }
+            let input_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                color: .Some(p.text_primary)
+                font: ui.Font.sized(t.font_body - 0.5, ui.FACE_REGULAR)
+                pad: ui.Insets.xy(2.0, 4.0)
+            })
+            let input_spec = ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 26.0 }
+                style: input_st
+            }
+            v.field("chat_search_input", "Search in chat...", query, input_spec) { move next =>
+                on_change(move next)
+            }
+        }
+
+        let match_label = if result_count == 1 { "1 match" } else { "${result_count} matches" }
+        let count_font = ui.Font {
+            size_pt: t.font_meta
+            face: ui.FACE_MEDIUM
+            align: .Right
+            tabular_digits: true
+        }
+        let count_st = v.style(ui.Style {
+            color: .Some(p.text_secondary)
+            font: count_font
+        })
+        v.text("cs_count", match_label, count_st)
+
+        dismiss_icon_button(mut v, "cs_close", t, move on_close)
+    }
+}
+
+/// Mute/pin state flags for the right-hand Chat Info inspector drawer.
+@derive(Copy)
+pub struct ChatInfoFlags {
+    is_muted: bool = false
+    is_pinned: bool = false
+}
+
+/// Official Telegram right-hand `280pt` collapsible Chat Info inspector drawer.
+pub fn chat_info_drawer<Msg>(
+    mut v: ui.View<Msg>,
+    chat: Chat,
+    avatar_raw_id: u32,
+    subtitle: str,
+    flags: ChatInfoFlags,
+    msg_count: u64,
+    t: DesignTokens,
+    move on_toggle_mute: Msg,
+    move on_toggle_pin: Msg,
+    move on_close: Msg,
+) {
+    let is_muted = flags.is_muted
+    let is_pinned = flags.is_pinned
+    let p = t.colors
+    let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let drawer_st = v.style(ui.Style {
+        bg: .Some(p.sidebar)
+        fade_enter: true
+        fade_exit: true
+        enter_dy: 0.0
+        transition: ui.Transition.Curve(motion.SETTLE.enter)
+    })
+
+    v.row("chat_info_wrap", ui.Box { w: .Fixed { pt: INFO_DRAWER_W }, h: .Fill }) { mut v =>
+        v.rect("info_divider", ui.Box { style: div_st, w: .Fixed { pt: HAIRLINE }, h: .Fill })
+        v.col("chat_info_drawer", ui.Box {
+            style: drawer_st
+            w: .Fill
+            h: .Fill
+        }) { mut v =>
+            v.row("info_header", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: t.header_h }
+                pad: ui.Insets.xy(SPACE_MD, SPACE_SM)
+                justify: .SpaceBetween
+                align: .Center
+            }) { mut v =>
+                let hdr_st = v.style(ui.Style {
+                    color: .Some(p.text_primary)
+                    font: ui.Font.sized(t.font_headline + 1.0, ui.FACE_SEMIBOLD)
+                })
+                v.text("info_title", "Chat Info", hdr_st)
+                dismiss_icon_button(mut v, "info_close", t, move on_close)
+            }
+
+            v.rect("info_hdr_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
+
+            v.col("info_body", ui.Box {
+                w: .Fill
+                h: .Fill
+                pad: ui.Insets.all(SPACE_LG)
+                gap: SPACE_LG
+                align: .Center
+            }) { mut v =>
+                // Profile hero
+                v.col("info_hero", ui.Box { w: .Fill, h: .Hug, gap: SPACE_SM, align: .Center }) { mut v =>
+                    avatar(mut v, "info_av", chat.id, chat.title, avatar_raw_id, INFO_AVATAR_SIZE, t.dark)
+                    let name_st = v.style(ui.Style {
+                        color: .Some(p.text_primary)
+                        font: ui.Font.aligned(t.font_headline + 3.0, ui.FACE_BOLD, .Center)
+                    })
+                    v.text_box("info_name", chat.title, .Fill, .Hug, name_st)
+
+                    let shown_sub = if subtitle.trim().is_empty() { "${msg_count} messages" } else { subtitle }
+                    let sub_st = v.style(ui.Style {
+                        color: .Some(p.text_secondary)
+                        font: ui.Font.aligned(t.font_meta + 0.5, ui.FACE_REGULAR, .Center)
+                    })
+                    v.text_box("info_sub", shown_sub, .Fill, .Hug, sub_st)
+                }
+
+                // Quick action toggles
+                v.col("info_actions", ui.Box { w: .Fill, h: .Hug, gap: SPACE_XS }) { mut v =>
+                    let mute_action = DrawerAction {
+                        symbol: if is_muted { "bell" } else { "bell.slash" }
+                        fallback_glyph: if is_muted { "🔔" } else { "🔕" }
+                        label: if is_muted { "Unmute notifications" } else { "Mute notifications" }
+                        active: is_muted
+                    }
+                    drawer_action_row(mut v, "toggle_mute", mute_action, t, move on_toggle_mute)
+
+                    let pin_action = DrawerAction {
+                        symbol: if is_pinned { "pin.slash" } else { "pin" }
+                        fallback_glyph: "📌"
+                        label: if is_pinned { "Unpin chat" } else { "Pin chat" }
+                        active: is_pinned
+                    }
+                    drawer_action_row(mut v, "toggle_pin", pin_action, t, move on_toggle_pin)
+                }
+
+                // Stats card
+                let stats_st = v.style(ui.Style {
+                    bg: .Some(p.surface)
+                    border_w: HAIRLINE
+                    border: .Some(p.border)
+                    corners: t.corner_shape
+                    radius: t.control_radius + 2.0
+                    pad: ui.Insets.xy(SPACE_MD, SPACE_SM)
+                })
+                v.col("info_stats", ui.Box { style: stats_st, w: .Fill, h: .Hug, gap: SPACE_SM }) { mut v =>
+                    drawer_stat_row(mut v, "stat_msgs", "Messages loaded", "${msg_count}", t)
+                    v.rect("stat_div", ui.Box { style: div_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
+                    drawer_stat_row(mut v, "stat_id", "Chat ID", "${chat.id}", t)
+                }
+            }
+        }
+    }
+}
+
+/// Returns `"✓✓"` when an outgoing message is read, or `"✓"` when sent.
+pub fn read_receipt_label(is_read: bool) -> str {
+    if is_read { "✓✓" } else { "✓" }
+}
+
+priv fn folder_tab_pill<Msg>(
+    mut v: ui.View<Msg>,
+    tab_id: i64,
+    label: str,
+    active: bool,
+    t: DesignTokens,
+    move on_select: Msg,
+) {
+    let p = t.colors
+    let key = "tab_${tab_id}"
+    let shape = match t.platform {
+        .MacOs => ui.CornerShape.Capsule
+        .Windows => ui.CornerShape.Rounded
+        .Linux => ui.CornerShape.Capsule
+    }
+    let radius: f32 = match t.platform {
+        .MacOs => 12.0
+        .Windows => 4.0
+        .Linux => 12.0
+    }
+    let bg = if active {
+        match t.platform {
+            .MacOs => p.accent
+            .Windows => p.surface_selected
+            .Linux => p.accent_subtle
+        }
+    } else {
+        ui.Color.clear()
+    }
+    let fg = if active {
+        match t.platform {
+            .MacOs => p.text_on_accent
+            .Windows => p.text_primary
+            .Linux => p.accent
+        }
+    } else {
+        p.text_secondary
+    }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(if active { bg } else { p.surface_hover })
+        pressed_bg: .Some(if active { bg } else { p.surface_pressed })
+        corners: shape
+        radius
+        pad: ui.Insets.xy(8.0, 4.0)
+        animate: true
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+
+    v.col(key, ui.Box {
+        style: pill_st
+        w: .Hug
+        h: .Hug
+        gap: 2.0
+        align: .Center
+    }) { mut v =>
+        v.on_click(move on_select)
+        let lbl_st = v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font.sized(t.font_meta + 0.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+            text_trim: .Cap
+        })
+        v.text("lbl", label, lbl_st)
+        if t.platform is .Windows {
+            let ul_st = v.style(ui.Style {
+                bg: .Some(if active { p.accent } else { ui.Color.clear() })
+                corners: ui.CornerShape.Capsule
+            })
+            v.rect("underline", ui.Box {
+                style: ul_st
+                w: .Fixed { pt: 18.0 }
+                h: .Fixed { pt: 2.5 }
+            })
+        }
+    }
+}
+
+priv fn reaction_pill<Msg>(
+    mut v: ui.View<Msg>,
+    idx: u64,
+    emoji: str,
+    count: i64,
+    chosen: bool,
+    t: DesignTokens,
+    move on_toggle: Msg,
+) {
+    let p = t.colors
+    let bg = if chosen { p.accent_subtle } else { p.surface_elevated }
+    let border_c = if chosen { p.accent.with_alpha(0.55) } else { p.border }
+    let count_c = if chosen { p.accent } else { p.text_secondary }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(p.surface_hover)
+        pressed_bg: .Some(p.surface_pressed)
+        border_w: HAIRLINE
+        border: .Some(border_c)
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(8.0, 3.0)
+        animate: true
+        transition: ui.Transition.Curve(motion.POP.enter)
+    })
+
+    v.row("react_${idx}", ui.Box {
+        style: pill_st
+        w: .Hug
+        h: .Hug
+        gap: 4.0
+        align: .Center
+    }) { mut v =>
+        v.on_click(move on_toggle)
+        let emoji_st = v.style(ui.Style {
+            font: ui.Font.sized(t.font_body - 1.0, ui.FACE_REGULAR)
+        })
+        v.text("emoji", emoji, emoji_st)
+
+        if count > 0 {
+            let count_font = ui.Font {
+                size_pt: t.font_meta
+                face: if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+                align: .Left
+                tabular_digits: true
+            }
+            let count_st = v.style(ui.Style {
+                color: .Some(count_c)
+                font: count_font
+            })
+            v.text("count", "${count}", count_st)
+        }
+    }
+}
+
+priv fn dismiss_icon_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    t: DesignTokens,
+    move on_close: Msg,
+) {
+    action_icon_button(mut v, key, "xmark", "×", t.colors.text_secondary, t, move on_close)
+}
+
+priv fn action_icon_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    symbol: str,
+    fallback_glyph: str,
+    ink: ui.Color,
+    t: DesignTokens,
+    move msg: Msg,
+) {
+    let p = t.colors
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.surface_hover)
+        pressed_bg: .Some(p.surface_pressed)
+        corners: ui.CornerShape.Circle
+        focus_for: id
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+    v.row(key, ui.Box {
+        style: st
+        w: .Fixed { pt: 26.0 }
+        h: .Fixed { pt: 26.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        let icon_st = v.style(ui.Style {
+            color: .Some(ink)
+            font: ui.Font.aligned(t.font_body, ui.FACE_MEDIUM, .Center)
+        })
+        if t.platform is .MacOs {
+            v.icon_styled("ico", symbol, ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec {
+                kind: ui.IconKind.Symbol
+                weight: 1u8
+                pt_size: 12.5
+                tint: ui.IconTint.StyleInk
+            }, icon_st)
+        } else {
+            v.text("ico_txt", fallback_glyph, icon_st)
+        }
+    }
+}
+
+priv fn action_emoji_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    emoji: str,
+    t: DesignTokens,
+    move msg: Msg,
+) {
+    let p = t.colors
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.surface_hover)
+        pressed_bg: .Some(p.surface_pressed)
+        corners: ui.CornerShape.Circle
+        focus_for: id
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+    v.row(key, ui.Box {
+        style: st
+        w: .Fixed { pt: 26.0 }
+        h: .Fixed { pt: 26.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        let txt_st = v.style(ui.Style {
+            font: ui.Font.aligned(t.font_body - 0.5, ui.FACE_REGULAR, .Center)
+        })
+        v.text("emoji", emoji, txt_st)
+    }
+}
+
+priv struct DrawerAction {
+    symbol: str
+    fallback_glyph: str
+    label: str
+    active: bool
+}
+
+priv fn drawer_action_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    action: DrawerAction,
+    t: DesignTokens,
+    move msg: Msg,
+) {
+    let p = t.colors
+    let bg = if action.active { p.accent_subtle } else { p.surface }
+    let fg = if action.active { p.accent } else { p.text_primary }
+    let id = v.scope_id().child(key)
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(p.surface_hover)
+        pressed_bg: .Some(p.surface_pressed)
+        border_w: HAIRLINE
+        border: .Some(if action.active { p.accent.with_alpha(0.35) } else { p.border })
+        corners: t.corner_shape
+        radius: t.control_radius
+        pad: ui.Insets.xy(SPACE_MD, SPACE_SM)
+        focus_for: id
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+
+    v.row(key, ui.Box {
+        style: row_st
+        w: .Fill
+        h: .Hug
+        gap: SPACE_SM
+        align: .Center
+    }) { mut v =>
+        v.on_click(move msg)
+        let ico_st = v.style(ui.Style { color: .Some(fg) })
+        if t.platform is .MacOs {
+            v.icon_styled("ico", action.symbol, ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec {
+                kind: ui.IconKind.Symbol
+                weight: 1u8
+                pt_size: 13.5
+                tint: ui.IconTint.StyleInk
+            }, ico_st)
+        } else {
+            v.text("ico_txt", action.fallback_glyph, ico_st)
+        }
+        let lbl_st = v.style(ui.Style {
+            color: .Some(fg)
+            font: ui.Font.sized(t.font_body - 0.5, ui.FACE_MEDIUM)
+        })
+        v.text_box("lbl", action.label, .Fill, .Hug, lbl_st)
+    }
+}
+
+priv fn drawer_stat_row<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    t: DesignTokens,
+) {
+    let p = t.colors
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: SPACE_SM
+        justify: .SpaceBetween
+        align: .Center
+    }) { mut v =>
+        let lbl_st = v.style(ui.Style {
+            color: .Some(p.text_secondary)
+            font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_REGULAR)
+        })
+        v.text("lbl", label, lbl_st)
+
+        let val_font = ui.Font {
+            size_pt: t.font_meta + 0.5
+            face: ui.FACE_SEMIBOLD
+            align: .Right
+            tabular_digits: true
+        }
+        let val_st = v.style(ui.Style {
+            color: .Some(p.text_primary)
+            font: val_font
+        })
+        v.text("val", value, val_st)
+    }
+}
+
+priv fn fit_media_size(w_px: i64, h_px: i64, max_w: f32, max_h: f32) -> ui.Size {
+    if w_px <= 0 || h_px <= 0 {
+        return ui.Size { w: MEDIA_DEFAULT_W, h: MEDIA_DEFAULT_H }
+    }
+    let wf = w_px.to_f32()
+    let hf = h_px.to_f32()
+    let sx = max_w / wf
+    let sy = max_h / hf
+    let scale = if sx < sy { sx } else { sy }
+    let capped = if scale > 1.0 { 1.0 } else { scale }
+    let rw = wf * capped
+    let rh = hf * capped
+    let out_w = if rw < MEDIA_MIN_DIM { MEDIA_MIN_DIM } else { rw }
+    let out_h = if rh < MEDIA_MIN_DIM { MEDIA_MIN_DIM } else { rh }
+    ui.Size { w: out_w, h: out_h }
+}
+
+priv fn media_sf_symbol(kind_label: str) -> str {
+    let lower = kind_label.trim()
+    if lower.contains("Video") || lower.contains("video") || lower.contains("GIF") || lower.contains("Animation") {
+        "play.circle"
+    } else if lower.contains("Document") || lower.contains("document") || lower.contains("File") || lower.contains("file") {
+        "doc"
+    } else if lower.contains("Sticker") || lower.contains("sticker") {
+        "face.smiling"
+    } else {
+        "photo"
+    }
+}
+
+priv fn media_glyph(kind_label: str) -> str {
+    let lower = kind_label.trim()
+    if lower.contains("Video") || lower.contains("video") || lower.contains("GIF") || lower.contains("Animation") {
+        "▶"
+    } else if lower.contains("Document") || lower.contains("document") || lower.contains("File") || lower.contains("file") {
+        "📄"
+    } else if lower.contains("Sticker") || lower.contains("sticker") {
+        "☺"
+    } else {
+        "▣"
+    }
+}
+
+priv fn clean_single_line(text: str) -> str {
+    let collapsed = text.trim().replace("\n", " ").replace("\r", " ")
+    if collapsed.is_empty() { " " } else { collapsed }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
