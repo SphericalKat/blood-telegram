@@ -1,0 +1,380 @@
+namespace blood_telegram
+
+// Request builders (verified against td_api.h)
+
+pub fn req_get_recent_stickers() -> str {
+    "{\"@type\":\"getRecentStickers\",\"@extra\":\"picker_recent_stickers\",\"is_attached\":false}"
+}
+
+pub fn req_get_favorite_stickers() -> str {
+    "{\"@type\":\"getFavoriteStickers\",\"@extra\":\"picker_fav_stickers\"}"
+}
+
+pub fn req_get_installed_sticker_sets() -> str {
+    "{\"@type\":\"getInstalledStickerSets\",\"@extra\":\"picker_installed_sets\",\"sticker_type\":{\"@type\":\"stickerTypeRegular\"}}"
+}
+
+pub fn req_get_sticker_set(set_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    // TDLib encodes int64 set_id as a string in JSON so values above 2^53 round-trip safely.
+    b.push_str("{\"@type\":\"getStickerSet\",\"@extra\":\"picker_set:")
+    b.push_i64(set_id)
+    b.push_str("\",\"set_id\":\"")
+    b.push_i64(set_id)
+    b.push_str("\"}")
+    picker_encode_json(b)
+}
+
+pub fn req_search_stickers(query: str, limit: i64) -> str {
+    let safe_limit: i64 = if limit < 0 { 0 } else { limit }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"searchStickers\",\"@extra\":\"picker_search_stickers\",\"sticker_type\":{\"@type\":\"stickerTypeRegular\"},\"emojis\":\"\",\"query\":")
+    std.json.push_str(mut b, query)
+    b.push_str(",\"input_language_codes\":[],\"offset\":0,\"limit\":")
+    b.push_i64(safe_limit)
+    b.push_str("}")
+    picker_encode_json(b)
+}
+
+pub fn req_clear_recent_stickers() -> str {
+    "{\"@type\":\"clearRecentStickers\",\"is_attached\":false}"
+}
+
+pub fn req_get_saved_animations() -> str {
+    "{\"@type\":\"getSavedAnimations\",\"@extra\":\"picker_saved_gifs\"}"
+}
+
+pub fn req_send_sticker_message(
+    chat_id: i64,
+    file_id: i64,
+    width: i64,
+    height: i64,
+    reply_to_message_id: i64,
+) -> str {
+    let w: i64 = if width > 0 { width } else { 0 }
+    let h: i64 = if height > 0 { height } else { 0 }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"sendMessage\",\"chat_id\":")
+    b.push_i64(chat_id)
+    picker_append_reply_to(mut b, reply_to_message_id)
+    b.push_str(",\"input_message_content\":{\"@type\":\"inputMessageSticker\",\"sticker\":{\"@type\":\"inputSticker\",\"sticker\":{\"@type\":\"inputFileId\",\"id\":")
+    b.push_i64(file_id)
+    b.push_str("},\"width\":")
+    b.push_i64(w)
+    b.push_str(",\"height\":")
+    b.push_i64(h)
+    b.push_str("},\"emoji\":\"\"}}")
+    picker_encode_json(b)
+}
+
+pub fn req_send_animation_message(
+    chat_id: i64,
+    file_id: i64,
+    width: i64,
+    height: i64,
+    reply_to_message_id: i64,
+) -> str {
+    let w: i64 = if width > 0 { width } else { 0 }
+    let h: i64 = if height > 0 { height } else { 0 }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"sendMessage\",\"chat_id\":")
+    b.push_i64(chat_id)
+    picker_append_reply_to(mut b, reply_to_message_id)
+    b.push_str(",\"input_message_content\":{\"@type\":\"inputMessageAnimation\",\"animation\":{\"@type\":\"inputAnimation\",\"animation\":{\"@type\":\"inputFileId\",\"id\":")
+    b.push_i64(file_id)
+    b.push_str("},\"added_sticker_file_ids\":[],\"duration\":0,\"width\":")
+    b.push_i64(w)
+    b.push_str(",\"height\":")
+    b.push_i64(h)
+    b.push_str("},\"show_caption_above_media\":false,\"has_spoiler\":false}}")
+    picker_encode_json(b)
+}
+
+// Response parser
+
+pub fn parse_picker_td_event(raw_json: str) -> PickerTdEvent {
+    try {
+        picker_parse_td_event_inner(raw_json)?
+    } catch {
+        std.json.Bad { .. } => PickerTdEvent.None
+    }
+}
+
+priv fn picker_parse_td_event_inner(raw_json: str) -> PickerTdEvent fails { std.json.Bad } {
+    let raw_bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    if cur.kind()? != .Object {
+        return PickerTdEvent.None
+    }
+    let kind = cur.str_or("@type", "")?
+    let extra = cur.str_or("@extra", "")?
+    if kind == "stickers" {
+        let items = picker_parse_stickers_array(cur, "stickers")?
+        if extra == "picker_recent_stickers" {
+            PickerTdEvent.RecentStickersLoaded(items)
+        } else if extra == "picker_fav_stickers" {
+            PickerTdEvent.FavoriteStickersLoaded(items)
+        } else if extra == "picker_search_stickers" {
+            PickerTdEvent.SearchStickersLoaded(items)
+        } else {
+            PickerTdEvent.None
+        }
+    } else if kind == "stickerSets" {
+        if extra == "picker_installed_sets" {
+            PickerTdEvent.InstalledStickerSetsLoaded(picker_parse_sticker_sets(cur)?)
+        } else {
+            PickerTdEvent.None
+        }
+    } else if kind == "stickerSet" {
+        if extra == "" || extra.starts_with("picker_set:") {
+            let set = picker_parse_sticker_set(cur)?
+            if set.id > 0 {
+                PickerTdEvent.StickerSetLoaded(set)
+            } else {
+                PickerTdEvent.None
+            }
+        } else {
+            PickerTdEvent.None
+        }
+    } else if kind == "animations" {
+        if extra == "picker_saved_gifs" {
+            PickerTdEvent.SavedGifsLoaded(picker_parse_animations(cur)?)
+        } else {
+            PickerTdEvent.None
+        }
+    } else {
+        PickerTdEvent.None
+    }
+}
+
+priv fn picker_parse_sticker_sets(cur: std.json.Cursor) -> Vec<PickerStickerSet> fails { std.json.Bad } {
+    let sets: Vec<PickerStickerSet> = []
+    match cur.opt_field("sets")? {
+        .Some(arr_cur) => {
+            if arr_cur.kind()? == .Array {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(item) => {
+                            if item.kind()? == .Object {
+                                let set = picker_parse_sticker_set_info(item)?
+                                if set.id > 0 {
+                                    sets.push(move set)
+                                }
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    sets
+}
+
+priv fn picker_parse_sticker_set_info(s_cur: std.json.Cursor) -> PickerStickerSet fails { std.json.Bad } {
+    let id = picker_parse_i64_field(s_cur, "id")?
+    let title = s_cur.str_or("title", "")?
+    let (thumb_file_id, thumb_path, _tw, _th) = picker_parse_thumbnail(s_cur)?
+    if thumb_file_id <= 0 {
+        let covers = picker_parse_stickers_array(s_cur, "covers")?
+        if !covers.is_empty() {
+            thumb_file_id = covers[0].thumb_file_id
+            thumb_path = covers[0].thumb_path.clone()
+        }
+    }
+    PickerStickerSet { id, title, thumb_file_id, thumb_path, stickers: [] }
+}
+
+priv fn picker_parse_sticker_set(s_cur: std.json.Cursor) -> PickerStickerSet fails { std.json.Bad } {
+    let id = picker_parse_i64_field(s_cur, "id")?
+    let title = s_cur.str_or("title", "")?
+    let (thumb_file_id, thumb_path, _tw, _th) = picker_parse_thumbnail(s_cur)?
+    let stickers = picker_parse_stickers_array(s_cur, "stickers")?
+    if thumb_file_id <= 0 && !stickers.is_empty() {
+        for i in 0..stickers.len() {
+            if stickers[i].thumb_file_id > 0 {
+                thumb_file_id = stickers[i].thumb_file_id
+                thumb_path = stickers[i].thumb_path.clone()
+                break
+            }
+        }
+    }
+    PickerStickerSet { id, title, thumb_file_id, thumb_path, stickers }
+}
+
+priv fn picker_parse_stickers_array(parent_cur: std.json.Cursor, key: str) -> Vec<PickerSticker> fails { std.json.Bad } {
+    let out: Vec<PickerSticker> = []
+    match parent_cur.opt_field(key)? {
+        .Some(arr_cur) => {
+            if arr_cur.kind()? == .Array {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(item) => {
+                            if item.kind()? == .Object {
+                                let sticker = picker_parse_sticker(item)?
+                                if sticker.file_id > 0 {
+                                    out.push(move sticker)
+                                }
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn picker_parse_sticker(s_cur: std.json.Cursor) -> PickerSticker fails { std.json.Bad } {
+    let set_id = picker_parse_i64_field(s_cur, "set_id")?
+    let width = s_cur.i64_or("width", 0)?
+    let height = s_cur.i64_or("height", 0)?
+    let emoji = s_cur.str_or("emoji", "")?
+    let format_type = match s_cur.opt_field("format")? {
+        .Some(fmt_cur) => {
+            if fmt_cur.kind()? == .Object {
+                fmt_cur.str_or("@type", "")?
+            } else {
+                ""
+            }
+        }
+        .None => ""
+    }
+    let (file_id, main_path) = picker_parse_file_field(s_cur, "sticker")?
+    let (raw_thumb_id, raw_thumb_path, _tw, _th) = picker_parse_thumbnail(s_cur)?
+    // TGS (Lottie) and WebM stickers cannot be decoded as raster thumbnails directly.
+    let is_animated = format_type == "stickerFormatTgs" || format_type == "stickerFormatWebm"
+    let thumb_file_id: i64 = if raw_thumb_id > 0 {
+        raw_thumb_id
+    } else if !is_animated {
+        file_id
+    } else {
+        0
+    }
+    let thumb_path: str = if raw_thumb_id > 0 {
+        raw_thumb_path
+    } else if !is_animated {
+        main_path
+    } else {
+        ""
+    }
+    PickerSticker { file_id, thumb_file_id, thumb_path, emoji, set_id, width, height }
+}
+
+priv fn picker_parse_animations(cur: std.json.Cursor) -> Vec<PickerGif> fails { std.json.Bad } {
+    let out: Vec<PickerGif> = []
+    match cur.opt_field("animations")? {
+        .Some(arr_cur) => {
+            if arr_cur.kind()? == .Array {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(item) => {
+                            if item.kind()? == .Object {
+                                let gif = picker_parse_animation(item)?
+                                if gif.file_id > 0 {
+                                    out.push(move gif)
+                                }
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn picker_parse_animation(a_cur: std.json.Cursor) -> PickerGif fails { std.json.Bad } {
+    let (file_id, _anim_path) = picker_parse_file_field(a_cur, "animation")?
+    let (thumb_file_id, thumb_path, thumb_w, thumb_h) = picker_parse_thumbnail(a_cur)?
+    let raw_w = a_cur.i64_or("width", 0)?
+    let raw_h = a_cur.i64_or("height", 0)?
+    let width: i64 = if raw_w > 0 { raw_w } else { thumb_w }
+    let height: i64 = if raw_h > 0 { raw_h } else { thumb_h }
+    let file_name = a_cur.str_or("file_name", "")?
+    PickerGif { file_id, thumb_file_id, thumb_path, width, height, file_name }
+}
+
+priv fn picker_parse_thumbnail(parent_cur: std.json.Cursor) -> (i64, str, i64, i64) fails { std.json.Bad } {
+    match parent_cur.opt_field("thumbnail")? {
+        .Some(t_cur) => {
+            if t_cur.kind()? != .Object {
+                return (0, "", 0, 0)
+            }
+            let width = t_cur.i64_or("width", 0)?
+            let height = t_cur.i64_or("height", 0)?
+            let (file_id, local_path) = picker_parse_file_field(t_cur, "file")?
+            (file_id, local_path, width, height)
+        }
+        .None => (0, "", 0, 0)
+    }
+}
+
+priv fn picker_parse_file_field(parent_cur: std.json.Cursor, key: str) -> (i64, str) fails { std.json.Bad } {
+    match parent_cur.opt_field(key)? {
+        .Some(f_cur) => {
+            if f_cur.kind()? != .Object {
+                return (0, "")
+            }
+            let file_id = f_cur.i64_or("id", 0)?
+            let local_path = ""
+            match f_cur.opt_field("local")? {
+                .Some(loc_cur) => {
+                    if loc_cur.kind()? == .Object {
+                        let done = loc_cur.bool_or("is_downloading_completed", false)?
+                        let p = loc_cur.str_or("path", "")?
+                        if done && !p.is_empty() {
+                            local_path = p
+                        }
+                    }
+                }
+                .None => {}
+            }
+            (file_id, local_path)
+        }
+        .None => (0, "")
+    }
+}
+
+priv fn picker_parse_i64_field(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(val_cur) => {
+            match val_cur.kind()? {
+                .Number => val_cur.as_i64()?
+                .Str => {
+                    let raw = val_cur.as_str()?
+                    try {
+                        std.num.parse_i64(raw)?
+                    } catch {
+                        std.Malformed { .. } => 0
+                        std.Overflow { .. } => 0
+                    }
+                }
+                _ => 0
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn picker_append_reply_to(mut b: std.bytes.Bytes, reply_to_message_id: i64) {
+    if reply_to_message_id > 0 {
+        b.push_str(",\"reply_to\":{\"@type\":\"inputMessageReplyToMessage\",\"message_id\":")
+        b.push_i64(reply_to_message_id)
+        b.push_str("}")
+    }
+}
+
+priv fn picker_encode_json(b: std.bytes.Bytes) -> str {
+    b.to_str() catch {
+        std.Malformed { .. } => "{}"
+    }
+}

@@ -29,12 +29,89 @@ pub struct ChatRowMeta {
     is_pinned: bool = false
     is_muted: bool = false
     typing_label: str = ""
+    anim_tick: u64 = 0u64
+    reduced_motion: bool = false
+}
+
+/// Three small circular typing dots (`4pt`, `2.5pt` gap) pulsing in staggered phase
+/// (`0.35..1.0`) when `reduced_motion` is false, or static dots when true.
+pub fn typing_dots<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    color: ui.Color,
+    anim_tick: u64,
+    reduced_motion: bool,
+) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 2.5, align: .Center }) { mut v =>
+        for i in 0..3 {
+            let dot_op = typing_dot_opacity(anim_tick, i, reduced_motion)
+            let dot_st = v.style(ui.Style {
+                bg: .Some(color)
+                corners: ui.CornerShape.Circle
+                opacity: dot_op
+                animate: !reduced_motion
+                transition: if reduced_motion {
+                    ui.Transition.Snap
+                } else {
+                    ui.Transition.Curve(motion.SETTLE.enter)
+                }
+            })
+            v.rect("dot_${i}", ui.Box {
+                style: dot_st
+                w: .Fixed { pt: 4.0 }
+                h: .Fixed { pt: 4.0 }
+            })
+        }
+    }
+}
+
+priv fn typing_dot_opacity(anim_tick: u64, dot_ix: u64, reduced_motion: bool) -> f32 {
+    if reduced_motion {
+        return match dot_ix {
+            0u64 => 0.90
+            1u64 => 0.65
+            _ => 0.45
+        }
+    }
+    let phase = (anim_tick + dot_ix * 5u64) % 16u64
+    match phase {
+        0u64 => 0.35
+        1u64 => 0.42
+        2u64 => 0.54
+        3u64 => 0.70
+        4u64 => 0.85
+        5u64 => 0.96
+        6u64 => 1.00
+        7u64 => 0.96
+        8u64 => 0.85
+        9u64 => 0.70
+        10u64 => 0.54
+        11u64 => 0.42
+        _ => 0.35
+    }
+}
+
+/// Removes any legacy leading `"•••"` prefix from a typing indicator label.
+pub fn strip_typing_dots_prefix(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("••• ") {
+        trimmed["••• ".len()..trimmed.len()].trim()
+    } else if trimmed.starts_with("•••") {
+        trimmed["•••".len()..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
 }
 
 /// Display metadata for a message bubble (grouping, read receipts, reply quote, media).
 pub struct BubbleMeta {
     grouped_with_prev: bool = false
     is_read: bool = false
+    show_receipt: bool = true
+    receipt: ReceiptKind = ReceiptKind.None
+    sender_badge: str = ""
+    is_edited: bool = false
+    reply_to_msg_id: i64 = 0
     reply_sender: str = ""
     reply_snippet: str = ""
     has_media: bool = false
@@ -43,6 +120,48 @@ pub struct BubbleMeta {
     media_h: i64 = 0
     media_kind: str = ""
     media_file_name: str = ""
+    media_status: str = ""
+    links: Vec<MessageLink> = []
+    link_preview: Option<LinkPreviewData> = .None
+    link_preview_thumb_raw_id: u32 = 0u32
+}
+
+/// Subtle tinted capsule badge for group/channel sender labels (e.g. `owner`, `admin`, custom title, `bot`).
+pub fn sender_badge_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    t: DesignTokens,
+) {
+    let trimmed = label.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let is_bot = trimmed == "bot"
+    let tint = if is_bot {
+        if t.dark { ui.Color.from_rgb(0x52a8ffu32, 1.0) } else { t.colors.accent }
+    } else {
+        if t.dark { ui.Color.from_rgb(0x52c46au32, 1.0) } else { t.colors.success }
+    }
+    let bg_alpha: f32 = if t.dark { 0.16 } else { 0.12 }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(tint.with_alpha(bg_alpha))
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(6.5, 1.5)
+    })
+    v.row(key, ui.Box {
+        style: pill_st
+        w: .Hug
+        h: .Hug
+        align: .Center
+    }) { mut v =>
+        let lbl_st = v.style(ui.Style {
+            color: .Some(tint)
+            font: ui.Font.sized(10.5, ui.FACE_MEDIUM)
+            text_trim: .Cap
+        })
+        v.text("badge_txt", trimmed, lbl_st)
+    }
 }
 
 /// Platform-native messenger row for the chat list rail.
@@ -169,23 +288,25 @@ pub fn chat_row<Msg>(
 
             v.row("bottom", ui.Box { w: .Fill, h: .Hug, gap: SPACE_SM, align: .Center }) { mut v =>
                 let has_typing = !meta.typing_label.trim().is_empty()
-                let preview = if has_typing {
-                    meta.typing_label.clone()
+                if has_typing {
+                    let typing_c = if selected && t.selected_row_accent_fill { p.selected_text } else { p.accent }
+                    let typing_st = v.style(ui.Style {
+                        color: .Some(typing_c)
+                        font: ui.Font.sized(t.font_body - 0.5, ui.FACE_MEDIUM)
+                        text_trim: .Cap
+                    })
+                    v.row("typing_row", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 5.0, align: .Center }) { mut v =>
+                        typing_dots(mut v, "typing_dots", typing_c, meta.anim_tick, meta.reduced_motion)
+                        v.text_box("preview", strip_typing_dots_prefix(meta.typing_label), .Fill, .Fixed { pt: 18.0 }, typing_st)
+                    }
                 } else {
-                    collapse_newlines(chat.last_message)
+                    let preview_st = v.style(ui.Style {
+                        color: .Some(preview_color)
+                        font: ui.Font.sized(t.font_body - 0.5, ui.FACE_REGULAR)
+                        text_trim: .Cap
+                    })
+                    v.text_box("preview", collapse_newlines(chat.last_message), .Fill, .Fixed { pt: 18.0 }, preview_st)
                 }
-                let prev_c = if has_typing {
-                    if selected && t.selected_row_accent_fill { p.selected_text } else { p.accent }
-                } else {
-                    preview_color
-                }
-                let prev_face = if has_typing { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
-                let preview_st = v.style(ui.Style {
-                    color: .Some(prev_c)
-                    font: ui.Font.sized(t.font_body - 0.5, prev_face)
-                    text_trim: .Cap
-                })
-                v.text_box("preview", preview, .Fill, .Fixed { pt: 18.0 }, preview_st)
 
                 if chat.unread_count > 0 {
                     let muted_bg = if t.dark {
@@ -211,8 +332,6 @@ pub fn chat_row<Msg>(
                         bg: .Some(badge_bg)
                         corners: ui.CornerShape.Capsule
                         pad: ui.Insets.xy(7.0, 2.0)
-                        animate: true
-                        transition: ui.Transition.Curve(motion.POP.enter)
                     })
                     v.row("unread", ui.Box { style: badge_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
                         let count_font = ui.Font {
@@ -241,6 +360,8 @@ pub fn message_bubble<Msg>(
     meta: BubbleMeta,
     t: DesignTokens,
     move on_click: Msg,
+    move on_jump_reply: Option<Msg>,
+    on_open_url: |str| -> Msg,
 ) {
     let p = t.colors
     let grouped_with_prev = meta.grouped_with_prev
@@ -271,13 +392,19 @@ pub fn message_bubble<Msg>(
 
     let row_st = v.style(ui.Style {
         pad: ui.Insets { left: SPACE_LG, top: top_pad, right: SPACE_LG, bottom: 2.0 }
-        animate: true
-        fade_enter: true
-        enter_dy: 8.0
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
     })
 
     let key = "msg_${msg.id}"
+    let is_sticker = meta.has_media && is_sticker_media(meta.media_kind)
+    let raw_ts = format_timestamp(msg.date)
+    let ts = if meta.is_edited {
+        if !raw_ts.is_empty() { "edited $raw_ts" } else { "edited" }
+    } else {
+        raw_ts
+    }
+    let has_badge = !meta.sender_badge.trim().is_empty()
+    let show_sender = !msg.is_outgoing && !grouped_with_prev && (!msg.sender_name.is_empty() || has_badge)
+
     v.row(key, ui.Box {
         style: row_st
         w: .Fill
@@ -285,6 +412,44 @@ pub fn message_bubble<Msg>(
         justify
         align: .End
     }) { mut v =>
+        if is_sticker {
+            let sticker_align: ui.Align = if msg.is_outgoing { .End } else { .Start }
+            v.col("sticker_col", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: 4.0
+                align: sticker_align
+            }) { mut v =>
+                if show_sender {
+                    let av_seed = if msg.sender_user_id != 0 { msg.sender_user_id } else { msg.id }
+                    let sender_color = avatar_color(av_seed, t.dark)
+                    sticker_sender_pill(mut v, "sticker_sender", msg.sender_name, sender_color, meta.sender_badge, t)
+                }
+
+                if !meta.reply_snippet.is_empty() {
+                    sticker_reply_pill(mut v, "sticker_reply", meta.reply_sender, meta.reply_snippet, p.accent, t, move on_jump_reply)
+                }
+
+                sticker_media_box(
+                    mut v,
+                    "sticker",
+                    StickerBoxSpec {
+                        img_raw_id: meta.media_raw_id
+                        w_px: meta.media_w
+                        h_px: meta.media_h
+                        fallback_text: msg.text.clone()
+                        ts
+                        is_outgoing: meta.show_receipt && msg.is_outgoing
+                        is_read: meta.is_read
+                        receipt: meta.receipt
+                    },
+                    t,
+                    move on_click,
+                )
+            }
+            return
+        }
+
         let bubble_st = v.style(ui.Style {
             bg: .Some(bubble_bg)
             border_w
@@ -302,17 +467,32 @@ pub fn message_bubble<Msg>(
         }) { mut v =>
             v.on_click(move on_click)
 
-            if !msg.is_outgoing && !grouped_with_prev && !msg.sender_name.is_empty() {
+            if show_sender {
                 let sender_color = avatar_color(msg.id, t.dark)
                 let sender_st = v.style(ui.Style {
                     color: .Some(sender_color)
                     font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_SEMIBOLD)
                 })
-                v.text("sender", msg.sender_name, sender_st)
+                if has_badge {
+                    v.row("sender_row", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: SPACE_SM
+                        justify: .SpaceBetween
+                        align: .Center
+                    }) { mut v =>
+                        if !msg.sender_name.is_empty() {
+                            v.text("sender", msg.sender_name, sender_st)
+                        }
+                        sender_badge_pill(mut v, "sender_badge", meta.sender_badge, t)
+                    }
+                } else {
+                    v.text("sender", msg.sender_name, sender_st)
+                }
             }
 
             if !meta.reply_snippet.is_empty() {
-                reply_quote_inline(mut v, "reply_q", meta.reply_sender, meta.reply_snippet, msg.is_outgoing, t)
+                reply_quote_inline(mut v, "reply_q", meta.reply_sender, meta.reply_snippet, msg.is_outgoing, t, move on_jump_reply)
             }
 
             if meta.has_media {
@@ -324,6 +504,7 @@ pub fn message_bubble<Msg>(
                     meta.media_h,
                     meta.media_kind,
                     meta.media_file_name,
+                    meta.media_status,
                     t,
                 )
             }
@@ -334,15 +515,38 @@ pub fn message_bubble<Msg>(
                     face: ui.FACE_REGULAR
                     line_height: t.font_body * 1.38
                 }
-                let body_st = v.style(ui.Style {
-                    color: .Some(text_color)
-                    font: body_font
-                })
-                v.text("body", msg.text, body_st)
+                inline_linked_message_text(
+                    mut v,
+                    "body",
+                    msg.text,
+                    meta.links,
+                    body_font,
+                    text_color,
+                    msg.is_outgoing,
+                    452.0,
+                    t,
+                    on_open_url,
+                )
             }
 
-            let ts = format_timestamp(msg.date)
-            if !ts.is_empty() || msg.is_outgoing {
+            match meta.link_preview {
+                .Some(lp) => {
+                    let lp_url = lp.url.clone()
+                    link_preview_card(
+                        mut v,
+                        "link_preview",
+                        lp,
+                        meta.link_preview_thumb_raw_id,
+                        msg.is_outgoing,
+                        t,
+                        on_open_url(lp_url),
+                    )
+                }
+                .None => {}
+            }
+
+            let receipt_kind = resolve_receipt(meta.show_receipt && msg.is_outgoing, meta.receipt, meta.is_read)
+            if !ts.is_empty() || !(receipt_kind is .None) {
                 let ts_font = ui.Font {
                     size_pt: t.font_meta
                     face: ui.FACE_REGULAR
@@ -357,13 +561,8 @@ pub fn message_bubble<Msg>(
                     if !ts.is_empty() {
                         v.text("time", ts, ts_st)
                     }
-                    if msg.is_outgoing {
-                        let receipt = read_receipt_label(meta.is_read)
-                        let receipt_st = v.style(ui.Style {
-                            color: .Some(meta_color)
-                            font: ui.Font.sized(t.font_meta, ui.FACE_SEMIBOLD)
-                        })
-                        v.text("receipt", receipt, receipt_st)
+                    if !(receipt_kind is .None) {
+                        draw_receipt_icon(mut v, "receipt", receipt_kind, meta_color, t.font_meta, t)
                     }
                 }
             }

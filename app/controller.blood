@@ -2,11 +2,21 @@ namespace blood_telegram
 
 priv const POLL_BATCH_LIMIT: u64 = 64
 priv const TYPING_COOLDOWN_TICKS: i64 = 120
+priv const IDLE_POLL_WAIT_MS: u64 = 33u64
+priv const ACTIVE_UPLOAD_WAIT_MS: u64 = 16u64
 
 pub fn run_telegram_app() -> u8 needs { std.sys.Host, TdJson, ui.WindowHost } {
     let cfg = resolve_app_config()
     let state = new_app_state()
     state.platform = cfg.platform
+    state.reduced_motion = match std.sys.Env.var("BLOOD_TELEGRAM_REDUCED_MOTION") {
+        .Some(v) => v.trim() == "1" || v.trim() == "true"
+        .None => false
+    }
+    state.trace_scroll = match std.sys.Env.var("BLOOD_TG_TRACE_SCROLL") {
+        .Some(v) => v.trim() == "1" || v.trim() == "true"
+        .None => false
+    }
     state.live_vibrancy = std.os.target() is .MacOs
     state.now_unix = std.sys.Clock.wall().ns / 1_000_000_000
     state.tz_offset_secs = detect_local_tz_offset()
@@ -14,8 +24,12 @@ pub fn run_telegram_app() -> u8 needs { std.sys.Host, TdJson, ui.WindowHost } {
         state.api_id_input = "${cfg.api_id}"
     }
     state.api_hash_input = cfg.api_hash.clone()
+    state.data_dir = cfg.data_dir.clone()
     state.db_dir = cfg.db_dir.clone()
     state.files_dir = cfg.files_dir.clone()
+
+    apply_ui_cache(mut state, load_ui_cache_from_disk(state.data_dir))
+    apply_messages_cache(mut state, load_messages_cache_from_disk(state.data_dir))
 
     std.sys.Fs.make_dir_all(cfg.db_dir) catch {
         std.sys.IoError { .. } => {
@@ -40,57 +54,94 @@ pub fn run_telegram_app() -> u8 needs { std.sys.Host, TdJson, ui.WindowHost } {
         }
     }
 
+    let sound_player = new_sound_player()
+    let sound_playback = new_sound_playback(detect_sounds_base_dir())
+    let window_focused = true
+
     defer {
-        send_json(client_id, req_close()) catch {
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("blood-telegram: failed to encode close request")
-            }
-        }
+        stop_all_sounds(move sound_playback)
+        close_tdlib_gracefully(client_id)
     }
 
     let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
+    r.set_idle_wait_ms(IDLE_POLL_WAIT_MS)
     defer r.close()
-    while r.next(
-        mut state,
-        |s, mut sh| {
-            let t = design_tokens(s.platform, s.dark_mode)
-            let toolbar = if std.os.target() is .MacOs {
-                ui.app.Toolbar.Unified { sidebar_w: t.folder_rail_w + 16.0 }
-            } else {
-                ui.app.Toolbar.None
-            }
-            let kind = ui.app.WindowKind.Standard {
-                initial_size: ui.Size { w: 1120.0, h: 720.0 }
-                min: .Some(ui.Size { w: 720.0, h: 480.0 })
-                toolbar
-            }
-            let spec = if s.dark_mode {
-                ui.app.WindowSpec { kind, theme: .Dark }
-            } else {
-                ui.app.WindowSpec { kind, theme: .Light }
-            }
-            sh.window_with(ui.app.MAIN, "Blood Telegram", spec)
-            sh.every("tdlib_poll", std.time.Duration { ns: 33_000_000 }, AppMsg.Tick)
-        },
-        |_win, s, mut v| {
-            draw_app(s, mut v)
-        },
-        |mut s, move msg, mut cmds| {
-            on_app(mut s, move msg, mut cmds)
-        },
-    ) {
+    while run_app_turn(mut r, mut state, mut sound_player) {
+        let now_ns = r.now_ns()
         state.now_unix = std.sys.Clock.wall().ns / 1_000_000_000
+        if r.window(ui.app.MAIN) is .Some(win_info) {
+            window_focused = win_info.focused
+        }
         let needs_redraw = false
+        let needs_present = false
 
-        // 1. Sticky-bottom auto-scroll & prepend scroll preservation
+        // 0. Drain TDLib directly without firing AppMsg.Tick so idle frames trigger 0 rebuilds.
+        state.poll_tick += 1u64
+        if state.typing_cooldown_ticks > 0 {
+            state.typing_cooldown_ticks -= 1
+        }
+        let td_changed = drain_td_events(mut state, mut sound_player, now_ns)
+        if td_changed {
+            needs_redraw = true
+        }
+        flush_sound_playback(
+            mut sound_player,
+            mut sound_playback,
+            SoundFrameContext {
+                is_ready: state.auth == AuthState.Ready
+                window_focused
+                now_unix: state.now_unix
+                now_ns
+            },
+        )
+
+        // 1. Sticky-bottom auto-scroll, scroll-up infinite history,
+        //    and virtualized sidebar chat list window sync
         if r.find_slot(ui.app.MAIN) is .Some(ix) {
             if r.take_slot(ix) is .Some(lw) {
-                let moved = sync_chat_scroll_frame(mut state, mut lw.session.scene, r.now_ns())
+                let prev_fab = state.show_scroll_to_bottom_fab
+                let prev_hl = state.highlighted_msg_id
+                let _ = clear_expired_highlight(mut state, now_ns)
+                let moved = sync_chat_scroll_frame(mut state, mut lw.session.scene, now_ns)
                 if moved {
+                    if state.trace_scroll {
+                        std.sys.Stdio.eprintln(
+                            "scroll-trace sync cid=${state.last_scroll_chat_id} stick=${state.stick_to_bottom} y=${state.last_scroll_y} most=${state.last_scroll_most}"
+                        )
+                    }
+                    state.last_scroll_activity_ns = now_ns
+                    lw.session.scene.scroll_moved = true
+                    lw.session.scene.pending = lw.session.scene.pending.join(ui.engine.FrameKind.Paint)
+                    lw.session.dirty = true
+                    needs_present = true
+                }
+                if state.show_scroll_to_bottom_fab != prev_fab || state.highlighted_msg_id != prev_hl {
+                    lw.session.dirty = true
+                    needs_redraw = true
+                }
+                if sync_chat_list_scroll_frame(mut state, lw.session.scene, now_ns) {
                     lw.session.dirty = true
                     needs_redraw = true
                 }
                 r.restore_slot(ix, move lw)
+            }
+        }
+
+        // 0b. Calm typing indicator animation (280ms interval, only when visibly rendered and not scrolling)
+        let scrolling_now = is_scroll_active(now_ns, state.last_scroll_activity_ns)
+        if !scrolling_now && should_advance_anim_tick(now_ns, state.last_anim_tick_ns, TypingAnimPolicy {
+            has_visible_typing: has_visible_typing_indicator(state)
+            reduced_motion: state.reduced_motion
+        }) {
+            state.anim_tick += 1u64
+            state.last_anim_tick_ns = now_ns
+            needs_redraw = true
+        }
+        let older_chat_to_fetch = state.needs_older_history_chat
+        if older_chat_to_fetch is .Some(older_cid) {
+            state.needs_older_history_chat = .None
+            if !is_history_loading(state, older_cid) && !is_history_exhausted(state, older_cid) {
+                fetch_history_page(mut state, older_cid, false)
             }
         }
 
@@ -106,65 +157,274 @@ pub fn run_telegram_app() -> u8 needs { std.sys.Host, TdJson, ui.WindowHost } {
             }
         }
 
-        // 3. Upload decoded chat & user profile photos
-        let jobs = pending_avatar_uploads(state, 4)
-        for i in 0..jobs.len() {
-            let job = jobs[i].clone()
-            match decode_and_upload_image(mut r, job.path, 4_194_304) {
-                .Some(uploaded_raw) => {
-                    register_uploaded_avatar(mut state, job.file_id, uploaded_raw)
-                    needs_redraw = true
-                }
-                .None => {
-                    let _ = state.failed_avatar_files.insert(job.file_id)
-                }
+        // 2b. Drain pending URL open requests safely without shell interpolation
+        let url_to_open: Option<str> = match state.pending_open_url {
+            .Some(u) => .Some(u.clone())
+            .None => .None
+        }
+        if url_to_open is .Some(target_url) {
+            state.pending_open_url = .None
+            if !open_url_in_browser(target_url) {
+                state.status_banner = "Could not open link."
+                needs_redraw = true
             }
         }
 
-        // 4. Upload decoded inline media photos
-        let media_jobs = pending_media_uploads(state.rich, 4)
-        for i in 0..media_jobs.len() {
-            let job = media_jobs[i].clone()
-            match decode_and_upload_image(mut r, job.path, 8_388_608) {
-                .Some(uploaded_raw) => {
-                    state.rich.media_images.insert(job.file_id, uploaded_raw)
-                    needs_redraw = true
+        // 3. Release any retired GPU texture slots (e.g., cleared pending photo preview)
+        flush_released_images(mut state, mut r)
+
+        // 4. Drain Cmd+V / Ctrl+V clipboard paste (image first, text fallback)
+        if state.pending_paste_image {
+            state.pending_paste_image = false
+            if handle_clipboard_paste(mut state, mut r) {
+                needs_redraw = true
+            }
+        }
+
+        // 5. Drain native file picker requests from Attach button
+        if state.pending_pick_image {
+            state.pending_pick_image = false
+            if handle_pick_image(mut state, mut r) {
+                needs_redraw = true
+            }
+        }
+
+        // 6-7. Bounded per-tick image decode & upload (<= 1 uncached disk decode or 2 RAM hits, <= 3ms/tick)
+        //      Deferred while actively scrolling (150ms settle window) so scroll gestures never stutter.
+        let should_scan_images = !scrolling_now && (state.images_dirty
+            || state.pending_image_uploads_remain
+            || state.last_image_scan_ns == 0u64
+            || (now_ns >= state.last_image_scan_ns && now_ns - state.last_image_scan_ns >= QUEUE_SCAN_INTERVAL_NS))
+        if !scrolling_now {
+            state.pending_image_uploads_remain = false
+        }
+        if should_scan_images {
+            state.images_dirty = false
+            state.last_image_scan_ns = now_ns
+            let budget = new_image_decode_budget(now_ns)
+            let hit_budget = false
+
+            // 6. Upload decoded inline media photos FIRST so avatars can never starve MAX_IMAGES
+            let media_jobs = pending_media_uploads(state.rich, 2)
+            for i in 0..media_jobs.len() {
+                let job = media_jobs[i].clone()
+                let is_hit = state.decoded_cache.entries.contains(job.file_id)
+                if !can_attempt_image_upload(budget, r.now_ns(), is_hit) {
+                    hit_budget = true
+                    break
                 }
-                .None => {
-                    let _ = state.rich.failed_media_files.insert(job.file_id)
+                ensure_media_gpu_headroom(mut state, mut r)
+                record_image_attempt(mut budget, is_hit)
+                match decode_and_upload_image(
+                    mut r,
+                    job.file_id,
+                    job.path,
+                    8_388_608,
+                    MAX_PHOTO_W,
+                    MAX_PHOTO_H,
+                    mut state.decoded_cache,
+                ) {
+                    ImageUploadOutcome.Uploaded(uploaded_raw) => {
+                        register_uploaded_media(mut state.rich, job.file_id, uploaded_raw)
+                        needs_redraw = true
+                    }
+                    ImageUploadOutcome.MissingFile | ImageUploadOutcome.DecodeFailed => {
+                        let _ = state.rich.failed_media_files.insert(job.file_id)
+                    }
+                    ImageUploadOutcome.PoolFull => {
+                        if reclaim_one_gpu_slot(mut state, mut r) {
+                            needs_redraw = true
+                        }
+                        break
+                    }
                 }
             }
+
+            // 6b. Upload decoded picker thumbnails into the same bounded media GPU pool
+            if !hit_budget && state.picker.open {
+                let picker_jobs = pending_picker_thumb_uploads(
+                    state.picker,
+                    state.rich.media_images,
+                    state.rich.failed_media_files,
+                    2,
+                )
+                for i in 0..picker_jobs.len() {
+                    let job = picker_jobs[i].clone()
+                    let is_hit = state.decoded_cache.entries.contains(job.file_id)
+                    if !can_attempt_image_upload(budget, r.now_ns(), is_hit) {
+                        hit_budget = true
+                        break
+                    }
+                    ensure_media_gpu_headroom(mut state, mut r)
+                    record_image_attempt(mut budget, is_hit)
+                    match decode_and_upload_image(
+                        mut r,
+                        job.file_id,
+                        job.path,
+                        4_194_304,
+                        160u32,
+                        160u32,
+                        mut state.decoded_cache,
+                    ) {
+                        ImageUploadOutcome.Uploaded(uploaded_raw) => {
+                            register_uploaded_media(mut state.rich, job.file_id, uploaded_raw)
+                            needs_redraw = true
+                        }
+                        ImageUploadOutcome.MissingFile | ImageUploadOutcome.DecodeFailed => {
+                            let _ = state.rich.failed_media_files.insert(job.file_id)
+                        }
+                        ImageUploadOutcome.PoolFull => {
+                            if reclaim_one_gpu_slot(mut state, mut r) {
+                                needs_redraw = true
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+
+            // 7. Upload decoded chat & user profile photos AFTER inline media (capped at MAX_AVATAR_GPU_SLOTS)
+            if !hit_budget {
+                let priority_fids = priority_avatar_file_ids(state)
+                let jobs = pending_avatar_uploads(state, 2)
+                for i in 0..jobs.len() {
+                    let job = jobs[i].clone()
+                    let is_hit = state.decoded_cache.entries.contains(job.file_id)
+                    if !can_attempt_image_upload(budget, r.now_ns(), is_hit) {
+                        hit_budget = true
+                        break
+                    }
+                    let can_evict_before = state.avatar_images.len() >= MAX_AVATAR_GPU_SLOTS
+                        && (is_hit || file_exists_on_disk(job.path))
+                    if can_evict_before {
+                        let _ = evict_non_priority_avatar_slot(mut state, mut r, priority_fids)
+                    }
+                    record_image_attempt(mut budget, is_hit)
+                    let outcome = decode_and_upload_image(
+                        mut r,
+                        job.file_id,
+                        job.path,
+                        4_194_304,
+                        MAX_AVATAR_DIM,
+                        MAX_AVATAR_DIM,
+                        mut state.decoded_cache,
+                    )
+                    if outcome is ImageUploadOutcome.PoolFull {
+                        if evict_non_priority_avatar_slot(mut state, mut r, priority_fids) {
+                            outcome = decode_and_upload_image(
+                                mut r,
+                                job.file_id,
+                                job.path,
+                                4_194_304,
+                                MAX_AVATAR_DIM,
+                                MAX_AVATAR_DIM,
+                                mut state.decoded_cache,
+                            )
+                        }
+                    }
+                    match outcome {
+                        ImageUploadOutcome.Uploaded(uploaded_raw) => {
+                            register_uploaded_avatar(mut state, job.file_id, uploaded_raw)
+                            needs_redraw = true
+                        }
+                        ImageUploadOutcome.MissingFile => {
+                            mark_avatar_file_missing(mut state, job.file_id)
+                        }
+                        ImageUploadOutcome.DecodeFailed => {
+                            let _ = state.failed_avatar_files.insert(job.file_id)
+                        }
+                        ImageUploadOutcome.PoolFull => {
+                            break
+                        }
+                    }
+                }
+            }
+            if hit_budget {
+                state.pending_image_uploads_remain = true
+                state.images_dirty = true
+            }
+        }
+
+        // 8. Persist UI session preferences when changed
+        if state.ui_cache_dirty {
+            state.ui_cache_dirty = false
+            save_ui_cache_to_disk(state)
+        }
+
+        // 8b. Debounced persist of chats + recent messages snapshot (20s + idle >= 2s after scroll)
+        if should_save_messages_cache(
+            state.messages_cache_dirty,
+            state.now_unix,
+            state.messages_cache_last_save_unix,
+            now_ns,
+            state.last_scroll_activity_ns,
+        ) {
+            state.messages_cache_dirty = false
+            state.messages_cache_last_save_unix = state.now_unix
+            save_messages_cache_to_disk(state)
+        }
+
+        if (!scrolling_now && state.pending_image_uploads_remain)
+            || (scrolling_now && (state.images_dirty || state.pending_image_uploads_remain))
+            || state.smooth_scroll_to_bottom
+            || state.scroll_anim_active
+        {
+            r.set_idle_wait_ms(ACTIVE_UPLOAD_WAIT_MS)
+        } else {
+            r.set_idle_wait_ms(IDLE_POLL_WAIT_MS)
         }
 
         if needs_redraw {
             r.invalidate(ui.app.MAIN)
             r.wake_now()
+        } else if needs_present || state.scroll_anim_active || (!scrolling_now && state.pending_image_uploads_remain) {
+            r.wake_now()
         }
     }
+    save_ui_cache_to_disk(state)
+    save_messages_cache_to_disk(state)
     0u8
 }
 
 /// Handles UI intents, TDLib event draining, and outbound TDLib JSON commands.
-pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) needs { TdJson } {
+pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>, mut sounds: SoundPlayer) needs { TdJson } {
     let composer_key = if s.platform is .MacOs { TAHOE_COMPOSER_FIELD_KEY } else { COMPOSER_FIELD_KEY }
     match move msg {
         AppMsg.Tick => {
+            s.poll_tick += 1u64
             if s.typing_cooldown_ticks > 0 {
                 s.typing_cooldown_ticks -= 1
             }
-            drain_td_events(mut s)
+            if !s.reduced_motion && has_visible_typing_indicator(s) {
+                s.anim_tick += 1u64
+            }
+            let _ = drain_td_events(mut s, mut sounds, 0u64)
+        }
+        AppMsg.ScrollToBottom => {
+            clear_jump_state(mut s)
+            s.stick_to_bottom = true
+            s.smooth_scroll_to_bottom = true
+            s.snap_bottom_before_paint = false
+            s.show_scroll_to_bottom_fab = false
         }
         AppMsg.ToggleTheme => {
             toggle_theme(mut s)
+            s.ui_cache_dirty = true
         }
         AppMsg.SetSearch(q) => {
             set_search_query(mut s, move q)
+            s.chat_list_scroll_y = 0.0
+            s.chat_list_win_start = 0u64
+            s.chat_list_win_end = 0u64
+            s.queues_dirty = true
+            s.images_dirty = true
         }
         AppMsg.FocusSearch => {
             cmds.focus(ui.key(SEARCH_FIELD_KEY))
         }
         AppMsg.SelectChat(chat_id) => {
             select_chat(mut s, chat_id)
+            s.ui_cache_dirty = true
             cmds.focus(ui.key(composer_key))
             on_chat_opened(mut s, chat_id)
         }
@@ -173,6 +433,7 @@ pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) need
             select_next_chat(mut s)
             if s.selected_chat_id != prev {
                 if s.selected_chat_id is .Some(cid) {
+                    s.ui_cache_dirty = true
                     cmds.focus(ui.key(composer_key))
                     on_chat_opened(mut s, cid)
                 }
@@ -183,6 +444,7 @@ pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) need
             select_prev_chat(mut s)
             if s.selected_chat_id != prev {
                 if s.selected_chat_id is .Some(cid) {
+                    s.ui_cache_dirty = true
                     cmds.focus(ui.key(composer_key))
                     on_chat_opened(mut s, cid)
                 }
@@ -246,15 +508,46 @@ pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) need
         }
         AppMsg.SendMessage => {
             let body = s.composer_text.trim()
-            if !body.is_empty() {
+            let attached: Option<PendingPhotoAttachment> = match s.pending_photo {
+                .Some(p) => .Some(p.clone())
+                .None => .None
+            }
+            if attached is .Some(photo) {
                 if s.selected_chat_id is .Some(cid) {
                     s.stick_to_bottom = true
+                    s.smooth_scroll_to_bottom = true
+                    s.snap_bottom_before_paint = false
+                    s.show_scroll_to_bottom_fab = false
+                    let reply_id: i64 = match s.rich.composer_mode {
+                        ComposerMode.Replying { message_id, .. } => message_id
+                        _ => 0
+                    }
+                    send_td_safe(
+                        mut s,
+                        req_send_photo_message(cid, photo.path, body, photo.width, photo.height, reply_id),
+                    )
+                    queue_sent_sound(mut sounds)
+                    clear_pending_photo(mut s)
+                    s.composer_text = ""
+                    cancel_composer_mode(mut s.rich)
+                    s.typing_cooldown_ticks = 0
+                } else {
+                    s.status_banner = "Select a chat before sending a photo."
+                }
+            } else if !body.is_empty() {
+                if s.selected_chat_id is .Some(cid) {
+                    s.stick_to_bottom = true
+                    s.smooth_scroll_to_bottom = true
+                    s.snap_bottom_before_paint = false
+                    s.show_scroll_to_bottom_fab = false
                     match s.rich.composer_mode {
                         ComposerMode.Normal => {
                             send_td_safe(mut s, req_send_text_message(cid, body))
+                            queue_sent_sound(mut sounds)
                         }
                         ComposerMode.Replying { message_id, .. } => {
                             send_td_safe(mut s, req_send_reply_message(cid, message_id, body))
+                            queue_sent_sound(mut sounds)
                         }
                         ComposerMode.Editing { message_id, .. } => {
                             send_td_safe(mut s, req_edit_text_message(cid, message_id, body))
@@ -274,8 +567,10 @@ pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) need
         }
         AppMsg.RefreshChats => {
             s.chats_requested = true
-            send_td_safe(mut s, req_load_chats(50))
-            send_td_safe(mut s, req_load_archived_chats(50))
+            reset_chat_batch_counters(mut s)
+            s.chat_head_synced = Set.new()
+            send_td_safe(mut s, req_load_chats(CHAT_LOAD_BATCH_LIMIT))
+            send_td_safe(mut s, req_load_archived_chats(CHAT_LOAD_BATCH_LIMIT))
             if s.selected_chat_id is .Some(cid) {
                 if !is_history_loading(s, cid) {
                     fetch_history_page(mut s, cid, false)
@@ -291,23 +586,63 @@ pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) need
         }
         AppMsg.LogOut => {
             send_td_safe(mut s, req_log_out())
+            reset_sound_session(mut sounds)
             s.chats_requested = false
+            s.storage_optimizer_sent = false
+            reset_chat_batch_counters(mut s)
+            s.chat_head_synced = Set.new()
+            s.history_request_from_id = Map.new()
+            s.needs_older_history_chat = .None
+            s.pending_prepend_anchor_chat = .None
+            s.pending_prepend_anchor_base_most = 0.0
+            s.pending_prepend_anchor_frames = 0u8
+            s.scroll_needs_initial_bottom = true
+            s.snap_bottom_before_paint = false
+            s.smooth_scroll_to_bottom = false
+            s.restored_chat_pending_open = .None
+            s.last_viewed_msg_by_chat = Map.new()
+            s.decoded_cache = new_decoded_image_cache(MAX_DECODED_CACHE_BYTES)
             s.selected_chat_id = .None
             s.chats = []
             s.messages_by_chat = Map.new()
+            s.users_by_id = Map.new()
+            s.my_user_id = 0
+            s.users_fetched_from_td = Set.new()
+            s.user_photo_file_ids = Map.new()
+            s.user_avatar_images = Map.new()
+            s.avatar_dl_in_flight = Set.new()
+            s.avatar_dl_started_tick = Map.new()
+            s.avatar_dl_attempts = Map.new()
+            s.avatar_missing_attempts = Map.new()
             s.composer_text = ""
             s.rich = new_rich_store()
+            s.picker = new_picker_store()
+            s.ui_cache_dirty = true
+            s.messages_cache_dirty = true
+            s.messages_cache_last_save_unix = 0
         }
         AppMsg.SelectFolder(folder_id) => {
             select_folder(mut s.rich, folder_id)
+            s.chat_list_scroll_y = 0.0
+            s.chat_list_win_start = 0u64
+            s.chat_list_win_end = 0u64
+            s.queues_dirty = true
+            s.images_dirty = true
+            s.ui_cache_dirty = true
             close_context_menu(mut s.rich)
         }
         AppMsg.ToggleArchiveView => {
             toggle_viewing_archive(mut s.rich)
+            s.chat_list_scroll_y = 0.0
+            s.chat_list_win_start = 0u64
+            s.chat_list_win_end = 0u64
+            s.queues_dirty = true
+            s.images_dirty = true
             close_context_menu(mut s.rich)
             if !s.rich.archived_loaded {
                 s.rich.archived_loaded = true
-                send_td_safe(mut s, req_load_archived_chats(50))
+                s.archived_chat_batches_loaded = 0
+                send_td_safe(mut s, req_load_archived_chats(CHAT_LOAD_BATCH_LIMIT))
             }
         }
         AppMsg.SelectNavTab(tab_id) => {
@@ -335,6 +670,7 @@ pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) need
         }
         AppMsg.ToggleInfoDrawer => {
             toggle_info_drawer(mut s.rich)
+            s.ui_cache_dirty = true
         }
         AppMsg.ToggleChatMute(chat_id) => {
             let next_muted = !is_chat_muted(s.rich, chat_id)
@@ -377,16 +713,17 @@ pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) need
             select_chat(mut s, chat_id)
             on_chat_opened(mut s, chat_id)
             s.rich.info_drawer_open = true
+            s.ui_cache_dirty = true
             close_context_menu(mut s.rich)
         }
         AppMsg.ToggleActiveMessage(msg_id) => {
             toggle_active_message(mut s.rich, msg_id)
         }
-        AppMsg.OpenMessageMenu { chat_id, message_id } => {
-            open_message_menu(mut s.rich, chat_id, message_id)
+        AppMsg.OpenMessageMenu { chat_id, message_id, anchor_x, anchor_y } => {
+            open_message_menu(mut s.rich, chat_id, message_id, anchor_x, anchor_y)
         }
-        AppMsg.OpenChatMenu(chat_id) => {
-            open_chat_menu(mut s.rich, chat_id)
+        AppMsg.OpenChatMenu { chat_id, anchor_x, anchor_y } => {
+            open_chat_menu(mut s.rich, chat_id, anchor_x, anchor_y)
         }
         AppMsg.CloseContextMenu => {
             close_context_menu(mut s.rich)
@@ -404,6 +741,20 @@ pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) need
         }
         AppMsg.JumpToPinned => {
             s.status_banner = ""
+            if s.selected_chat_id is .Some(cid) {
+                if pinned_message_for(s.rich, cid) is .Some(pin) && pin.message_id > 0 {
+                    if request_jump_to_message(mut s, pin.message_id) {
+                        send_td_safe(mut s, req_get_chat_history_around(cid, pin.message_id, -25, 50))
+                    }
+                }
+            }
+        }
+        AppMsg.JumpToMessage(target_msg_id) => {
+            if s.selected_chat_id is .Some(cid) && target_msg_id > 0 {
+                if request_jump_to_message(mut s, target_msg_id) {
+                    send_td_safe(mut s, req_get_chat_history_around(cid, target_msg_id, -25, 50))
+                }
+            }
         }
         AppMsg.StatusNotice(text) => {
             s.status_banner = move text
@@ -444,26 +795,346 @@ pub fn on_app(mut s: AppState, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) need
             s.rich.hovered_or_active_msg_id = 0
             close_context_menu(mut s.rich)
         }
+        AppMsg.PasteFromClipboard => {
+            s.pending_paste_image = true
+        }
+        AppMsg.AttachImage => {
+            s.pending_pick_image = true
+        }
+        AppMsg.ClearPendingPhoto => {
+            clear_pending_photo(mut s)
+        }
+        AppMsg.OpenUrl(url) => {
+            close_context_menu(mut s.rich)
+            if is_safe_http_url(url) {
+                s.pending_open_url = .Some(move url)
+            } else {
+                s.status_banner = "Blocked unsafe link URL."
+            }
+        }
+        AppMsg.TogglePicker => {
+            close_context_menu(mut s.rich)
+            toggle_picker(mut s.picker)
+            if s.picker.open {
+                s.queues_dirty = true
+                s.images_dirty = true
+            }
+            if s.picker.open && !s.picker.data_requested {
+                s.picker.data_requested = true
+                send_td_safe(mut s, req_get_recent_stickers())
+                send_td_safe(mut s, req_get_favorite_stickers())
+                send_td_safe(mut s, req_get_installed_sticker_sets())
+                send_td_safe(mut s, req_get_saved_animations())
+            }
+        }
+        AppMsg.Picker(act) => {
+            handle_picker_action(mut s, move act, composer_key, mut cmds, mut sounds)
+        }
         AppMsg.NoOp => {}
     }
 }
 
+priv fn handle_picker_action(
+    mut s: AppState,
+    move act: PickerAction,
+    composer_key: str,
+    mut cmds: ui.Cmds<AppMsg>,
+    mut sounds: SoundPlayer,
+) needs { TdJson } {
+    match move act {
+        PickerAction.Close => {
+            close_picker(mut s.picker)
+        }
+        PickerAction.SelectTab(tab) => {
+            set_picker_tab(mut s.picker, tab)
+        }
+        PickerAction.SetSearch(q) => {
+            set_picker_search(mut s.picker, q.clone())
+            let trimmed = q.trim()
+            if s.picker.active_tab == PickerTab.Stickers && !trimmed.is_empty() {
+                send_td_safe(mut s, req_search_stickers(trimmed, 30))
+            }
+        }
+        PickerAction.SelectEmojiCategory(cat) => {
+            s.picker.active_emoji_cat = cat
+            s.picker.search_query = ""
+        }
+        PickerAction.SelectEmoji(emoji) => {
+            record_recent_emoji(mut s.picker, emoji.clone())
+            s.composer_text = "${s.composer_text}${emoji}"
+            cmds.focus(ui.key(composer_key))
+        }
+        PickerAction.SelectStickerPack(pack_id) => {
+            s.picker.active_sticker_pack = pack_id
+            s.picker.search_query = ""
+        }
+        PickerAction.SendSticker(st) => {
+            if s.selected_chat_id is .Some(cid) {
+                if st.file_id > 0 {
+                    let reply_to: i64 = match s.rich.composer_mode {
+                        ComposerMode.Replying { message_id, .. } => message_id
+                        _ => 0
+                    }
+                    send_td_safe(mut s, req_send_sticker_message(cid, st.file_id, st.width, st.height, reply_to))
+                    queue_sent_sound(mut sounds)
+                    if s.rich.composer_mode is ComposerMode.Replying { .. } {
+                        cancel_composer_mode(mut s.rich)
+                    }
+                    s.stick_to_bottom = true
+                    s.smooth_scroll_to_bottom = true
+                    s.snap_bottom_before_paint = false
+                    s.show_scroll_to_bottom_fab = false
+                    close_picker(mut s.picker)
+                }
+            }
+        }
+        PickerAction.ClearRecentStickers => {
+            s.picker.recent_stickers = []
+            send_td_safe(mut s, req_clear_recent_stickers())
+        }
+        PickerAction.SelectGifMood(mood) => {
+            s.picker.active_gif_mood = move mood
+        }
+        PickerAction.SendGif(gif) => {
+            if s.selected_chat_id is .Some(cid) {
+                if gif.file_id > 0 {
+                    let reply_to: i64 = match s.rich.composer_mode {
+                        ComposerMode.Replying { message_id, .. } => message_id
+                        _ => 0
+                    }
+                    send_td_safe(mut s, req_send_animation_message(cid, gif.file_id, gif.width, gif.height, reply_to))
+                    queue_sent_sound(mut sounds)
+                    if s.rich.composer_mode is ComposerMode.Replying { .. } {
+                        cancel_composer_mode(mut s.rich)
+                    }
+                    s.stick_to_bottom = true
+                    s.smooth_scroll_to_bottom = true
+                    s.snap_bottom_before_paint = false
+                    s.show_scroll_to_bottom_fab = false
+                    close_picker(mut s.picker)
+                }
+            }
+        }
+    }
+}
+
+priv fn configure_main_window(s: AppState, mut sh: ui.app.Shell<ui.app.Main, AppMsg>) {
+    let t = design_tokens(s.platform, s.dark_mode)
+    let toolbar = if std.os.target() is .MacOs {
+        ui.app.Toolbar.Unified { sidebar_w: t.folder_rail_w + 16.0 }
+    } else {
+        ui.app.Toolbar.None
+    }
+    let kind = ui.app.WindowKind.Standard {
+        initial_size: ui.Size { w: 1120.0, h: 720.0 }
+        min: .Some(ui.Size { w: 720.0, h: 480.0 })
+        toolbar
+    }
+    let motion = if s.reduced_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full }
+    let spec = if s.dark_mode {
+        ui.app.WindowSpec { kind, theme: .Dark, motion }
+    } else {
+        ui.app.WindowSpec { kind, theme: .Light, motion }
+    }
+    sh.window_with(ui.app.MAIN, "Blood Telegram", spec)
+}
+
+/// Runs one `ui.app.Runner` turn with a pre-draw scroll seed hook so Blood's `fit_scrolls`
+/// clamps newly opened chats straight to `most` before Frame 1 is committed and presented.
+priv fn run_app_turn(
+    mut r: ui.app.Runner<ui.app.Main, AppMsg>,
+    mut state: AppState,
+    mut sound_player: SoundPlayer,
+) -> bool needs { TdJson, ui.WindowHost, std.sys.Stdio } {
+    if r.should_exit() {
+        return false
+    }
+    let clean = false
+    defer {
+        if !clean {
+            r.abort_turn()
+        }
+    }
+
+    let shell_retries: u8 = 0u8
+    let shell_mode: u8 = 1u8
+    let probe_slot: u64 = 0u64
+    let probe_info = ui.WindowInfo {}
+    let seeded_bottom_this_step = false
+    let pump = ui.app.TurnPump<AppMsg>.Done
+    loop {
+        if shell_mode != 0u8 {
+            let mode = shell_mode
+            shell_mode = 0u8
+            if mode == 3u8 {
+                r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info)
+            } else {
+                r.sh.clear()
+            }
+            configure_main_window(state, mut r.sh)
+            if mode == 1u8 {
+                r.reconcile_windows()
+                pump = r.begin_pre_shell()
+            } else if mode == 3u8 {
+                pump = r.finish_shell_change(probe_slot, probe_info)
+            }
+        }
+        match move pump {
+            .Done => {
+                if r.is_post_route() {
+                    break
+                }
+                if r.should_exit() {
+                    clean = true
+                    return false
+                }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        shell_mode = 1u8
+                        pump = .Done
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+                        if r.take_slot(ix) is .Some(lw) {
+                            let anchor_res = anchor_scrolled_up_before_present(
+                                mut state,
+                                mut lw.session.scene,
+                                mut lw.sh,
+                                lw.session.now_ns(),
+                            )
+                            if anchor_res.handled {
+                                lw.session.dirty = false
+                                if state.trace_scroll && anchor_res.shifted {
+                                    std.sys.Stdio.eprintln(
+                                        "scroll-trace anchor cid=${anchor_res.chat_id} msg=${anchor_res.anchor_msg_id} corr=${anchor_res.correction} most=${anchor_res.new_most} y=${state.last_scroll_y}"
+                                    )
+                                }
+                            }
+                            r.restore_slot(ix, move lw)
+                        }
+                    }
+                    let sp = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if r.check_quit_after_step() {
+                    clean = true
+                    return false
+                }
+                if r.open_count() == 0u64 {
+                    r.sample_clock()
+                }
+                let qp = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                r.reconcile_wakes()
+                r.begin_post_route()
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    if seed_chat_bottom_before_draw(mut state, mut lw.session.scene, lw.session.now_ns()) {
+                        seeded_bottom_this_step = true
+                    }
+                    draw_app(state, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+                if seeded_bottom_this_step && !(pump is .Draw { .. }) {
+                    seeded_bottom_this_step = false
+                    if r.take_slot(slot) is .Some(lw2) {
+                        sync_scroll_snapshot_after_draw(mut state, lw2.session.scene)
+                        if state.trace_scroll {
+                            std.sys.Stdio.eprintln(
+                                "scroll-trace bottom cid=${state.last_scroll_chat_id} y=${state.last_scroll_y} most=${state.last_scroll_most}"
+                            )
+                        }
+                        r.restore_slot(slot, move lw2)
+                    }
+                }
+            }
+            .On { slot, msg } => {
+                let sink = r.begin_on_any(slot)
+                on_app(mut state, move msg, mut sink, mut sound_player)
+                pump = r.end_on_any(slot, move sink)
+            }
+            .ShellChange { slot, info } => {
+                probe_slot = slot
+                probe_info = info
+                shell_mode = 3u8
+                pump = .Done
+            }
+        }
+    }
+    clean = true
+    !r.should_exit()
+}
+
 priv fn on_chat_opened(mut s: AppState, chat_id: i64) needs { TdJson } {
-    if should_auto_fetch_more_history(s, chat_id) {
+    s.queues_dirty = true
+    s.images_dirty = true
+    if !has_cached_messages(s, chat_id) {
+        send_td_safe(mut s, req_get_chat_history_mode(chat_id, 0, 50, true))
+    }
+    if !s.chat_head_synced.contains(chat_id) && !is_history_loading(s, chat_id) {
+        fetch_history_page(mut s, chat_id, true)
+    } else if should_auto_fetch_more_history(s, chat_id) {
         fetch_history_page(mut s, chat_id, true)
     }
     if s.rich.pinned_requested.insert(chat_id) {
         send_td_safe(mut s, req_get_pinned_message(chat_id))
     }
+    fetch_group_admins_if_needed(mut s, chat_id)
     mark_latest_read(mut s, chat_id)
 }
 
-priv fn drain_td_events(mut s: AppState) needs { TdJson } {
+priv fn fetch_group_admins_if_needed(mut s: AppState, chat_id: i64) needs { TdJson } {
+    match find_chat_by_id(s, chat_id) {
+        .Some(c) => {
+            if c.group_id <= 0 {
+                return
+            }
+            match c.chat_kind {
+                ChatKind.Supergroup => {
+                    if s.rich.admin_titles_requested.insert(chat_id) {
+                        send_td_safe(mut s, req_get_supergroup_admins(chat_id, c.group_id))
+                    }
+                }
+                ChatKind.Channel => {
+                    if s.rich.admin_titles_requested.insert(chat_id) {
+                        send_td_safe(mut s, req_get_supergroup_admins(chat_id, c.group_id))
+                    }
+                }
+                ChatKind.BasicGroup => {
+                    if s.rich.admin_titles_requested.insert(chat_id) {
+                        send_td_safe(mut s, req_get_basic_group_full_info(chat_id, c.group_id))
+                    }
+                }
+                ChatKind.Private => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn drain_td_events(mut s: AppState, mut sounds: SoundPlayer, now_ns: u64) -> bool needs { TdJson } {
     let count: u64 = 0
+    let ui_changed = false
+    set_chat_sort_deferred(mut s, true)
     while count < POLL_BATCH_LIMIT {
         let maybe_raw: Option<str> = receive_json(0.0) catch {
             std.Malformed { .. } => {
                 s.status_banner = "Received malformed UTF-8 from TDLib."
+                ui_changed = true
                 .None
             }
         }
@@ -472,10 +1143,15 @@ priv fn drain_td_events(mut s: AppState) needs { TdJson } {
             .Some(raw) => {
                 let was_ready = s.auth == AuthState.Ready
                 let ev = parse_td_event(raw)
+                let ev_affects_ui = !(ev is TdEvent.Ignored) && !(ev is TdEvent.FileDownloadStopped { .. })
                 let got_wait_params = ev is TdEvent.AuthStateChanged(AuthState.WaitTdlibParams)
                 let hist_chat_id: i64 = match ev {
                     TdEvent.HistoryLoaded { chat_id, .. } => chat_id
                     _ => 0
+                }
+                let new_msg_should_view = match ev {
+                    TdEvent.NewMessage(m) => !m.is_outgoing && m.sending_state is SendingState.Sent
+                    _ => false
                 }
                 let new_msg_chat_id: i64 = match ev {
                     TdEvent.NewMessage(m) => m.chat_id
@@ -485,12 +1161,88 @@ priv fn drain_td_events(mut s: AppState) needs { TdJson } {
                     TdEvent.NewMessage(m) => m.id
                     _ => 0
                 }
+                let new_msg_is_outgoing: bool = match ev {
+                    TdEvent.NewMessage(m) => m.is_outgoing
+                    _ => false
+                }
+                let new_msg_date: i64 = match ev {
+                    TdEvent.NewMessage(m) => m.date
+                    _ => 0
+                }
+                let new_msg_text: str = match ev {
+                    TdEvent.NewMessage(m) => m.text.clone()
+                    _ => ""
+                }
+                let new_msg_sender_raw: str = match ev {
+                    TdEvent.NewMessage(m) => m.sender_name.clone()
+                    _ => ""
+                }
+                let new_msg_sender_id: i64 = match ev {
+                    TdEvent.NewMessage(m) => m.sender_user_id
+                    _ => 0
+                }
+                let loaded_chat_id: i64 = match ev {
+                    TdEvent.ChatLoaded(c) => c.id
+                    _ => 0
+                }
+                let batch_loaded: Option<bool> = match ev {
+                    TdEvent.ChatsBatchLoaded { archived } => .Some(archived)
+                    _ => .None
+                }
                 apply_event(mut s, move ev)
+                if ev_affects_ui {
+                    ui_changed = true
+                }
+                if batch_loaded is .Some(archived) {
+                    if can_load_more_chats(s, archived) {
+                        if archived {
+                            send_td_safe(mut s, req_load_archived_chats(CHAT_LOAD_BATCH_LIMIT))
+                        } else {
+                            send_td_safe(mut s, req_load_chats(CHAT_LOAD_BATCH_LIMIT))
+                        }
+                    }
+                }
+                if loaded_chat_id != 0 && s.selected_chat_id == .Some(loaded_chat_id) {
+                    fetch_group_admins_if_needed(mut s, loaded_chat_id)
+                }
                 let rich_ev = parse_rich_td_event(raw)
+                let rich_affects_ui = match rich_ev {
+                    RichTdEvent.None => false
+                    RichTdEvent.UserStatusUpdated { user_id, .. } => s.selected_chat_id == .Some(user_id)
+                    _ => true
+                }
+                if rich_ev is RichTdEvent.UserPhotoUpdated { .. } {
+                    s.images_dirty = true
+                    s.queues_dirty = true
+                }
+                let pin_changed_chat: i64 = match rich_ev {
+                    RichTdEvent.MessagePinChanged { chat_id, .. } => chat_id
+                    _ => 0
+                }
                 apply_rich_event(mut s, move rich_ev)
+                if rich_affects_ui {
+                    ui_changed = true
+                }
                 let media_evs = parse_message_media_and_reply(raw)
+                if !media_evs.is_empty() {
+                    ui_changed = true
+                    s.queues_dirty = true
+                    s.images_dirty = true
+                }
                 for mi in 0..media_evs.len() {
                     apply_rich_event(mut s, media_evs[mi].clone())
+                }
+                let picker_ev = parse_picker_td_event(raw)
+                if !(picker_ev is PickerTdEvent.None) && s.picker.open {
+                    ui_changed = true
+                    s.queues_dirty = true
+                    s.images_dirty = true
+                }
+                apply_picker_event(mut s.picker, move picker_ev)
+                if pin_changed_chat != 0 && s.selected_chat_id == .Some(pin_changed_chat) {
+                    if s.rich.pinned_requested.insert(pin_changed_chat) {
+                        send_td_safe(mut s, req_get_pinned_message(pin_changed_chat))
+                    }
                 }
                 if got_wait_params && !s.tdlib_params_sent {
                     let api_id: i64 = std.num.parse_i64(s.api_id_input.trim()) catch {
@@ -501,46 +1253,127 @@ priv fn drain_td_events(mut s: AppState) needs { TdJson } {
                         submit_tdlib_params(mut s)
                     }
                 }
+                if s.auth is AuthState.Closed {
+                    reset_sound_session(mut sounds)
+                }
+                if !was_ready && s.auth == AuthState.Ready {
+                    mark_sound_ready(mut sounds)
+                }
                 if !was_ready && s.auth == AuthState.Ready && !s.chats_requested {
                     s.connected = true
                     s.chats_requested = true
-                    send_td_safe(mut s, req_load_chats(50))
+                    if !s.storage_optimizer_sent {
+                        s.storage_optimizer_sent = true
+                        send_td_safe(mut s, req_set_option_bool("use_storage_optimizer", true))
+                        send_td_safe(mut s, req_optimize_storage(1_073_741_824, 2_592_000, 10_000, 604_800))
+                    }
+                    reset_chat_batch_counters(mut s)
+                    send_td_safe(mut s, req_get_me())
+                    send_td_safe(mut s, req_load_chats(CHAT_LOAD_BATCH_LIMIT))
                     if !s.rich.archived_loaded {
                         s.rich.archived_loaded = true
-                        send_td_safe(mut s, req_load_archived_chats(50))
+                        send_td_safe(mut s, req_load_archived_chats(CHAT_LOAD_BATCH_LIMIT))
+                    }
+                    if s.restored_chat_pending_open is .Some(restored_cid) {
+                        s.restored_chat_pending_open = .None
+                        on_chat_opened(mut s, restored_cid)
                     }
                 }
                 if hist_chat_id != 0 {
                     if s.selected_chat_id == .Some(hist_chat_id) {
-                        if should_auto_fetch_more_history(s, hist_chat_id) {
+                        s.queues_dirty = true
+                        let msg_count: u64 = match s.messages_by_chat.get_view(hist_chat_id) {
+                            .Some(xs) => xs.len()
+                            .None => 0u64
+                        }
+                        let defer_auto = now_ns > 0u64
+                            && is_scroll_active(now_ns, s.last_scroll_activity_ns)
+                            && msg_count >= 15u64
+                        if !defer_auto && should_auto_fetch_more_history(s, hist_chat_id) {
                             fetch_history_page(mut s, hist_chat_id, true)
                         }
                         mark_latest_read(mut s, hist_chat_id)
                     }
                 }
                 if new_msg_chat_id != 0 && new_msg_id != 0 {
-                    if s.selected_chat_id == .Some(new_msg_chat_id) {
-                        let ids: Vec<i64> = [new_msg_id]
-                        send_td_safe(mut s, req_view_messages(new_msg_chat_id, ids))
+                    let chat_muted = is_chat_muted(s.rich, new_msg_chat_id) || match find_chat_by_id(s, new_msg_chat_id) {
+                        .Some(c) => c.is_muted
+                        .None => false
+                    }
+                    if !new_msg_is_outgoing && !chat_muted {
+                        let chat_title: str = match find_chat_by_id(s, new_msg_chat_id) {
+                            .Some(c) => c.title.clone()
+                            .None => ""
+                        }
+                        let sender_name: str = if new_msg_sender_id != 0 {
+                            match s.users_by_id.lookup(new_msg_sender_id) {
+                                .Some(name) => if !name.is_empty() { name } else { new_msg_sender_raw }
+                                .None => new_msg_sender_raw
+                            }
+                        } else {
+                            new_msg_sender_raw
+                        }
+                        queue_incoming_sound(mut sounds, IncomingSoundEvent {
+                            is_outgoing: new_msg_is_outgoing
+                            is_muted: chat_muted
+                            msg_date: new_msg_date
+                            title: chat_title
+                            subtitle: sender_name
+                            body: new_msg_text
+                        })
+                    }
+                    if new_msg_should_view && s.selected_chat_id == .Some(new_msg_chat_id) {
+                        if should_send_view_messages(mut s, new_msg_chat_id, new_msg_id) {
+                            let ids: Vec<i64> = [new_msg_id]
+                            send_td_safe(mut s, req_view_messages(new_msg_chat_id, ids))
+                        }
                     }
                 }
                 count += 1
             }
         }
     }
-    let folder_reqs = next_folder_detail_requests(mut s.rich)
-    for i in 0..folder_reqs.len() {
-        send_td_safe(mut s, req_get_chat_folder(folder_reqs[i]))
+    flush_chat_sort(mut s)
+    let should_scan_queues = s.queues_dirty
+        || count > 0u64
+        || s.last_queue_scan_ns == 0u64
+        || (now_ns > 0u64 && now_ns >= s.last_queue_scan_ns && now_ns - s.last_queue_scan_ns >= QUEUE_SCAN_INTERVAL_NS)
+    if should_scan_queues {
+        s.queues_dirty = false
+        if now_ns > 0u64 {
+            s.last_queue_scan_ns = now_ns
+        }
+        let folder_reqs = next_folder_detail_requests(mut s.rich)
+        for i in 0..folder_reqs.len() {
+            send_td_safe(mut s, req_get_chat_folder(folder_reqs[i]))
+        }
+        if s.auth == AuthState.Ready {
+            let user_reqs = next_user_profile_requests(mut s, 16)
+            for i in 0..user_reqs.len() {
+                send_td_safe(mut s, req_get_user(user_reqs[i]))
+            }
+        }
+        let downloads = next_avatar_downloads(mut s)
+        for i in 0..downloads.len() {
+            send_td_safe(mut s, req_download_file(downloads[i]))
+        }
+        let visible = selected_messages(s)
+        let media_downloads = next_media_downloads(mut s.rich, visible)
+        for i in 0..media_downloads.len() {
+            send_td_safe(mut s, req_download_file(media_downloads[i]))
+        }
+        if s.picker.open {
+            let set_reqs = next_picker_set_requests(mut s.picker)
+            for i in 0..set_reqs.len() {
+                send_td_safe(mut s, req_get_sticker_set(set_reqs[i]))
+            }
+            let thumb_dls = next_picker_thumb_downloads(mut s.picker, 8)
+            for i in 0..thumb_dls.len() {
+                send_td_safe(mut s, req_download_file(thumb_dls[i]))
+            }
+        }
     }
-    let downloads = next_avatar_downloads(mut s)
-    for i in 0..downloads.len() {
-        send_td_safe(mut s, req_download_file(downloads[i]))
-    }
-    let visible = selected_messages(s)
-    let media_downloads = next_media_downloads(mut s.rich, visible)
-    for i in 0..media_downloads.len() {
-        send_td_safe(mut s, req_download_file(media_downloads[i]))
-    }
+    ui_changed
 }
 
 priv fn submit_tdlib_params(mut s: AppState) needs { TdJson } {
@@ -569,23 +1402,56 @@ priv fn submit_tdlib_params(mut s: AppState) needs { TdJson } {
 }
 
 priv fn fetch_history_page(mut s: AppState, chat_id: i64, is_auto: bool) needs { TdJson } {
-    mark_history_requested(mut s, chat_id, is_auto)
-    let from_id = oldest_message_id(s, chat_id)
+    // Always sync from message_id 0 once per session so reopened cached chats fetch newest messages.
+    let from_id: i64 = if s.chat_head_synced.insert(chat_id) {
+        0
+    } else {
+        oldest_message_id(s, chat_id)
+    }
+    mark_history_requested_from(mut s, chat_id, from_id, is_auto)
     send_td_safe(mut s, req_get_chat_history(chat_id, from_id, 50))
 }
 
-priv fn mark_latest_read(mut s: AppState, chat_id: i64) needs { TdJson } {
-    match s.messages_by_chat.lookup(chat_id) {
-        .Some(xs) => {
-            if !xs.is_empty() {
-                let newest = xs[xs.len() - 1].id
-                if newest != 0 {
-                    let ids: Vec<i64> = [newest]
-                    send_td_safe(mut s, req_view_messages(chat_id, ids))
-                }
+priv fn close_tdlib_gracefully(client_id: i32) needs { TdJson, std.sys.Stdio } {
+    send_json(client_id, req_close()) catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("blood-telegram: failed to encode close request")
+            return
+        }
+    }
+    let iter: i64 = 0
+    while iter < 15 {
+        let maybe_raw: Option<str> = receive_json(0.1) catch {
+            std.Malformed { .. } => .None
+        }
+        if maybe_raw is .Some(raw) {
+            if parse_td_event(raw) is TdEvent.AuthStateChanged(AuthState.Closed) {
+                break
             }
         }
-        .None => {}
+        iter += 1
+    }
+}
+
+priv fn mark_latest_read(mut s: AppState, chat_id: i64) needs { TdJson } {
+    let newest: i64 = match s.messages_by_chat.get_view(chat_id) {
+        .Some(xs) => {
+            let found: i64 = 0
+            let i = xs.len()
+            while i > 0 {
+                i -= 1
+                if xs[i].sending_state is SendingState.Sent {
+                    found = xs[i].id
+                    break
+                }
+            }
+            found
+        }
+        .None => 0
+    }
+    if newest != 0 && should_send_view_messages(mut s, chat_id, newest) {
+        let ids: Vec<i64> = [newest]
+        send_td_safe(mut s, req_view_messages(chat_id, ids))
     }
 }
 
@@ -600,19 +1466,153 @@ priv fn send_td_safe(mut s: AppState, req: str) needs { TdJson } {
     }
 }
 
-priv fn decode_and_upload_image(
+@derive(Copy)
+priv enum ImageUploadOutcome {
+    Uploaded(u32)
+    MissingFile
+    DecodeFailed
+    PoolFull
+}
+
+priv fn flush_released_images(mut state: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) needs { ui.WindowHost } {
+    if state.pending_release_raw_ids.is_empty() {
+        return
+    }
+    let to_free: Vec<u32> = []
+    for i in 0..state.pending_release_raw_ids.len() {
+        let raw = state.pending_release_raw_ids[i]
+        if raw != 0u32 {
+            to_free.push(raw)
+        }
+    }
+    state.pending_release_raw_ids = []
+    if !to_free.is_empty() {
+        let _ = r.with_window(ui.app.MAIN) { mut sh =>
+            for i in 0..to_free.len() {
+                sh.release_image(ui.ImageId { raw: to_free[i] })
+            }
+        }
+    }
+}
+
+priv fn ensure_media_gpu_headroom(mut state: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) needs { ui.WindowHost } {
+    while state.rich.media_images.len() >= MAX_MEDIA_GPU_SLOTS {
+        match evict_oldest_media_image(mut state.rich) {
+            .Some(raw) => {
+                let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                    sh.release_image(ui.ImageId { raw })
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn evict_non_priority_avatar_slot(
+    mut state: AppState,
     mut r: ui.app.Runner<ui.app.Main, AppMsg>,
-    path: str,
-    max_bytes: u64,
-) -> Option<u32> needs { std.sys.Fs, ui.WindowHost } {
+    priority_fids: Vec<i64>,
+) -> bool needs { ui.WindowHost } {
+    match evict_non_priority_avatar_image(mut state, priority_fids) {
+        .Some(raw) => {
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                sh.release_image(ui.ImageId { raw })
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn file_exists_on_disk(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn reclaim_one_gpu_slot(mut state: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> bool needs { ui.WindowHost } {
+    let maybe_raw: Option<u32> = match evict_oldest_media_image(mut state.rich) {
+        .Some(raw) => .Some(raw)
+        .None => evict_non_priority_avatar_image(mut state, priority_avatar_file_ids(state))
+    }
+    match maybe_raw {
+        .Some(raw) => {
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                sh.release_image(ui.ImageId { raw })
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn handle_clipboard_paste(mut state: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> bool needs { std.sys.Host, ui.WindowHost } {
+    if std.os.target() is .MacOs {
+        let ts = std.sys.Clock.wall().ns / 1_000_000
+        let out_path = "${state.files_dir}/paste_${ts}.png"
+        if read_clipboard_image_macos(out_path) {
+            if attach_local_photo(mut state, mut r, out_path, "pasted_image.png") {
+                return true
+            }
+            state.status_banner = "Clipboard image could not be decoded."
+            return true
+        }
+    }
+    // Fallback: paste plain text from the OS clipboard into the composer field.
+    let pasted_text: Option<str> = .None
+    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+        pasted_text = sh.clipboard_read()
+    }
+    match move pasted_text {
+        .Some(txt) => {
+            if !txt.is_empty() {
+                set_composer_text(mut state, "${state.composer_text}${txt}")
+                return true
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn handle_pick_image(mut state: AppState, mut r: ui.app.Runner<ui.app.Main, AppMsg>) -> bool needs { std.sys.Host, ui.WindowHost } {
+    if !(std.os.target() is .MacOs) {
+        state.status_banner = "Image picker is currently supported on macOS (use Ctrl+V to paste)."
+        return true
+    }
+    match pick_image_file_macos() {
+        .Some(path) => {
+            let name = basename_of(path)
+            if attach_local_photo(mut state, mut r, path, name) {
+                true
+            } else {
+                state.status_banner = "Selected file could not be decoded as an image."
+                true
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn attach_local_photo(
+    mut state: AppState,
+    mut r: ui.app.Runner<ui.app.Main, AppMsg>,
+    move path: str,
+    move file_name: str,
+) -> bool needs { std.sys.Fs, ui.WindowHost } {
     let raw_bytes: Option<std.bytes.Bytes> = try {
-        .Some(std.sys.Fs.read_regular_bounded(path, max_bytes)?)
+        .Some(std.sys.Fs.read_regular_bounded(path, 16_777_216)?)
     } catch {
         std.sys.IoError { .. } => Option.None
     }
     let bytes = match raw_bytes {
         .Some(b) => b
-        .None => return .None
+        .None => return false
     }
     let decoded: Option<image.Image> = try {
         .Some(image.decode(bytes.view_of(), image.Caps.default())?)
@@ -621,18 +1621,271 @@ priv fn decode_and_upload_image(
     }
     let img = match move decoded {
         .Some(i) => i
-        .None => return .None
+        .None => return false
+    }
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    let uploaded_raw: u32 = 0u32
+    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+        let img_id = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+        uploaded_raw = img_id.raw
+    }
+    if uploaded_raw == 0u32 {
+        if reclaim_one_gpu_slot(mut state, mut r) {
+            let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                let img_id = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+                uploaded_raw = img_id.raw
+            }
+        }
+    }
+    set_pending_photo(mut state, PendingPhotoAttachment {
+        path,
+        file_name,
+        width: w,
+        height: h,
+        preview_raw_id: uploaded_raw,
+    })
+    flush_released_images(mut state, mut r)
+    true
+}
+
+priv fn read_clipboard_image_macos(out_path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.command("osascript")
+    let args: Vec<str> = [
+        "-e", "on run argv",
+        "-e", "set outPath to item 1 of argv",
+        "-e", "try",
+        "-e", "set pngData to (the clipboard as «class PNGf»)",
+        "-e", "set f to open for access (POSIX file outPath) with write permission",
+        "-e", "set eof f to 0",
+        "-e", "write pngData to f",
+        "-e", "close access f",
+        "-e", "return \"OK\"",
+        "-e", "on error",
+        "-e", "return \"NO_IMAGE\"",
+        "-e", "end try",
+        "-e", "end run",
+        out_path.clone(),
+    ]
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => Option.None
+    }
+    match move out_opt {
+        .Some(o) => {
+            if o.stdout.trim() != "OK" {
+                return false
+            }
+            try {
+                std.sys.Fs.exists(out_path)?
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn pick_image_file_macos() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("osascript")
+    std.sys.arg(mut cmd, "-e")
+    std.sys.arg(mut cmd, "POSIX path of (choose file of type {\"public.image\"} with prompt \"Choose an image to send\")")
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => Option.None
+    }
+    match move out_opt {
+        .Some(o) => {
+            let trimmed = o.stdout.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None
+    }
+}
+
+priv fn basename_of(path: str) -> str {
+    let bs = std.bytes.of_str(path)
+    let last_slash: u64 = 0
+    let found = false
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if found && last_slash + 1 < bs.len() {
+        path[last_slash + 1..path.len()].clone()
+    } else {
+        path.clone()
+    }
+}
+
+priv fn decode_and_upload_image(
+    mut r: ui.app.Runner<ui.app.Main, AppMsg>,
+    file_id: i64,
+    path: str,
+    max_bytes: u64,
+    max_w: u32,
+    max_h: u32,
+    mut cache: DecodedImageCache,
+) -> ImageUploadOutcome needs { std.sys.Fs, ui.WindowHost } {
+    if decoded_cache_get(mut cache, file_id) is .Some(hit) {
+        let uploaded_raw: u32 = 0u32
+        let ok = r.with_window(ui.app.MAIN) { mut sh =>
+            let img_id = sh.upload_image(hit.pixels.view_of(), hit.w.to_u64(), hit.h.to_u64())
+            uploaded_raw = img_id.raw
+        }
+        if ok && uploaded_raw != 0u32 {
+            return ImageUploadOutcome.Uploaded(uploaded_raw)
+        }
+        return ImageUploadOutcome.PoolFull
+    }
+    let raw_bytes: Option<std.bytes.Bytes> = try {
+        .Some(std.sys.Fs.read_regular_bounded(path, max_bytes)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let bytes = match raw_bytes {
+        .Some(b) => b
+        .None => {
+            if !file_exists_on_disk(path) {
+                return ImageUploadOutcome.MissingFile
+            }
+            return ImageUploadOutcome.DecodeFailed
+        }
+    }
+    let decoded: Option<image.Image> = try {
+        .Some(image.decode(bytes.view_of(), image.Caps.default())?)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Option.None
+    }
+    let raw_img = match move decoded {
+        .Some(i) => i
+        .None => return ImageUploadOutcome.DecodeFailed
+    }
+    let (target_w, target_h) = fit_within_bounds(raw_img.w, raw_img.h, max_w, max_h)
+    let img = if target_w != raw_img.w || target_h != raw_img.h {
+        let resized: Option<image.Image> = try {
+            .Some(image.resample(raw_img, target_w, target_h, image.Filter.Bilinear)?)
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Option.None
+        }
+        match move resized {
+            .Some(small) => small
+            .None => raw_img
+        }
+    } else {
+        raw_img
     }
     let uploaded_raw: u32 = 0u32
     let ok = r.with_window(ui.app.MAIN) { mut sh =>
         let img_id = sh.upload_image(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
         uploaded_raw = img_id.raw
     }
+    let cached_w = img.w
+    let cached_h = img.h
+    decoded_cache_put(mut cache, file_id, CachedRgbaImage {
+        w: cached_w,
+        h: cached_h,
+        pixels: move img.pixels,
+    })
     if ok && uploaded_raw != 0u32 {
-        .Some(uploaded_raw)
+        ImageUploadOutcome.Uploaded(uploaded_raw)
     } else {
-        .None
+        ImageUploadOutcome.PoolFull
     }
+}
+
+priv fn load_ui_cache_from_disk(data_dir: str) -> UiCache needs { std.sys.Fs } {
+    if data_dir.is_empty() {
+        return UiCache {}
+    }
+    let path = ui_cache_file_path(data_dir)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return UiCache {}
+        }
+    }
+    decode_ui_cache(raw)
+}
+
+priv fn save_ui_cache_to_disk(s: AppState) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.data_dir.is_empty() {
+        return
+    }
+    let path = ui_cache_file_path(s.data_dir)
+    let json = encode_ui_cache(snapshot_ui_cache(s))
+    let bytes = std.bytes.of_str(json)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-telegram: failed to save ui_cache.json")
+        }
+    }
+}
+
+priv fn load_messages_cache_from_disk(data_dir: str) -> MessagesSnapshot needs { std.sys.Fs } {
+    if data_dir.is_empty() {
+        return new_messages_snapshot()
+    }
+    let path = messages_cache_file_path(data_dir)
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return new_messages_snapshot()
+        }
+    }
+    decode_messages_cache(raw)
+}
+
+priv fn save_messages_cache_to_disk(s: AppState) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.data_dir.is_empty() {
+        return
+    }
+    let path = messages_cache_file_path(s.data_dir)
+    let json = encode_messages_cache(snapshot_messages_cache(s))
+    let bytes = std.bytes.of_str(json)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("blood-telegram: failed to save messages_cache.json")
+        }
+    }
+}
+
+priv fn open_url_in_browser(url: str) -> bool needs { std.sys.Process } {
+    if !is_safe_http_url(url) {
+        return false
+    }
+    let cmd = match std.os.target() {
+        .MacOs => {
+            let c = std.sys.command("open")
+            std.sys.arg(mut c, url)
+            c
+        }
+        .Windows => {
+            let c = std.sys.command("cmd")
+            std.sys.arg(mut c, "/c")
+            std.sys.arg(mut c, "start")
+            std.sys.arg(mut c, "")
+            std.sys.arg(mut c, url)
+            c
+        }
+        _ => {
+            let c = std.sys.command("xdg-open")
+            std.sys.arg(mut c, url)
+            c
+        }
+    }
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => Option.None
+    }
+    out_opt is .Some(_)
 }
 
 priv fn detect_local_tz_offset() -> i64 needs { std.sys.Clock } {

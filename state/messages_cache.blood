@@ -1,0 +1,539 @@
+namespace blood_telegram
+
+pub const MESSAGES_CACHE_VERSION: i64 = 1
+pub const MAX_CACHED_CHAT_LIST: u64 = 500
+pub const MAX_CACHED_MESSAGE_CHATS: u64 = 60
+pub const MAX_CACHED_MSGS_PER_CHAT: u64 = 50
+pub const MAX_CACHED_USERS: u64 = 2000
+
+/// Serializable snapshot of chats, recent per-chat messages, and resolved sender names/avatars.
+pub struct MessagesSnapshot {
+    chats: Vec<Chat> = []
+    messages_by_chat: Map<i64, Vec<Message>> = Map.new()
+    users_by_id: Map<i64, str> = Map.new()
+    user_photo_file_ids: Map<i64, i64> = Map.new()
+    user_photo_paths: Map<i64, str> = Map.new()
+}
+
+pub fn new_messages_snapshot() -> MessagesSnapshot {
+    MessagesSnapshot {}
+}
+
+pub fn messages_cache_file_path(data_dir: str) -> str {
+    if data_dir.is_empty() {
+        "messages_cache.json"
+    } else {
+        std.path.join(data_dir, "messages_cache.json")
+    }
+}
+
+/// Encodes a bounded JSON snapshot: up to 500 chat list entries, recent messages for
+/// the top 60 chats (last 50 messages per chat), and up to 2000 resolved user names.
+pub fn encode_messages_cache(snap: MessagesSnapshot) -> str {
+    let sorted_chats: Vec<Chat> = []
+    for i in 0..snap.chats.len() {
+        sorted_chats.push(snap.chats[i].clone())
+    }
+    sort_snapshot_chats_desc(mut sorted_chats)
+
+    let chat_limit = if sorted_chats.len() < MAX_CACHED_CHAT_LIST {
+        sorted_chats.len()
+    } else {
+        MAX_CACHED_CHAT_LIST
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":")
+    b.push_i64(MESSAGES_CACHE_VERSION)
+    b.push_str(",\"chats\":[")
+    for i in 0..chat_limit {
+        if i > 0 {
+            b.push_str(",")
+        }
+        push_chat_json(mut b, sorted_chats[i])
+    }
+    b.push_str("],\"messages\":[")
+
+    let selected_user_ids: Set<i64> = Set.new()
+    for i in 0..chat_limit {
+        let sid = sorted_chats[i].last_message_sender_id
+        if sid != 0 {
+            let _ = selected_user_ids.insert(sid)
+        }
+    }
+
+    let emitted_msg_chats: u64 = 0
+    for i in 0..sorted_chats.len() {
+        if emitted_msg_chats >= MAX_CACHED_MESSAGE_CHATS {
+            break
+        }
+        let cid = sorted_chats[i].id
+        match snap.messages_by_chat.get_view(cid) {
+            .Some(msgs) if !msgs.is_empty() => {
+                if emitted_msg_chats > 0 {
+                    b.push_str(",")
+                }
+                let kept = tail_sorted_messages(msgs, MAX_CACHED_MSGS_PER_CHAT)
+                for j in 0..kept.len() {
+                    if kept[j].sender_user_id != 0 {
+                        let _ = selected_user_ids.insert(kept[j].sender_user_id)
+                    }
+                }
+                push_chat_messages_json(mut b, cid, kept)
+                emitted_msg_chats += 1
+            }
+            _ => {}
+        }
+    }
+
+    // Include any message_by_chat entries whose chat metadata wasn't present yet.
+    if emitted_msg_chats < MAX_CACHED_MESSAGE_CHATS {
+        let seen_chats: Set<i64> = Set.new()
+        for i in 0..sorted_chats.len() {
+            let _ = seen_chats.insert(sorted_chats[i].id)
+        }
+        let extra_keys = snap.messages_by_chat.keys_view()
+        for i in 0..extra_keys.len() {
+            if emitted_msg_chats >= MAX_CACHED_MESSAGE_CHATS {
+                break
+            }
+            let cid = extra_keys[i]
+            if seen_chats.contains(cid) {
+                continue
+            }
+            match snap.messages_by_chat.get_view(cid) {
+                .Some(msgs) if !msgs.is_empty() => {
+                    if emitted_msg_chats > 0 {
+                        b.push_str(",")
+                    }
+                    let kept = tail_sorted_messages(msgs, MAX_CACHED_MSGS_PER_CHAT)
+                    for j in 0..kept.len() {
+                        if kept[j].sender_user_id != 0 {
+                            let _ = selected_user_ids.insert(kept[j].sender_user_id)
+                        }
+                    }
+                    push_chat_messages_json(mut b, cid, kept)
+                    emitted_msg_chats += 1
+                }
+                _ => {}
+            }
+        }
+    }
+
+    b.push_str("],\"users\":[")
+    let emitted_users: u64 = 0
+    let emitted_user_ids: Set<i64> = Set.new()
+
+    // Emit users referenced by cached chats/messages first so active names & avatars survive truncation.
+    let ref_keys = selected_user_ids.items()
+    for i in 0..ref_keys.len() {
+        if emitted_users >= MAX_CACHED_USERS {
+            break
+        }
+        let uid = ref_keys[i]
+        let name = snap.users_by_id.lookup(uid) ?? ""
+        let photo_fid = snap.user_photo_file_ids.lookup(uid) ?? 0
+        let photo_path = snap.user_photo_paths.lookup(uid) ?? ""
+        if !name.is_empty() || photo_fid > 0 {
+            if emitted_users > 0 {
+                b.push_str(",")
+            }
+            push_user_json(mut b, uid, name, photo_fid, photo_path)
+            let _ = emitted_user_ids.insert(uid)
+            emitted_users += 1
+        }
+    }
+
+    let all_user_keys = snap.users_by_id.keys_view()
+    for i in 0..all_user_keys.len() {
+        if emitted_users >= MAX_CACHED_USERS {
+            break
+        }
+        let uid = all_user_keys[i]
+        if uid == 0 || emitted_user_ids.contains(uid) {
+            continue
+        }
+        let name = snap.users_by_id.lookup(uid) ?? ""
+        let photo_fid = snap.user_photo_file_ids.lookup(uid) ?? 0
+        let photo_path = snap.user_photo_paths.lookup(uid) ?? ""
+        if !name.is_empty() || photo_fid > 0 {
+            if emitted_users > 0 {
+                b.push_str(",")
+            }
+            push_user_json(mut b, uid, name, photo_fid, photo_path)
+            let _ = emitted_user_ids.insert(uid)
+            emitted_users += 1
+        }
+    }
+
+    let all_photo_keys = snap.user_photo_file_ids.keys_view()
+    for i in 0..all_photo_keys.len() {
+        if emitted_users >= MAX_CACHED_USERS {
+            break
+        }
+        let uid = all_photo_keys[i]
+        if uid == 0 || emitted_user_ids.contains(uid) {
+            continue
+        }
+        let photo_fid = snap.user_photo_file_ids.lookup(uid) ?? 0
+        if photo_fid > 0 {
+            let photo_path = snap.user_photo_paths.lookup(uid) ?? ""
+            if emitted_users > 0 {
+                b.push_str(",")
+            }
+            push_user_json(mut b, uid, "", photo_fid, photo_path)
+            let _ = emitted_user_ids.insert(uid)
+            emitted_users += 1
+        }
+    }
+
+    b.push_str("]}")
+    b.to_str() catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+/// Decodes a persisted `MessagesSnapshot`, returning an empty snapshot on malformed JSON
+/// or incompatible schema version.
+pub fn decode_messages_cache(raw_json: str) -> MessagesSnapshot {
+    decode_messages_cache_inner(raw_json) catch {
+        std.json.Bad { .. } => MessagesSnapshot {}
+    }
+}
+
+priv fn decode_messages_cache_inner(raw_json: str) -> MessagesSnapshot fails { std.json.Bad } {
+    let raw_bytes = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let version = cur.i64_or("version", 0)?
+    if version != MESSAGES_CACHE_VERSION {
+        return MessagesSnapshot {}
+    }
+
+    let chats: Vec<Chat> = []
+    if cur.opt_field("chats")? is .Some(arr_cur) {
+        if arr_cur.kind()? == .Array {
+            let iter = arr_cur
+            loop {
+                match iter.next_elem()? {
+                    .Some(elem) => {
+                        if elem.kind()? == .Object && chats.len() < MAX_CACHED_CHAT_LIST {
+                            let chat = parse_cached_chat(elem)?
+                            if chat.id != 0 {
+                                chats.push(move chat)
+                            }
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+    }
+    sort_snapshot_chats_desc(mut chats)
+
+    let messages_by_chat: Map<i64, Vec<Message>> = Map.new()
+    if cur.opt_field("messages")? is .Some(arr_cur) {
+        if arr_cur.kind()? == .Array {
+            let iter = arr_cur
+            loop {
+                match iter.next_elem()? {
+                    .Some(elem) => {
+                        if elem.kind()? == .Object && messages_by_chat.len() < MAX_CACHED_MESSAGE_CHATS {
+                            let cid = elem.i64_or("chat_id", 0)?
+                            if cid == 0 {
+                                continue
+                            }
+                            let list: Vec<Message> = []
+                            if elem.opt_field("items")? is .Some(items_cur) {
+                                if items_cur.kind()? == .Array {
+                                    let miter = items_cur
+                                    loop {
+                                        match miter.next_elem()? {
+                                            .Some(melem) => {
+                                                if melem.kind()? == .Object {
+                                                    let m = parse_cached_message(melem, cid)?
+                                                    if m.id != 0 {
+                                                        list.push(move m)
+                                                    }
+                                                }
+                                            }
+                                            .None => break
+                                        }
+                                    }
+                                }
+                            }
+                            if !list.is_empty() {
+                                let kept = tail_sorted_messages(list, MAX_CACHED_MSGS_PER_CHAT)
+                                messages_by_chat.insert(cid, move kept)
+                            }
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+    }
+
+    let users_by_id: Map<i64, str> = Map.new()
+    let user_photo_file_ids: Map<i64, i64> = Map.new()
+    let user_photo_paths: Map<i64, str> = Map.new()
+    if cur.opt_field("users")? is .Some(arr_cur) {
+        if arr_cur.kind()? == .Array {
+            let iter = arr_cur
+            loop {
+                match iter.next_elem()? {
+                    .Some(elem) => {
+                        if elem.kind()? == .Object {
+                            let uid = elem.i64_or("id", 0)?
+                            if uid == 0 {
+                                continue
+                            }
+                            let name = elem.str_or("name", "")?
+                            let photo_fid = elem.i64_or("photo_file_id", 0)?
+                            let photo_path = elem.str_or("photo_local_path", "")?
+                            if !name.is_empty() && users_by_id.len() < MAX_CACHED_USERS {
+                                users_by_id.insert(uid, move name)
+                            }
+                            if photo_fid > 0 && user_photo_file_ids.len() < MAX_CACHED_USERS {
+                                user_photo_file_ids.insert(uid, photo_fid)
+                                if !photo_path.is_empty() {
+                                    user_photo_paths.insert(uid, move photo_path)
+                                }
+                            }
+                        }
+                    }
+                    .None => break
+                }
+            }
+        }
+    }
+
+    MessagesSnapshot { chats, messages_by_chat, users_by_id, user_photo_file_ids, user_photo_paths }
+}
+
+priv fn push_chat_json(mut b: std.bytes.Bytes, c: Chat) {
+    b.push_str("{\"id\":")
+    b.push_i64(c.id)
+    b.push_str(",\"title\":")
+    std.json.push_str(mut b, c.title)
+    b.push_str(",\"last_message\":")
+    std.json.push_str(mut b, c.last_message)
+    b.push_str(",\"unread_count\":")
+    b.push_i64(c.unread_count)
+    b.push_str(",\"order\":")
+    b.push_i64(c.order)
+    b.push_str(",\"last_date\":")
+    b.push_i64(c.last_date)
+    b.push_str(",\"photo_file_id\":")
+    b.push_i64(c.photo_file_id)
+    b.push_str(",\"photo_local_path\":")
+    std.json.push_str(mut b, c.photo_local_path)
+    b.push_str(",\"last_message_id\":")
+    b.push_i64(c.last_message_id)
+    b.push_str(",\"last_message_is_outgoing\":")
+    push_bool_json(mut b, c.last_message_is_outgoing)
+    b.push_str(",\"last_message_sender_id\":")
+    b.push_i64(c.last_message_sender_id)
+    b.push_str(",\"last_message_sending_state\":")
+    b.push_i64(sending_state_code(c.last_message_sending_state))
+    b.push_str(",\"last_read_outbox_id\":")
+    b.push_i64(c.last_read_outbox_id)
+    b.push_str(",\"is_muted\":")
+    push_bool_json(mut b, c.is_muted)
+    b.push_str(",\"is_pinned\":")
+    push_bool_json(mut b, c.is_pinned)
+    b.push_str(",\"is_archived\":")
+    push_bool_json(mut b, c.is_archived)
+    b.push_str(",\"chat_kind\":")
+    b.push_i64(chat_kind_code(c.chat_kind))
+    b.push_str(",\"group_id\":")
+    b.push_i64(c.group_id)
+    b.push_str("}")
+}
+
+priv fn push_chat_messages_json(mut b: std.bytes.Bytes, chat_id: i64, msgs: Vec<Message>) {
+    b.push_str("{\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"items\":[")
+    for i in 0..msgs.len() {
+        if i > 0 {
+            b.push_str(",")
+        }
+        let m = msgs[i]
+        b.push_str("{\"id\":")
+        b.push_i64(m.id)
+        b.push_str(",\"chat_id\":")
+        b.push_i64(m.chat_id)
+        b.push_str(",\"sender_name\":")
+        std.json.push_str(mut b, m.sender_name)
+        b.push_str(",\"is_outgoing\":")
+        push_bool_json(mut b, m.is_outgoing)
+        b.push_str(",\"text\":")
+        std.json.push_str(mut b, m.text)
+        b.push_str(",\"date\":")
+        b.push_i64(m.date)
+        b.push_str(",\"sender_user_id\":")
+        b.push_i64(m.sender_user_id)
+        b.push_str(",\"edit_date\":")
+        b.push_i64(m.edit_date)
+        b.push_str(",\"sender_tag\":")
+        std.json.push_str(mut b, m.sender_tag)
+        b.push_str(",\"author_signature\":")
+        std.json.push_str(mut b, m.author_signature)
+        b.push_str(",\"sending_state\":")
+        b.push_i64(sending_state_code(m.sending_state))
+        b.push_str("}")
+    }
+    b.push_str("]}")
+}
+
+priv fn push_user_json(mut b: std.bytes.Bytes, id: i64, name: str, photo_file_id: i64, photo_local_path: str) {
+    b.push_str("{\"id\":")
+    b.push_i64(id)
+    b.push_str(",\"name\":")
+    std.json.push_str(mut b, name)
+    if photo_file_id > 0 {
+        b.push_str(",\"photo_file_id\":")
+        b.push_i64(photo_file_id)
+        if !photo_local_path.is_empty() {
+            b.push_str(",\"photo_local_path\":")
+            std.json.push_str(mut b, photo_local_path)
+        }
+    }
+    b.push_str("}")
+}
+
+priv fn push_bool_json(mut b: std.bytes.Bytes, v: bool) {
+    if v {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+}
+
+priv fn parse_cached_chat(c: std.json.Cursor) -> Chat fails { std.json.Bad } {
+    Chat {
+        id: c.i64_or("id", 0)?,
+        title: c.str_or("title", "")?,
+        last_message: c.str_or("last_message", "")?,
+        unread_count: c.i64_or("unread_count", 0)?,
+        order: c.i64_or("order", 0)?,
+        last_date: c.i64_or("last_date", 0)?,
+        photo_file_id: c.i64_or("photo_file_id", 0)?,
+        photo_local_path: c.str_or("photo_local_path", "")?,
+        last_message_id: c.i64_or("last_message_id", 0)?,
+        last_message_is_outgoing: c.bool_or("last_message_is_outgoing", false)?,
+        last_message_sender_id: c.i64_or("last_message_sender_id", 0)?,
+        last_message_sending_state: sending_state_from_code(c.i64_or("last_message_sending_state", 0)?),
+        last_read_outbox_id: c.i64_or("last_read_outbox_id", 0)?,
+        is_muted: c.bool_or("is_muted", false)?,
+        is_pinned: c.bool_or("is_pinned", false)?,
+        is_archived: c.bool_or("is_archived", false)?,
+        chat_kind: chat_kind_from_code(c.i64_or("chat_kind", 0)?),
+        group_id: c.i64_or("group_id", 0)?,
+    }
+}
+
+priv fn chat_kind_code(k: ChatKind) -> i64 {
+    match k {
+        ChatKind.Private => 0
+        ChatKind.BasicGroup => 1
+        ChatKind.Supergroup => 2
+        ChatKind.Channel => 3
+    }
+}
+
+priv fn chat_kind_from_code(code: i64) -> ChatKind {
+    if code == 1 {
+        ChatKind.BasicGroup
+    } else if code == 2 {
+        ChatKind.Supergroup
+    } else if code == 3 {
+        ChatKind.Channel
+    } else {
+        ChatKind.Private
+    }
+}
+
+priv fn sending_state_code(s: SendingState) -> i64 {
+    match s {
+        SendingState.Sent => 0
+        SendingState.Pending => 1
+        SendingState.Failed => 2
+    }
+}
+
+priv fn sending_state_from_code(code: i64) -> SendingState {
+    if code == 1 {
+        SendingState.Pending
+    } else if code == 2 {
+        SendingState.Failed
+    } else {
+        SendingState.Sent
+    }
+}
+
+priv fn parse_cached_message(c: std.json.Cursor, fallback_chat_id: i64) -> Message fails { std.json.Bad } {
+    let cid = c.i64_or("chat_id", fallback_chat_id)?
+    Message {
+        id: c.i64_or("id", 0)?,
+        chat_id: if cid != 0 { cid } else { fallback_chat_id },
+        sender_name: c.str_or("sender_name", "")?,
+        is_outgoing: c.bool_or("is_outgoing", false)?,
+        text: c.str_or("text", "")?,
+        date: c.i64_or("date", 0)?,
+        sender_user_id: c.i64_or("sender_user_id", 0)?,
+        edit_date: c.i64_or("edit_date", 0)?,
+        sender_tag: c.str_or("sender_tag", "")?,
+        author_signature: c.str_or("author_signature", "")?,
+        sending_state: sending_state_from_code(c.i64_or("sending_state", 0)?),
+    }
+}
+
+priv fn tail_sorted_messages(msgs: Vec<Message>, max_count: u64) -> Vec<Message> {
+    let sorted: Vec<Message> = []
+    for i in 0..msgs.len() {
+        sorted.push(msgs[i].clone())
+    }
+    sort_snapshot_messages_asc(mut sorted)
+    if sorted.len() <= max_count {
+        return sorted
+    }
+    let start = sorted.len() - max_count
+    let out: Vec<Message> = []
+    for i in start..sorted.len() {
+        out.push(sorted[i].clone())
+    }
+    out
+}
+
+priv fn sort_snapshot_chats_desc(mut chats: Vec<Chat>) {
+    chats.sort_by() { a, b =>
+        if a.order > b.order {
+            Ordering.Less
+        } else if a.order < b.order {
+            Ordering.Greater
+        } else if a.id > b.id {
+            Ordering.Less
+        } else if a.id < b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+priv fn sort_snapshot_messages_asc(mut msgs: Vec<Message>) {
+    msgs.sort_by() { a, b =>
+        if a.date < b.date {
+            Ordering.Less
+        } else if a.date > b.date {
+            Ordering.Greater
+        } else if a.id < b.id {
+            Ordering.Less
+        } else if a.id > b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}

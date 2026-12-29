@@ -4,6 +4,7 @@ namespace blood_telegram
 pub struct AppConfig {
     api_id: i64 = 0
     api_hash: str = ""
+    data_dir: str = ""
     db_dir: str = ""
     files_dir: str = ""
     platform: PlatformStyle = .Linux
@@ -83,9 +84,18 @@ pub fn build_app_config(
     AppConfig {
         api_id,
         api_hash,
+        data_dir: base.clone(),
         db_dir: std.path.join(base, "db"),
         files_dir: std.path.join(base, "files"),
         platform: host_platform(),
+    }
+}
+
+pub fn ui_cache_file_path(data_dir: str) -> str {
+    if data_dir.is_empty() {
+        "ui_cache.json"
+    } else {
+        std.path.join(data_dir, "ui_cache.json")
     }
 }
 

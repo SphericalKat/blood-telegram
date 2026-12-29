@@ -182,8 +182,21 @@ test "sticky-bottom scroll lands at bottom on open, new message, and chat switch
         .None => 0.0
     }
     assert most1_after > most1
+    // Appending a newly sent message smoothly glides scroll_of across frames to the new larger sr.most
     let moved_after = sync_chat_scroll_frame(mut s, mut scene, 2_000_000u64)
     assert moved_after
+    let first_glide_y = scene.scroll_of(id1)
+    assert first_glide_y > most1
+    assert first_glide_y < most1_after - 0.5
+    let glide_frames: u64 = 1u64
+    let ts_ns: u64 = 2_000_000u64
+    while glide_frames < 40u64 {
+        ts_ns += 33_000_000u64
+        if !sync_chat_scroll_frame(mut s, mut scene, ts_ns) {
+            break
+        }
+        glide_frames += 1u64
+    }
     assert scene.scroll_of(id1) >= most1_after - 0.5
 
     // Switching to chat 2 uses its own scroll key and lands at chat 2's bottom
@@ -200,4 +213,1317 @@ test "sticky-bottom scroll lands at bottom on open, new message, and chat switch
     let moved2 = sync_chat_scroll_frame(mut s, mut scene, 3_000_000u64)
     assert moved2
     assert scene.scroll_of(id2) >= most2 - 0.5
+}
+
+test "scrolling near top sets needs_older_history_chat and preserves scroll anchor" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 701
+        title: "Long History"
+        last_message: "newest"
+        unread_count: 0
+        order: 100
+    }))
+    let initial: Vec<Message> = []
+    for i in 20..50 {
+        let id_i64 = i.to_i64()
+        initial.push(Message {
+            id: id_i64
+            chat_id: 701
+            sender_name: "Alice"
+            is_outgoing: (i % 2) == 0
+            text: "Message $i with enough body copy to overflow the viewport cleanly."
+            date: 1735400000 + id_i64 * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 701, messages: move initial })
+    select_chat(mut s, 701)
+
+    let scene = ui.Scene.open<AppMsg>(2048, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let sid = msg_list_scroll_id(.MacOs, 701)
+    let most = match scene.scroll_range_of(sid) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most > 260.0
+
+    // Initially stick_to_bottom lands at bottom without requesting older history.
+    let _ = sync_chat_scroll_frame(mut s, mut scene, 1_000_000u64)
+    assert s.needs_older_history_chat is .None
+
+    // Simulate manual scroll near top (< 220pt).
+    let cur_now = scene.scroll_of(sid)
+    let _ = scene.eph.scroll_by(sid, -(cur_now - 80.0), most, 2_000_000u64)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, 3_000_000u64)
+    assert !s.stick_to_bottom
+    assert s.needs_older_history_chat == .Some(701)
+
+    // Prepending older messages shifts scroll position down by the added height delta.
+    let y_before = scene.scroll_of(sid)
+    let older: Vec<Message> = []
+    for i in 1..20 {
+        let id_i64 = i.to_i64()
+        older.push(Message {
+            id: id_i64
+            chat_id: 701
+            sender_name: "Alice"
+            is_outgoing: false
+            text: "Older message $i prepended above the current viewport."
+            date: 1735390000 + id_i64 * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 701, messages: move older })
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let most_after = match scene.scroll_range_of(sid) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most_after > most
+    let moved_anchor = sync_chat_scroll_frame(mut s, mut scene, 4_000_000u64)
+    assert moved_anchor
+    let delta = most_after - most
+    let y_after = scene.scroll_of(sid)
+    assert y_after >= y_before + delta - 1.0
+    assert !s.stick_to_bottom
+    assert !s.smooth_scroll_to_bottom
+}
+
+priv fn make_scroll_test_state(chat_id: i64, start_id: i64, end_id: i64) -> AppState {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: chat_id
+        title: "Scroll Regression"
+        last_message: "latest"
+        unread_count: 0
+        order: 100
+    }))
+    let msgs: Vec<Message> = []
+    for i in start_id..end_id {
+        msgs.push(Message {
+            id: i
+            chat_id
+            sender_name: "Alice"
+            is_outgoing: (i % 2) == 0
+            text: "Message $i with enough body copy to overflow the viewport cleanly."
+            date: 1735400000 + i * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id, messages: move msgs })
+    select_chat(mut s, chat_id)
+    s
+}
+
+test "tiny trackpad scroll-up deltas immediately disengage stick_to_bottom with zero snap-back" {
+    let s = make_scroll_test_state(801, 20, 50)
+    let scene = ui.Scene.open<AppMsg>(2048, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let sid = msg_list_scroll_id(.MacOs, 801)
+    let most = match scene.scroll_range_of(sid) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most > 260.0
+
+    // Initial landing reaches bottom once, then settles with moved == false.
+    assert sync_chat_scroll_frame(mut s, mut scene, 1_000_000u64)
+    assert !s.scroll_needs_initial_bottom
+    assert !sync_chat_scroll_frame(mut s, mut scene, 2_000_000u64)
+
+    // Small 1.5pt trackpad deltas must never snap back toward the bottom.
+    let ts: u64 = 3_000_000u64
+    let expected = most
+    for _step in 0..20 {
+        let _ = scene.eph.scroll_by(sid, -1.5, most, ts)
+        expected = expected - 1.5
+        let moved = sync_chat_scroll_frame(mut s, mut scene, ts + 1_000_000u64)
+        assert !moved
+        assert !s.stick_to_bottom
+        assert !s.smooth_scroll_to_bottom
+        let cur = scene.scroll_of(sid)
+        assert cur >= expected - 0.5 && cur <= expected + 0.5
+        ts += 16_000_000u64
+    }
+    assert scene.scroll_of(sid) < most - 25.0
+}
+
+test "user scroll-up cancels active smooth_scroll_to_bottom glide immediately" {
+    let s = make_scroll_test_state(802, 20, 50)
+    let scene = ui.Scene.open<AppMsg>(2048, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let sid = msg_list_scroll_id(.MacOs, 802)
+    let most = match scene.scroll_range_of(sid) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most > 260.0
+
+    let _ = sync_chat_scroll_frame(mut s, mut scene, 1_000_000u64)
+    // User scrolls well up, then triggers smooth scroll to bottom (like clicking FAB).
+    let _ = scene.eph.scroll_by(sid, -(most - 100.0), most, 2_000_000u64)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, 3_000_000u64)
+    assert !s.stick_to_bottom
+    s.stick_to_bottom = true
+    s.smooth_scroll_to_bottom = true
+
+    // One glide frame moves downward toward most.
+    assert sync_chat_scroll_frame(mut s, mut scene, 4_000_000u64)
+    let mid_y = scene.scroll_of(sid)
+    assert mid_y > 100.0 && mid_y < most - 10.0
+
+    // User scrolls up mid-glide: glide cancels immediately and never snaps back.
+    let _ = scene.eph.scroll_by(sid, -12.0, most, 5_000_000u64)
+    assert !sync_chat_scroll_frame(mut s, mut scene, 6_000_000u64)
+    assert !s.stick_to_bottom
+    assert !s.smooth_scroll_to_bottom
+    let after_y = scene.scroll_of(sid)
+    assert after_y >= mid_y - 12.5 && after_y <= mid_y - 11.5
+
+    // Subsequent frames stay completely settled.
+    assert !sync_chat_scroll_frame(mut s, mut scene, 7_000_000u64)
+    assert scene.scroll_of(sid) == after_y
+}
+
+test "non-prepend height jitter and incoming messages never move a scrolled-up user" {
+    let s = make_scroll_test_state(803, 20, 50)
+    let scene = ui.Scene.open<AppMsg>(2048, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let sid = msg_list_scroll_id(.MacOs, 803)
+    let most = match scene.scroll_range_of(sid) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most > 260.0
+
+    let _ = sync_chat_scroll_frame(mut s, mut scene, 1_000_000u64)
+    let _ = scene.eph.scroll_by(sid, -(most - 320.0), most, 2_000_000u64)
+    assert !sync_chat_scroll_frame(mut s, mut scene, 3_000_000u64)
+    assert !s.stick_to_bottom
+    let pinned_y = scene.scroll_of(sid)
+
+    // Opening composer mode / pinned banner changes scroll range without prepending messages.
+    start_reply(mut s.rich, 49, "Alice", "Replying changes bottom inset")
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !sync_chat_scroll_frame(mut s, mut scene, 4_000_000u64)
+    assert !s.stick_to_bottom
+    assert scene.scroll_of(sid) == pinned_y
+
+    cancel_composer_mode(mut s.rich)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !sync_chat_scroll_frame(mut s, mut scene, 5_000_000u64)
+    assert !s.stick_to_bottom
+    assert scene.scroll_of(sid) == pinned_y
+
+    // Incoming message appended at the bottom must not drag or re-arm stick_to_bottom.
+    apply_event(mut s, TdEvent.NewMessage(Message {
+        id: 50
+        chat_id: 803
+        sender_name: "Alice"
+        is_outgoing: false
+        text: "New incoming message while user is reading older history."
+        date: 1735409000
+    }))
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !sync_chat_scroll_frame(mut s, mut scene, 6_000_000u64)
+    assert !s.stick_to_bottom
+    assert !s.smooth_scroll_to_bottom
+    assert s.pending_prepend_anchor_chat is .None
+    assert scene.scroll_of(sid) == pinned_y
+
+    // Duplicate/newer HistoryLoaded must not arm a prepend anchor or snap to bottom.
+    let dup_msgs: Vec<Message> = [
+        Message {
+            id: 49
+            chat_id: 803
+            sender_name: "Alice"
+            is_outgoing: false
+            text: "Message 49 updated."
+            date: 1735400000 + 49 * 60
+        },
+        Message {
+            id: 51
+            chat_id: 803
+            sender_name: "Alice"
+            is_outgoing: false
+            text: "Newer history message."
+            date: 1735409500
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 803, messages: move dup_msgs })
+    assert s.pending_prepend_anchor_chat is .None
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !sync_chat_scroll_frame(mut s, mut scene, 7_000_000u64)
+    assert !s.stick_to_bottom
+    assert scene.scroll_of(sid) == pinned_y
+}
+
+test "transient scroll shrink never flips stick_to_bottom back on or causes oscillation" {
+    let s = make_scroll_test_state(804, 20, 50)
+    let scene = ui.Scene.open<AppMsg>(2048, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let sid = msg_list_scroll_id(.MacOs, 804)
+    let most = match scene.scroll_range_of(sid) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most > 260.0
+
+    let _ = sync_chat_scroll_frame(mut s, mut scene, 1_000_000u64)
+    let _ = scene.eph.scroll_by(sid, -(most - 120.0), most, 2_000_000u64)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, 3_000_000u64)
+    assert !s.stick_to_bottom
+    let pos_before = scene.scroll_of(sid)
+
+    // Opening in-chat search with a query that has 0 results shrinks content height to 0 (most == 0).
+    toggle_chat_search(mut s.rich)
+    set_chat_search_query(mut s.rich, "zzzz_no_match")
+    set_chat_search_results(mut s.rich, [])
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, 4_000_000u64)
+    assert !s.stick_to_bottom
+    assert !s.smooth_scroll_to_bottom
+
+    // Closing search restores full message list; must NOT snap to bottom.
+    toggle_chat_search(mut s.rich)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let moved_after = sync_chat_scroll_frame(mut s, mut scene, 5_000_000u64)
+    assert !moved_after
+    assert !s.stick_to_bottom
+    assert scene.scroll_of(sid) < most - 40.0
+    assert scene.scroll_of(sid) <= pos_before + 0.5
+}
+
+test "frame 1 after SelectChat and switching chats lands immediately at bottom before paint" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 901
+        title: "Instant Chat A"
+        last_message: "latest A"
+        unread_count: 0
+        order: 200
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 902
+        title: "Instant Chat B"
+        last_message: "latest B"
+        unread_count: 0
+        order: 100
+    }))
+    let msgs_a: Vec<Message> = []
+    for i in 1..35 {
+        let id = i.to_i64()
+        msgs_a.push(Message {
+            id
+            chat_id: 901
+            sender_name: "Alice"
+            is_outgoing: (i % 2) == 0
+            text: "Instant open chat A message $i with enough text to overflow cleanly."
+            date: 1735400000 + id * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 901, messages: move msgs_a })
+    let msgs_b: Vec<Message> = []
+    for i in 1..30 {
+        let id = 100 + i.to_i64()
+        msgs_b.push(Message {
+            id
+            chat_id: 902
+            sender_name: "Bob"
+            is_outgoing: (i % 3) == 0
+            text: "Instant open chat B message $i with enough text to overflow cleanly."
+            date: 1735410000 + id * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 902, messages: move msgs_b })
+
+    let scene = ui.Scene.open<AppMsg>(2048, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let now_ns = 1_000_000u64
+
+    // Opening Chat A: Frame 1 MUST already be at most_a without calling sync_chat_scroll_frame first.
+    select_chat(mut s, 901)
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let id_a = msg_list_scroll_id(.MacOs, 901)
+    let most_a = match scene.scroll_range_of(id_a) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most_a > 200.0
+    assert scene.scroll_of(id_a) == most_a
+    assert scene.eph.scroll_at(id_a, now_ns).x == most_a
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    assert !s.scroll_needs_initial_bottom
+
+    // User scrolls well up in Chat A.
+    let _ = scene.eph.scroll_by(id_a, -(most_a - 120.0), most_a, now_ns + 1_000_000u64)
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns + 2_000_000u64)
+    assert !s.stick_to_bottom
+
+    // Switching to Chat B: Frame 1 MUST already be at most_b.
+    select_chat(mut s, 902)
+    scene.invalidate()
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns + 3_000_000u64)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let id_b = msg_list_scroll_id(.MacOs, 902)
+    let most_b = match scene.scroll_range_of(id_b) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most_b > 200.0
+    assert scene.scroll_of(id_b) == most_b
+    assert scene.eph.scroll_at(id_b, now_ns + 3_000_000u64).x == most_b
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns + 3_000_000u64)
+
+    // Switching back to Chat A (even though A had an old scrolled-up offset): Frame 1 MUST be at most_a.
+    select_chat(mut s, 901)
+    scene.invalidate()
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns + 4_000_000u64)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert scene.scroll_of(id_a) == most_a
+    assert scene.eph.scroll_at(id_a, now_ns + 4_000_000u64).x == most_a
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns + 4_000_000u64)
+}
+
+test "frame 1 when history arrives for uncached chat or while at bottom lands at bottom immediately" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 950
+        title: "Uncached Chat"
+        last_message: "hi"
+        unread_count: 0
+        order: 100
+    }))
+
+    let scene = ui.Scene.open<AppMsg>(2048, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let now_ns = 1_000_000u64
+    let id = msg_list_scroll_id(.MacOs, 950)
+
+    // Open chat with zero cached messages first.
+    select_chat(mut s, 950)
+    assert !seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    assert s.scroll_needs_initial_bottom
+
+    // First batch (HistoryLocalLoaded) arrives: Frame 1 with messages MUST already be at most1.
+    let batch1: Vec<Message> = []
+    for i in 20..45 {
+        let mid = i.to_i64()
+        batch1.push(Message {
+            id: mid
+            chat_id: 950
+            sender_name: "Alice"
+            is_outgoing: false
+            text: "Local history message $mid overflowing the viewport."
+            date: 1735400000 + mid * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLocalLoaded { chat_id: 950, messages: move batch1 })
+    scene.invalidate()
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns + 1_000_000u64)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let most1 = match scene.scroll_range_of(id) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most1 > 200.0
+    assert scene.scroll_of(id) == most1
+    assert scene.eph.scroll_at(id, now_ns + 1_000_000u64).x == most1
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns + 1_000_000u64)
+    assert !s.scroll_needs_initial_bottom
+    assert s.stick_to_bottom
+
+    // Additional history arrives while still at bottom: Frame 1 lands at new most2 immediately.
+    let batch2: Vec<Message> = []
+    for i in 45..60 {
+        let mid = i.to_i64()
+        batch2.push(Message {
+            id: mid
+            chat_id: 950
+            sender_name: "Alice"
+            is_outgoing: true
+            text: "Remote history message $mid expanding at the bottom."
+            date: 1735400000 + mid * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 950, messages: move batch2 })
+    assert s.snap_bottom_before_paint
+    scene.invalidate()
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns + 2_000_000u64)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let most2 = match scene.scroll_range_of(id) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most2 > most1
+    assert scene.scroll_of(id) == most2
+    assert scene.eph.scroll_at(id, now_ns + 2_000_000u64).x == most2
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns + 2_000_000u64)
+
+    // Tiny scroll-up right before HistoryLoaded must disengage stick_to_bottom and refuse to snap.
+    let _ = scene.eph.scroll_by(id, -1.5, most2, now_ns + 3_000_000u64)
+    let expected_up = most2 - 1.5
+    let batch3: Vec<Message> = [
+        Message {
+            id: 60
+            chat_id: 950
+            sender_name: "Alice"
+            is_outgoing: false
+            text: "Late history message while user just scrolled up 1.5pt."
+            date: 1735409000
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 950, messages: move batch3 })
+    assert !seed_chat_bottom_before_draw(mut s, mut scene, now_ns + 3_500_000u64)
+    assert !s.stick_to_bottom
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let cur_after = scene.scroll_of(id)
+    assert cur_after >= expected_up - 0.5 && cur_after <= expected_up + 0.5
+}
+
+test "virtualized chat window preserves exact total height and bounds rendered rows for 600 chats" {
+    let total: u64 = 600u64
+    let stride = TAHOE_CHAT_ROW_STRIDE
+    let expected_total = total.to_f32() * stride
+
+    let w_top = visible_chat_window(total, 0.0, 600.0, stride, 12u64, 16u64)
+    assert w_top.start_idx == 0u64
+    assert w_top.end_idx < 35u64
+    assert w_top.top_h == 0.0
+    let sum_top = w_top.top_h + (w_top.end_idx - w_top.start_idx).to_f32() * stride + w_top.bot_h
+    assert (sum_top - expected_total).abs() < 0.01
+
+    let w_mid = visible_chat_window(total, 200.0 * stride, 600.0, stride, 12u64, 16u64)
+    assert w_mid.start_idx == 188u64
+    assert w_mid.end_idx - w_mid.start_idx <= 40u64
+    let sum_mid = w_mid.top_h + (w_mid.end_idx - w_mid.start_idx).to_f32() * stride + w_mid.bot_h
+    assert (sum_mid - expected_total).abs() < 0.01
+
+    let w_bot = visible_chat_window(total, 595.0 * stride, 600.0, stride, 12u64, 16u64)
+    assert w_bot.end_idx == total
+    assert w_bot.bot_h == 0.0
+    assert w_bot.end_idx - w_bot.start_idx <= 30u64
+    let sum_bot = w_bot.top_h + (w_bot.end_idx - w_bot.start_idx).to_f32() * stride + w_bot.bot_h
+    assert (sum_bot - expected_total).abs() < 0.01
+}
+
+test "600-chat sidebar virtualizes rows, preserves overscan hysteresis, and renders fast" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    set_chat_sort_deferred(mut s, true)
+    for i in 1..601 {
+        let id = i.to_i64()
+        apply_event(mut s, TdEvent.ChatLoaded(Chat {
+            id
+            title: "Contact $id"
+            last_message: "Preview message number $id"
+            unread_count: if (i % 5) == 0 { 2 } else { 0 }
+            order: (601 - i).to_i64()
+            last_date: 1735400000 + id * 10
+        }))
+    }
+    flush_chat_sort(mut s)
+    select_chat(mut s, 1)
+
+    let scene = ui.Scene.open<AppMsg>(4096, 1120.0, 720.0)
+    let win = ui.Window.headless(.Dark)
+    let t0 = std.perf.now_ns()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let first_ns = std.perf.now_ns() - t0
+    assert first_ns < 50_000_000u64
+
+    let list_id = chat_list_scroll_id(.MacOs)
+    let sr = scene.scroll_range_of(list_id)
+    assert sr is .Some(_)
+    let most = match sr {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    // 600 rows * 71pt = 42600pt > viewport, so scroll range is massive and exact.
+    assert most > 41000.0
+
+    // Initial sync records window bounds.
+    let _ = sync_chat_list_scroll_frame(mut s, scene, 1_000_000u64)
+    assert s.chat_list_win_start == 0u64
+    assert s.chat_list_win_end > 0u64 && s.chat_list_win_end < 45u64
+
+    // Tiny scroll inside overscan buffer must NOT trigger rebuild.
+    let _ = scene.eph.scroll_by(list_id, 100.0, most, 2_000_000u64)
+    assert !sync_chat_list_scroll_frame(mut s, scene, 3_000_000u64)
+
+    // Large jump down to row ~300 shifts the window cleanly and rebuilds fast.
+    let _ = scene.eph.scroll_by(list_id, 300.0 * TAHOE_CHAT_ROW_STRIDE, most, 4_000_000u64)
+    assert sync_chat_list_scroll_frame(mut s, scene, 5_000_000u64)
+    assert s.chat_list_win_start > 270u64
+    assert s.chat_list_win_end < 340u64
+
+    let t1 = std.perf.now_ns()
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let second_ns = std.perf.now_ns() - t1
+    assert second_ns < 50_000_000u64
+    // Scrollable total height stays invariant after window shift.
+    let most_after = match scene.scroll_range_of(list_id) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert (most_after - most).abs() < 1.0
+}
+
+test "60-frame sidebar scroll keeps most constant within 0.1pt, monotonic deltas, and latched window" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    set_chat_sort_deferred(mut s, true)
+    for i in 1..601 {
+        let id = i.to_i64()
+        apply_event(mut s, TdEvent.ChatLoaded(Chat {
+            id
+            title: "Sidebar Contact ${id}"
+            last_message: "Latest message preview ${id}"
+            unread_count: if (i % 4) == 0 { 3 } else { 0 }
+            order: (601 - i).to_i64()
+            last_date: 1735449900 - id * 30
+        }))
+    }
+    flush_chat_sort(mut s)
+    select_chat(mut s, 1)
+
+    let scene = ui.Scene.open<AppMsg>(8192, 1280.0, 800.0)
+    let win = ui.Window.headless(.Dark)
+    let now_ns: u64 = 16_666_667u64
+    scene.now_ns = now_ns
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+
+    let list_id = chat_list_scroll_id(.MacOs)
+    let base_most = match scene.scroll_range_of(list_id) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert base_most > 40000.0
+    let _ = sync_chat_list_scroll_frame(mut s, scene, now_ns)
+    let initial_win_start = s.chat_list_win_start
+    let initial_win_end = s.chat_list_win_end
+
+    let prev_y = scene.scroll_of(list_id)
+    let window_shifts: u64 = 0u64
+    for frame in 0..60u64 {
+        now_ns += 16_666_667u64
+        scene.now_ns = now_ns
+        let dy: f32 = 42.5
+        scene.input_with(mut s, ui.Input.Wheel {
+            x: 220.0
+            y: 400.0
+            dx: 0.0
+            dy
+            phase: ui.ScrollPhase.Changed
+            momentum_phase: ui.ScrollPhase.None
+            precise: true
+        }, draw_app) { mut _st, move _m, move c => move c }
+
+        let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+        let cur_y = scene.scroll_of(list_id)
+        let delta = cur_y - prev_y
+        assert (delta - dy).abs() < 0.05
+        prev_y = cur_y
+
+        let cur_most = match scene.scroll_range_of(list_id) {
+            .Some(r) => r.most
+            .None => 0.0
+        }
+        assert (cur_most - base_most).abs() < 0.1
+
+        let shifted = sync_chat_list_scroll_frame(mut s, scene, now_ns)
+        assert is_scroll_active(now_ns, s.last_scroll_activity_ns)
+        if shifted {
+            window_shifts += 1u64
+            scene.invalidate()
+        } else if frame == 3u64 {
+            // Unrelated mid-scroll redraw must keep the latched window invariant.
+            assert s.chat_list_win_start == initial_win_start
+            assert s.chat_list_win_end == initial_win_end
+            let latched = latched_chat_window(
+                600u64,
+                s.chat_list_win_start,
+                s.chat_list_win_end,
+                s.chat_list_scroll_y,
+                s.chat_list_viewport_h,
+                TAHOE_CHAT_ROW_STRIDE,
+                CHAT_LIST_OVERSCAN_ABOVE,
+                CHAT_LIST_OVERSCAN_BELOW,
+            )
+            assert latched.start_idx == initial_win_start
+            assert latched.end_idx == initial_win_end
+            scene.invalidate()
+        }
+    }
+    assert window_shifts >= 2u64
+    // After 150ms settle window, scroll activity clears so deferred image work resumes.
+    assert !is_scroll_active(now_ns + SCROLL_IMAGE_DEFER_NS, s.last_scroll_activity_ns)
+}
+
+test "60-frame message-list scroll has zero snap-back, zero short-chat re-seed, and jump-free prepend" {
+    provide { ui.WindowHost } {
+        if ui.host_capabilities().is_empty() { return }
+        let s = new_app_state()
+        s.platform = .MacOs
+        s.dark_mode = true
+        apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+        apply_event(mut s, TdEvent.ChatLoaded(Chat {
+            id: 901
+            title: "Long Chat"
+            last_message: "msg 60"
+            unread_count: 0
+            order: 200
+        }))
+        apply_event(mut s, TdEvent.ChatLoaded(Chat {
+            id: 902
+            title: "Short Chat"
+            last_message: "hello"
+            unread_count: 0
+            order: 100
+        }))
+        let msgs: Vec<Message> = []
+        for i in 1..61 {
+            let mid = (1000 + i).to_i64()
+            msgs.push(Message {
+                id: mid
+                chat_id: 901
+                sender_name: if (i % 2) == 0 { "You" } else { "Long Chat" }
+                is_outgoing: (i % 2) == 0
+                text: "Message #${mid} checking monotonic scroll and jump-free prepend."
+                date: 1735400000 + i.to_i64() * 60
+            })
+        }
+        apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 901, messages: move msgs })
+        // Add an inline photo metadata entry with known dimensions to verify 0.0pt layout shift on load.
+        s.rich.media_by_msg.insert(1055, InlineMedia {
+            file_id: 777
+            kind: "Photo"
+            width: 800
+            height: 600
+        })
+        let short_msgs: Vec<Message> = [
+            Message { id: 2001, chat_id: 902, sender_name: "Short Chat", is_outgoing: false, text: "Hi", date: 1735400000 },
+        ]
+        apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 902, messages: move short_msgs })
+        select_chat(mut s, 901)
+
+        let sh = ui.Window.open(1280.0, 800.0, "MsgScrollTest", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+        defer sh.close()
+        assert sh.is_open()
+        let scene = ui.Scene.open<AppMsg>(8192, 1280.0, 800.0)
+        let now_ns: u64 = 16_666_667u64
+        scene.now_ns = now_ns
+
+        // Initial open seeds bottom and immediately clears scroll_needs_initial_bottom;
+        // subsequent draws while stick_to_bottom remain seeded until user scrolls up.
+        assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+        assert !s.scroll_needs_initial_bottom
+        assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+        let _ = scene.step_host_with(s, mut sh, draw_app)
+        sync_scroll_snapshot_after_draw(mut s, scene)
+        let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+
+        let cid_scroll = msg_list_scroll_id(.MacOs, 901)
+        let start_most = match scene.scroll_range_of(cid_scroll) { .Some(r) => r.most, .None => 0.0 }
+        assert start_most > 1000.0
+        assert (scene.scroll_of(cid_scroll) - start_most).abs() < 1.0
+
+        // Scroll up smoothly for 40 frames, injecting an inline photo upload at frame 10
+        // and prepending 30 older messages at frame 30 with anchor_prepend_before_present.
+        let prev_y = scene.scroll_of(cid_scroll)
+        for frame in 0..40u64 {
+            now_ns += 16_666_667u64
+            scene.now_ns = now_ns
+            if frame == 10u64 {
+                register_uploaded_media(mut s.rich, 777, 42u32)
+                scene.invalidate()
+            }
+            let prepended_now = false
+            let pre_most = match scene.scroll_range_of(cid_scroll) { .Some(r) => r.most, .None => 0.0 }
+            if frame == 30u64 {
+                let older: Vec<Message> = []
+                for k in 1..31 {
+                    let mid = (500 + k).to_i64()
+                    older.push(Message {
+                        id: mid
+                        chat_id: 901
+                        sender_name: "Long Chat"
+                        is_outgoing: false
+                        text: "Prepended older message #${mid} anchored before present."
+                        date: 1735390000 + k.to_i64() * 60
+                    })
+                }
+                apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 901, messages: move older })
+                scene.invalidate()
+                let anchor_res = anchor_scrolled_up_before_present(mut s, mut scene, mut sh, now_ns)
+                assert anchor_res.handled && anchor_res.shifted
+                prepended_now = true
+            }
+            let dy: f32 = -45.0
+            scene.input_with(mut s, ui.Input.Wheel {
+                x: 760.0
+                y: 400.0
+                dx: 0.0
+                dy
+                phase: ui.ScrollPhase.Changed
+                momentum_phase: ui.ScrollPhase.None
+                precise: true
+            }, draw_app) { mut _st, move _m, move c => move c }
+
+            let _ = scene.step_host_with(s, mut sh, draw_app)
+            let moved = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+            assert !moved
+            assert !s.stick_to_bottom
+            let cur_y = scene.scroll_of(cid_scroll)
+            let cur_most = match scene.scroll_range_of(cid_scroll) { .Some(r) => r.most, .None => 0.0 }
+            if frame == 10u64 {
+                // Inline photo transition from placeholder -> loaded texture must not shift most.
+                assert (cur_most - pre_most).abs() < 0.1
+            }
+            if prepended_now {
+                let added_h = cur_most - pre_most
+                assert added_h > 500.0
+                // Visual reading offset advanced by exact dy (scroll_y increased by added_h + dy).
+                assert ((cur_y - prev_y) - (added_h + dy)).abs() < 0.5
+            } else {
+                assert ((cur_y - prev_y) - dy).abs() < 0.05
+            }
+            prev_y = cur_y
+        }
+
+        // Scroll back down smoothly for 20 frames.
+        for _ in 0..20u64 {
+            now_ns += 16_666_667u64
+            scene.now_ns = now_ns
+            let dy: f32 = 30.0
+            scene.input_with(mut s, ui.Input.Wheel {
+                x: 760.0
+                y: 400.0
+                dx: 0.0
+                dy
+                phase: ui.ScrollPhase.Changed
+                momentum_phase: ui.ScrollPhase.None
+                precise: true
+            }, draw_app) { mut _st, move _m, move c => move c }
+            let _ = scene.step_host_with(s, mut sh, draw_app)
+            let moved = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+            assert !moved
+            let cur_y = scene.scroll_of(cid_scroll)
+            assert ((cur_y - prev_y) - dy).abs() < 0.05
+            prev_y = cur_y
+        }
+
+        // Switch to short chat (most == 0.0): seed_chat_bottom_before_draw clears initial flag,
+        // keeps bottom-lock active across redraws, and fit_scrolls clamps cleanly to 0.0.
+        select_chat(mut s, 902)
+        now_ns += 16_666_667u64
+        scene.now_ns = now_ns
+        assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+        assert !s.scroll_needs_initial_bottom
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_app)
+        sync_scroll_snapshot_after_draw(mut s, scene)
+        let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+        assert !s.scroll_needs_initial_bottom
+        assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+        scene.invalidate()
+        let _ = scene.step_host_with(s, mut sh, draw_app)
+        let short_scroll = msg_list_scroll_id(.MacOs, 902)
+        assert scene.scroll_of(short_scroll) == 0.0
+    }
+}
+
+priv fn make_reply_jump_state(platform: PlatformStyle, reduced_motion: bool) -> AppState {
+    let s = new_app_state()
+    s.platform = platform
+    s.dark_mode = true
+    s.reduced_motion = reduced_motion
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 808
+        title: "Reply Jump Test"
+        last_message: "Sticker reply"
+        unread_count: 0
+        order: 100
+    }))
+    select_chat(mut s, 808)
+    let msgs: Vec<Message> = []
+    for i in 1..41 {
+        let id = i.to_i64()
+        let txt = if id == 5 {
+            "Original message target #5 to scroll back to cleanly."
+        } else {
+            "Conversation message number $id with enough height to scroll."
+        }
+        msgs.push(Message {
+            id
+            chat_id: 808
+            sender_name: if (i % 2) == 0 { "Bob" } else { "Alice" }
+            is_outgoing: (i % 2) == 0
+            text: txt
+            date: 1735400000 + id * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 808, messages: move msgs })
+    set_message_reply_target(mut s.rich, 39, 5)
+    set_message_reply_target(mut s.rich, 40, 5)
+    register_message_media(mut s.rich, 40, InlineMedia {
+        kind: "sticker"
+        width: 512
+        height: 512
+    })
+    s
+}
+
+test "reply quote jump animates smoothly to centered target, cancels on manual scroll, and snaps in reduced motion" {
+    let s = make_reply_jump_state(.MacOs, false)
+    let scene = ui.Scene.open<AppMsg>(2048, 1120.0, 720.0)
+    let win = ui.Window.headless(.Dark)
+    let now_ns = 1_000_000_000u64
+
+    // Land chat at bottom.
+    let _ = seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    let scroll_id = msg_list_scroll_id(.MacOs, 808)
+    let most = match scene.scroll_range_of(scroll_id) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    assert most > 500.0
+    assert (scene.scroll_of(scroll_id) - most).abs() < 1.0
+
+    // Both regular bubble reply quote and bubbleless sticker reply pill are interactive controls.
+    let bubble_quote_id = scroll_id.child("mb_wrap_39").child("tahoe_msg_39").child("bubble").child("reply_quote")
+    let sticker_quote_id = scroll_id.child("mb_wrap_40").child("tahoe_msg_40").child("sticker_col").child("sticker_reply")
+    assert scene.control(bubble_quote_id) is .Some(_)
+    assert scene.control(sticker_quote_id) is .Some(_)
+
+    // Compute exact expected centered scroll Y from Blood's laid-out rects.
+    let msg5_id = scroll_id.child("mb_wrap_5")
+    let sr_rect = match scene.rect_of(scroll_id) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    let mr_rect = match scene.rect_of(msg5_id) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    let start_scroll = scene.eph.scroll_at(scroll_id, now_ns).x
+    let raw_expected = start_scroll + (mr_rect.y - sr_rect.y) - (sr_rect.h - mr_rect.h) * 0.5
+    let expected_y = if raw_expected < 0.0 { 0.0 } else if raw_expected > most { most } else { raw_expected }
+    assert expected_y < most - 100.0
+
+    // Trigger JumpToMessage(5) and verify multi-frame smooth glide.
+    assert !request_jump_to_message(mut s, 5)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    assert s.scroll_anim_active
+    assert s.highlighted_msg_id == .Some(5)
+
+    // Mid-animation (~160ms in) must be strictly between expected_y and start_scroll.
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns + 160_000_000u64)
+    let mid_scroll = scene.scroll_of(scroll_id)
+    assert mid_scroll > expected_y + 1.0 && mid_scroll < start_scroll - 1.0
+
+    // After full duration (360ms), animation completes centered on target message.
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns + 360_000_000u64)
+    let final_scroll = scene.scroll_of(scroll_id)
+    assert !s.scroll_anim_active
+    assert (final_scroll - expected_y).abs() <= 0.5
+
+    // Highlight clears once duration elapses.
+    assert !clear_expired_highlight(mut s, now_ns + JUMP_HIGHLIGHT_DURATION_NS - 1u64)
+    assert clear_expired_highlight(mut s, now_ns + JUMP_HIGHLIGHT_DURATION_NS)
+    assert s.highlighted_msg_id is .None
+
+    // Manual scroll mid-animation cancels immediately.
+    assert !request_jump_to_message(mut s, 38)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns + 2_000_000_000u64)
+    assert s.scroll_anim_active
+    let _ = scene.eph.scroll_by(scroll_id, -45.0, most, now_ns + 2_016_000_000u64)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns + 2_016_000_000u64)
+    assert !s.scroll_anim_active
+
+    // Reduced motion snaps straight to target in one frame.
+    let rm = make_reply_jump_state(.MacOs, true)
+    let rm_scene = ui.Scene.open<AppMsg>(2048, 1120.0, 720.0)
+    let _ = seed_chat_bottom_before_draw(mut rm, mut rm_scene, now_ns)
+    let _ = rm_scene.step_outline_with(rm, mut win, ui.OutlineText {}, draw_app)
+    let _ = sync_chat_scroll_frame(mut rm, mut rm_scene, now_ns)
+    let rm_scroll_id = msg_list_scroll_id(.MacOs, 808)
+    assert !request_jump_to_message(mut rm, 5)
+    let _ = sync_chat_scroll_frame(mut rm, mut rm_scene, now_ns)
+    assert !rm.scroll_anim_active
+    assert rm.highlighted_msg_id == .Some(5)
+    assert (rm_scene.scroll_of(rm_scroll_id) - expected_y).abs() <= 0.5
+}
+
+test "non-macOS reply quote and sticker reply pill are interactive jump targets" {
+    let s = make_reply_jump_state(.Linux, false)
+    let scene = ui.Scene.open<AppMsg>(2048, 1120.0, 720.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = seed_chat_bottom_before_draw(mut s, mut scene, 1_000_000_000u64)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+
+    let scroll_id = msg_list_scroll_id(.Linux, 808)
+    let bubble_quote_id = scroll_id.child("mb_wrap_39").child("msg_39").child("bubble").child("reply_q")
+    let sticker_quote_id = scroll_id.child("mb_wrap_40").child("msg_40").child("sticker_col").child("sticker_reply")
+    assert scene.control(bubble_quote_id) is .Some(_)
+    assert scene.control(sticker_quote_id) is .Some(_)
+}
+
+test "new chat open with 5 async waves at bottom has zero 1-frame jump on every frame" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 960
+        title: "Async Waves Group"
+        last_message: "Latest message"
+        unread_count: 0
+        order: 500
+        chat_kind: ChatKind.Supergroup
+        group_id: 9600
+    }))
+    select_chat(mut s, 960)
+
+    let scene = ui.Scene.open<AppMsg>(4096, 1120.0, 720.0)
+    let win = ui.Window.headless(.Dark)
+    let sid = msg_list_scroll_id(.MacOs, 960)
+    let now_ns: u64 = 16_000_000u64
+
+    // Wave 1: initial 1-message warmup (most == 0.0).
+    let wave1: Vec<Message> = [
+        Message {
+            id: 50
+            chat_id: 960
+            sender_name: "U1"
+            sender_user_id: 1001
+            is_outgoing: false
+            text: "Latest warmup message at the bottom."
+            date: 1735505000
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 960, messages: move wave1 })
+    scene.now_ns = now_ns
+    scene.invalidate()
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    let most1 = match scene.scroll_range_of(sid) { .Some(r) => r.most, .None => -1.0 }
+    assert most1 == 0.0
+    assert (most1 - scene.scroll_of(sid)).abs() <= 0.5
+    assert (most1 - scene.eph.scroll_at(sid, now_ns).x).abs() <= 0.5
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns)
+
+    // Wave 2: 20 older messages arrive (HistoryLoaded).
+    now_ns += 16_000_000u64
+    let wave2: Vec<Message> = []
+    for i in 30..50 {
+        let mid = i.to_i64()
+        wave2.push(Message {
+            id: mid
+            chat_id: 960
+            sender_name: "U1"
+            sender_user_id: 1001
+            is_outgoing: (i % 3) == 0
+            text: "Wave 2 older message #${mid} with enough text to wrap cleanly in the chat pane."
+            date: 1735500000 + mid * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 960, messages: move wave2 })
+    scene.now_ns = now_ns
+    scene.invalidate()
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    let most2 = match scene.scroll_range_of(sid) { .Some(r) => r.most, .None => 0.0 }
+    assert most2 > 200.0
+    assert (most2 - scene.scroll_of(sid)).abs() <= 0.5
+    assert (most2 - scene.eph.scroll_at(sid, now_ns).x).abs() <= 0.5
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    let bot2 = match (scene.rect_of(sid), scene.rect_of(sid.child("mb_wrap_50"))) {
+        (.Some(vp), .Some(mr)) => vp.y + vp.h - (mr.y + mr.h)
+        _ => -999.0
+    }
+    assert bot2 >= 0.0 && bot2 <= 80.0
+
+    // Wave 3: 20 more older messages arrive (HistoryLoaded).
+    now_ns += 16_000_000u64
+    let wave3: Vec<Message> = []
+    for i in 10..30 {
+        let mid = i.to_i64()
+        wave3.push(Message {
+            id: mid
+            chat_id: 960
+            sender_name: "U2"
+            sender_user_id: 1002
+            is_outgoing: false
+            text: "Wave 3 even older message #${mid} loaded asynchronously."
+            date: 1735500000 + mid * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 960, messages: move wave3 })
+    scene.now_ns = now_ns
+    scene.invalidate()
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    let most3 = match scene.scroll_range_of(sid) { .Some(r) => r.most, .None => 0.0 }
+    assert most3 > most2 + 200.0
+    assert (most3 - scene.scroll_of(sid)).abs() <= 0.5
+    assert (most3 - scene.eph.scroll_at(sid, now_ns).x).abs() <= 0.5
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns)
+
+    // Wave 4: PinnedMessageLoaded (adds 48pt banner!) + ChatAdminsLoaded + UserLoaded (changes sender names).
+    // Note: snap_bottom_before_paint is FALSE here — unconditional bottom-lock must still prevent a 1-frame jump!
+    now_ns += 16_000_000u64
+    assert !s.snap_bottom_before_paint
+    apply_rich_event(mut s, RichTdEvent.PinnedMessageLoaded {
+        chat_id: 960
+        message_id: 15
+        text: "Important pinned announcement banner that shrinks the viewport height"
+    })
+    let admin_titles: Vec<UserAdminTitle> = [
+        UserAdminTitle { user_id: 1001, title: "Lead Maintainer" },
+    ]
+    apply_rich_event(mut s, RichTdEvent.ChatAdminsLoaded {
+        chat_id: 960
+        titles: move admin_titles
+        member_count: 42
+    })
+    apply_event(mut s, TdEvent.UserLoaded { id: 1001, display_name: "Alexandria Montgomery-Fitzwilliam" })
+    apply_event(mut s, TdEvent.UserLoaded { id: 1002, display_name: "Bartholomew Kensington III" })
+    scene.now_ns = now_ns
+    scene.invalidate()
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    let most4 = match scene.scroll_range_of(sid) { .Some(r) => r.most, .None => 0.0 }
+    assert most4 > most3
+    assert (most4 - scene.scroll_of(sid)).abs() <= 0.5
+    assert (most4 - scene.eph.scroll_at(sid, now_ns).x).abs() <= 0.5
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns)
+
+    // Wave 5: inline photo metadata + decoded upload arrives (FileUpdated + register_uploaded_media).
+    now_ns += 16_000_000u64
+    register_message_media(mut s.rich, 49, InlineMedia {
+        file_id: 9901
+        kind: "Photo"
+        width: 800
+        height: 600
+    })
+    apply_event(mut s, TdEvent.FileUpdated {
+        file_id: 9901
+        local_path: "/tmp/wave5_photo.jpg"
+        downloaded: true
+    })
+    register_uploaded_media(mut s.rich, 9901, 77u32)
+    scene.now_ns = now_ns
+    scene.invalidate()
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    let most5 = match scene.scroll_range_of(sid) { .Some(r) => r.most, .None => 0.0 }
+    assert most5 > most4
+    assert (most5 - scene.scroll_of(sid)).abs() <= 0.5
+    assert (most5 - scene.eph.scroll_at(sid, now_ns).x).abs() <= 0.5
+    assert !sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    let bot5 = match (scene.rect_of(sid), scene.rect_of(sid.child("mb_wrap_50"))) {
+        (.Some(vp), .Some(mr)) => vp.y + vp.h - (mr.y + mr.h)
+        _ => -999.0
+    }
+    assert (bot5 - bot2).abs() <= 1.0
+}
+
+test "scrolled-up user mid-load stays pixel-anchored across older pages, pinned banner, and sender names" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 961
+        title: "Anchored Group"
+        last_message: "msg 60"
+        unread_count: 0
+        order: 500
+        chat_kind: ChatKind.Supergroup
+        group_id: 9610
+    }))
+    let initial: Vec<Message> = []
+    for i in 41..61 {
+        let mid = i.to_i64()
+        initial.push(Message {
+            id: mid
+            chat_id: 961
+            sender_name: "U1"
+            sender_user_id: 2001
+            is_outgoing: (i % 2) == 0
+            text: "Initial message #${mid} in the active chat before user scrolls up."
+            date: 1735510000 + mid * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 961, messages: move initial })
+    select_chat(mut s, 961)
+
+    let scene = ui.Scene.open<AppMsg>(4096, 1120.0, 720.0)
+    let win = ui.Window.headless(.Dark)
+    let sid = msg_list_scroll_id(.MacOs, 961)
+    let now_ns: u64 = 16_000_000u64
+
+    // Frame 1 lands at bottom.
+    scene.now_ns = now_ns
+    assert seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    let most0 = match scene.scroll_range_of(sid) { .Some(r) => r.most, .None => 0.0 }
+    assert most0 > 200.0
+
+    // User scrolls up to read older messages -> disengages stick_to_bottom.
+    now_ns += 16_000_000u64
+    scene.now_ns = now_ns
+    let _ = scene.eph.scroll_by(sid, -(most0 * 0.6), most0, now_ns)
+    scene.scroll_moved = true
+    scene.pending = scene.pending.join(ui.engine.FrameKind.Paint)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    assert !s.stick_to_bottom
+
+    // Wave 1: 15 older messages arrive while scrolled up.
+    now_ns += 16_000_000u64
+    scene.now_ns = now_ns
+    let anchor1 = capture_chat_scroll_anchor(mut s, scene, now_ns)
+    assert anchor1.valid && anchor1.msg_id > 0
+    let rel_before_1 = match (scene.rect_of(sid), scene.rect_of(sid.child("mb_wrap_${anchor1.msg_id}"))) {
+        (.Some(vp), .Some(mr)) => mr.y - vp.y
+        _ => -9999.0
+    }
+    let older1: Vec<Message> = []
+    for i in 26..41 {
+        let mid = i.to_i64()
+        older1.push(Message {
+            id: mid
+            chat_id: 961
+            sender_name: "U2"
+            sender_user_id: 2002
+            is_outgoing: false
+            text: "Wave 1 older message #${mid} prepended above the scrolled-up viewport."
+            date: 1735510000 + mid * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 961, messages: move older1 })
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let res1 = apply_chat_scroll_anchor_after_layout(mut s, mut scene, anchor1, now_ns)
+    assert res1.handled && res1.shifted
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let rel_after_1 = match (scene.rect_of(sid), scene.rect_of(sid.child("mb_wrap_${anchor1.msg_id}"))) {
+        (.Some(vp), .Some(mr)) => mr.y - vp.y
+        _ => -9999.0
+    }
+    assert (rel_after_1 - rel_before_1).abs() <= 1.0
+    assert !s.stick_to_bottom
+
+    // Wave 2: PinnedMessageLoaded (48pt banner!) + UserLoaded + 10 more older messages arrive simultaneously.
+    now_ns += 16_000_000u64
+    scene.now_ns = now_ns
+    let anchor2 = capture_chat_scroll_anchor(mut s, scene, now_ns)
+    assert anchor2.valid && anchor2.msg_id > 0
+    let rel_before_2 = match (scene.rect_of(sid), scene.rect_of(sid.child("mb_wrap_${anchor2.msg_id}"))) {
+        (.Some(vp), .Some(mr)) => mr.y - vp.y
+        _ => -9999.0
+    }
+    apply_rich_event(mut s, RichTdEvent.PinnedMessageLoaded {
+        chat_id: 961
+        message_id: 30
+        text: "Pinned banner loaded while user is reading older history"
+    })
+    apply_event(mut s, TdEvent.UserLoaded { id: 2001, display_name: "Professor Maximillian Vance-Sterling" })
+    apply_event(mut s, TdEvent.UserLoaded { id: 2002, display_name: "Dr. Genevieve Hawthorne-Sinclair" })
+    let older2: Vec<Message> = []
+    for i in 16..26 {
+        let mid = i.to_i64()
+        older2.push(Message {
+            id: mid
+            chat_id: 961
+            sender_name: "U2"
+            sender_user_id: 2002
+            is_outgoing: false
+            text: "Wave 2 older message #${mid} arriving alongside pinned banner and user names."
+            date: 1735510000 + mid * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 961, messages: move older2 })
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let res2 = apply_chat_scroll_anchor_after_layout(mut s, mut scene, anchor2, now_ns)
+    assert res2.handled && res2.shifted
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let rel_after_2 = match (scene.rect_of(sid), scene.rect_of(sid.child("mb_wrap_${anchor2.msg_id}"))) {
+        (.Some(vp), .Some(mr)) => mr.y - vp.y
+        _ => -9999.0
+    }
+    assert (rel_after_2 - rel_before_2).abs() <= 1.0
+    assert !s.stick_to_bottom
+
+    // Wave 3: Inline photo expands an older message ABOVE the viewport while scrolled up.
+    now_ns += 16_000_000u64
+    scene.now_ns = now_ns
+    let anchor3 = capture_chat_scroll_anchor(mut s, scene, now_ns)
+    assert anchor3.valid && anchor3.msg_id > 0
+    let rel_before_3 = match (scene.rect_of(sid), scene.rect_of(sid.child("mb_wrap_${anchor3.msg_id}"))) {
+        (.Some(vp), .Some(mr)) => mr.y - vp.y
+        _ => -9999.0
+    }
+    register_message_media(mut s.rich, 20, InlineMedia {
+        file_id: 9902
+        kind: "Photo"
+        width: 800
+        height: 600
+    })
+    register_uploaded_media(mut s.rich, 9902, 78u32)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let res3 = apply_chat_scroll_anchor_after_layout(mut s, mut scene, anchor3, now_ns)
+    assert res3.handled && res3.shifted
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let rel_after_3 = match (scene.rect_of(sid), scene.rect_of(sid.child("mb_wrap_${anchor3.msg_id}"))) {
+        (.Some(vp), .Some(mr)) => mr.y - vp.y
+        _ => -9999.0
+    }
+    assert (rel_after_3 - rel_before_3).abs() <= 1.0
+    assert !s.stick_to_bottom
 }

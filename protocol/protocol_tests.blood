@@ -341,3 +341,189 @@ test "format_smart_chat_time handles today, weekday, and MM/DD/YY" {
     // Invalid timestamp
     assert format_smart_chat_time(0, now_ts) == ""
 }
+
+test "caching request builders and local-first history parsing" {
+    let local_req = req_get_chat_history_mode(42, 0, 50, true)
+    assert local_req.contains("\"@extra\":\"hist_local:42\"")
+    assert local_req.contains("\"only_local\":true")
+
+    let remote_req = req_get_chat_history_mode(42, 10, 50, false)
+    assert remote_req.contains("\"@extra\":\"hist:42\"")
+    assert remote_req.contains("\"only_local\":false")
+
+    let opt_on = req_set_option_bool("use_storage_optimizer", true)
+    assert opt_on == "{\"@type\":\"setOption\",\"name\":\"use_storage_optimizer\",\"value\":{\"@type\":\"optionValueBoolean\",\"value\":true}}"
+
+    let opt_off = req_set_option_bool("use_storage_optimizer", false)
+    assert opt_off.contains("\"value\":false")
+
+    let gc = req_optimize_storage(104857600, 604800, 5000, 3600)
+    assert gc.contains("\"@type\":\"optimizeStorage\"")
+    assert gc.contains("\"size\":104857600")
+    assert gc.contains("\"ttl\":604800")
+
+    let local_empty = "{\"@type\":\"messages\",\"@extra\":\"hist_local:555\",\"messages\":[]}"
+    match parse_td_event(local_empty) {
+        TdEvent.HistoryLocalLoaded { chat_id, messages } => {
+            assert chat_id == 555
+            assert messages.is_empty()
+        }
+        _ => assert false
+    }
+
+    let local_nonempty = "{\"@type\":\"messages\",\"@extra\":\"hist_local:42\",\"messages\":[{\"id\":7,\"chat_id\":42,\"is_outgoing\":false,\"date\":100,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"cached\"}}}]}"
+    match parse_td_event(local_nonempty) {
+        TdEvent.HistoryLocalLoaded { chat_id, messages } => {
+            assert chat_id == 42
+            assert messages.len() == 1
+            assert messages[0].text == "cached"
+        }
+        _ => assert false
+    }
+}
+
+test "parse_td_event maps loadChats ok responses to ChatsBatchLoaded" {
+    assert parse_td_event("{\"@type\":\"ok\",\"@extra\":\"load_chats\"}") is TdEvent.ChatsBatchLoaded { archived: false }
+    assert parse_td_event("{\"@type\":\"ok\",\"@extra\":\"load_archived\"}") is TdEvent.ChatsBatchLoaded { archived: true }
+    assert parse_td_event("{\"@type\":\"ok\",\"@extra\":\"other\"}") is TdEvent.Ignored
+    assert parse_td_event("{\"@type\":\"ok\"}") is TdEvent.Ignored
+}
+
+test "parse_td_event parses updateChatLastMessage metadata and null clear" {
+    let incoming_json = "{\"@type\":\"updateChatLastMessage\",\"chat_id\":101,\"last_message\":{\"id\":555,\"is_outgoing\":false,\"date\":1700003333,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":88},\"sending_state\":{\"@type\":\"messageSendingStatePending\"},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"reply\"}}},\"positions\":[{\"list\":{\"@type\":\"chatListMain\"},\"order\":\"700\"}]}"
+    match parse_td_event(incoming_json) {
+        TdEvent.ChatUpdated {
+            chat_id,
+            last_message,
+            order,
+            last_date,
+            last_message_id,
+            last_message_is_outgoing,
+            last_message_sender_id,
+            last_message_sending_state,
+            ..
+        } => {
+            assert chat_id == 101
+            assert last_message == .Some("reply")
+            assert order == .Some(700)
+            assert last_date == .Some(1700003333)
+            assert last_message_id == .Some(555)
+            assert last_message_is_outgoing == .Some(false)
+            assert last_message_sender_id == .Some(88)
+            assert last_message_sending_state == .Some(SendingState.Pending)
+        }
+        _ => assert false
+    }
+
+    let cleared_json = "{\"@type\":\"updateChatLastMessage\",\"chat_id\":101,\"last_message\":null,\"positions\":[{\"list\":{\"@type\":\"chatListMain\"},\"order\":\"0\"}]}"
+    match parse_td_event(cleared_json) {
+        TdEvent.ChatUpdated {
+            chat_id,
+            last_message,
+            order,
+            last_date,
+            last_message_id,
+            last_message_is_outgoing,
+            last_message_sender_id,
+            last_message_sending_state,
+            ..
+        } => {
+            assert chat_id == 101
+            assert last_message == .Some("")
+            assert order == .Some(0)
+            assert last_date == .Some(0)
+            assert last_message_id == .Some(0)
+            assert last_message_is_outgoing == .Some(false)
+            assert last_message_sender_id == .Some(0)
+            assert last_message_sending_state == .Some(SendingState.Sent)
+        }
+        _ => assert false
+    }
+}
+
+test "parse_td_event parses sending_state, send succeeded/failed, getMe, and my_id" {
+    let pending_json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":1048577,\"chat_id\":42,\"is_outgoing\":true,\"date\":1700001000,\"sending_state\":{\"@type\":\"messageSendingStatePending\",\"sending_id\":1},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"sending\"}}}}"
+    match parse_td_event(pending_json) {
+        TdEvent.NewMessage(m) => {
+            assert m.id == 1048577
+            assert m.sending_state == SendingState.Pending
+        }
+        _ => assert false
+    }
+
+    let ok_json = "{\"@type\":\"updateMessageSendSucceeded\",\"old_message_id\":1048577,\"message\":{\"id\":2097152,\"chat_id\":42,\"is_outgoing\":true,\"date\":1700001001,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"sent ok\"}}}}"
+    match parse_td_event(ok_json) {
+        TdEvent.MessageSendSucceeded { old_message_id, message } => {
+            assert old_message_id == 1048577
+            assert message.id == 2097152
+            assert message.text == "sent ok"
+            assert message.sending_state == SendingState.Sent
+        }
+        _ => assert false
+    }
+
+    let fail_json = "{\"@type\":\"updateMessageSendFailed\",\"old_message_id\":1048578,\"message\":{\"id\":1048579,\"chat_id\":42,\"is_outgoing\":true,\"date\":1700001002,\"sending_state\":{\"@type\":\"messageSendingStateFailed\"},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"oops\"}}},\"error\":{\"@type\":\"error\",\"code\":403,\"message\":\"CHAT_WRITE_FORBIDDEN\"}}"
+    match parse_td_event(fail_json) {
+        TdEvent.MessageSendFailed { old_message_id, message, error_message } => {
+            assert old_message_id == 1048578
+            assert message.id == 1048579
+            assert message.sending_state == SendingState.Failed
+            assert error_message == "CHAT_WRITE_FORBIDDEN"
+        }
+        _ => assert false
+    }
+
+    assert req_get_me() == "{\"@type\":\"getMe\",\"@extra\":\"get_me\"}"
+    assert parse_td_event("{\"@type\":\"user\",\"@extra\":\"get_me\",\"id\":987654}") is TdEvent.MyUserIdLoaded(987654)
+    assert parse_td_event("{\"@type\":\"updateOption\",\"name\":\"my_id\",\"value\":{\"@type\":\"optionValueInteger\",\"value\":\"987654\"}}") is TdEvent.MyUserIdLoaded(987654)
+}
+
+test "avatar lifecycle protocol: getUser, dl extra errors, stopped downloads, optimizeStorage exclusions" {
+    assert req_get_user(42) == "{\"@type\":\"getUser\",\"user_id\":42}"
+    let dl = req_download_file(77)
+    assert dl.contains("\"@extra\":\"dl:77\"")
+
+    let direct_user = "{\"@type\":\"user\",\"id\":42,\"first_name\":\"Ada\",\"last_name\":\"Lovelace\"}"
+    match parse_td_event(direct_user) {
+        TdEvent.UserLoaded { id, display_name } => {
+            assert id == 42
+            assert display_name == "Ada Lovelace"
+        }
+        _ => assert false
+    }
+
+    let stopped_upd = "{\"@type\":\"updateFile\",\"file\":{\"id\":88,\"local\":{\"path\":\"\",\"is_downloading_active\":false,\"is_downloading_completed\":false}}}"
+    assert parse_td_event(stopped_upd) is TdEvent.FileDownloadStopped { file_id: 88 }
+
+    let active_upd = "{\"@type\":\"updateFile\",\"file\":{\"id\":88,\"local\":{\"path\":\"\",\"is_downloading_active\":true,\"is_downloading_completed\":false}}}"
+    assert parse_td_event(active_upd) is TdEvent.Ignored
+
+    let dl_err = "{\"@type\":\"error\",\"@extra\":\"dl:91\",\"code\":400,\"message\":\"FILE_ID_INVALID\"}"
+    assert parse_td_event(dl_err) is TdEvent.FileDownloadStopped { file_id: 91 }
+
+    let gc = req_optimize_storage(104857600, 604800, 5000, 604800)
+    assert !gc.contains("fileTypeProfilePhoto")
+    assert gc.contains("fileTypePhoto")
+    assert gc.contains("\"exclude_chat_ids\":[0]")
+    assert gc.contains("\"immunity_delay\":604800")
+}
+
+test "history around request builder and hist_around parser" {
+    let req = req_get_chat_history_around(42, 500, -25, 50)
+    assert req.contains("\"@extra\":\"hist_around:42\"")
+    assert req.contains("\"chat_id\":42")
+    assert req.contains("\"from_message_id\":500")
+    assert req.contains("\"offset\":-25")
+    assert req.contains("\"limit\":50")
+    assert req.contains("\"only_local\":false")
+
+    let resp = "{\"@type\":\"messages\",\"@extra\":\"hist_around:42\",\"messages\":[{\"id\":500,\"chat_id\":42,\"date\":1700000100,\"is_outgoing\":false,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"Original\"}}}]}"
+    match parse_td_event(resp) {
+        TdEvent.HistoryLoaded { chat_id, messages } => {
+            assert chat_id == 42
+            assert messages.len() == 1
+            assert messages[0].id == 500
+        }
+        _ => assert false
+    }
+}

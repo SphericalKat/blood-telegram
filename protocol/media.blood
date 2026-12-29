@@ -145,6 +145,26 @@ pub fn req_get_pinned_message(chat_id: i64) -> str {
     encode_rich_json(b)
 }
 
+pub fn req_get_supergroup_admins(chat_id: i64, supergroup_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getSupergroupMembers\",\"@extra\":\"admins:")
+    b.push_i64(chat_id)
+    b.push_str("\",\"supergroup_id\":")
+    b.push_i64(supergroup_id)
+    b.push_str(",\"filter\":{\"@type\":\"supergroupMembersFilterAdministrators\"},\"offset\":0,\"limit\":200}")
+    encode_rich_json(b)
+}
+
+pub fn req_get_basic_group_full_info(chat_id: i64, basic_group_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getBasicGroupFullInfo\",\"@extra\":\"bgroup:")
+    b.push_i64(chat_id)
+    b.push_str("\",\"basic_group_id\":")
+    b.push_i64(basic_group_id)
+    b.push_str("}")
+    encode_rich_json(b)
+}
+
 pub fn req_pin_message(chat_id: i64, message_id: i64) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"@type\":\"pinChatMessage\",\"chat_id\":")
@@ -164,6 +184,36 @@ pub fn req_archive_chat(chat_id: i64, archive: bool) -> str {
     } else {
         b.push_str(",\"chat_list\":{\"@type\":\"chatListMain\"}}")
     }
+    encode_rich_json(b)
+}
+
+/// Builds a `sendMessage` request with `inputMessagePhoto` -> `inputPhoto` -> `inputFileLocal`
+/// (verified against `td_api.h` `inputMessagePhoto` and `inputPhoto`).
+pub fn req_send_photo_message(
+    chat_id: i64,
+    local_path: str,
+    caption: str,
+    width: i64,
+    height: i64,
+    reply_to_message_id: i64,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"sendMessage\",\"chat_id\":")
+    b.push_i64(chat_id)
+    if (reply_to_message_id > 0) {
+        b.push_str(",\"reply_to\":{\"@type\":\"inputMessageReplyToMessage\",\"message_id\":")
+        b.push_i64(reply_to_message_id)
+        b.push_str("}")
+    }
+    b.push_str(",\"input_message_content\":{\"@type\":\"inputMessagePhoto\",\"photo\":{\"@type\":\"inputPhoto\",\"photo\":{\"@type\":\"inputFileLocal\",\"path\":")
+    std.json.push_str(mut b, local_path)
+    b.push_str("},\"width\":")
+    if (width > 0) { b.push_i64(width) } else { b.push_str("0") }
+    b.push_str(",\"height\":")
+    if (height > 0) { b.push_i64(height) } else { b.push_str("0") }
+    b.push_str("},\"caption\":{\"@type\":\"formattedText\",\"text\":")
+    std.json.push_str(mut b, caption)
+    b.push_str("},\"show_caption_above_media\":false,\"has_spoiler\":false}}")
     encode_rich_json(b)
 }
 
@@ -269,6 +319,13 @@ priv fn parse_rich_event_inner(raw_json: str) -> RichTdEvent fails { std.json.Ba
         }
         RichTdEvent.MessageEdited { chat_id, message_id, new_text }
     } else if (kind == "updateDeleteMessages") {
+        let is_permanent = cur.bool_or("is_permanent", false)?
+        let from_cache = cur.bool_or("from_cache", false)?
+        // TDLib fires updateDeleteMessages with from_cache=true or is_permanent=false when
+        // evicting messages from local cache/memory; those messages were NOT deleted on Telegram.
+        if (!is_permanent || from_cache) {
+            return RichTdEvent.None
+        }
         let chat_id = cur.i64_or("chat_id", 0)?
         let message_ids = parse_i64_array(cur, "message_ids")?
         RichTdEvent.MessagesDeleted { chat_id, message_ids }
@@ -321,22 +378,81 @@ priv fn parse_rich_event_inner(raw_json: str) -> RichTdEvent fails { std.json.Ba
         RichTdEvent.SearchMessagesResult { chat_id, messages }
     } else if (kind == "updateUser") {
         match cur.opt_field("user")? {
-            .Some(user_cur) => {
-                if (user_cur.kind()? != .Object) {
-                    return RichTdEvent.None
-                }
-                let user_id = user_cur.i64_or("id", 0)?
-                if (user_id == 0) {
-                    return RichTdEvent.None
-                }
-                let (photo_file_id, local_path) = parse_user_profile_photo_small(user_cur)?
-                if (photo_file_id > 0) {
-                    RichTdEvent.UserPhotoUpdated { user_id, photo_file_id, local_path }
+            .Some(user_cur) => parse_rich_user_photo(user_cur)?
+            .None => RichTdEvent.None
+        }
+    } else if (kind == "user") {
+        parse_rich_user_photo(cur)?
+    } else if (kind == "updateMessageIsPinned") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let message_id = cur.i64_or("message_id", 0)?
+        let is_pinned = cur.bool_or("is_pinned", false)?
+        RichTdEvent.MessagePinChanged { chat_id, message_id, is_pinned }
+    } else if (kind == "updateMessageEdited") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let message_id = cur.i64_or("message_id", 0)?
+        let edit_date = cur.i64_or("edit_date", 0)?
+        RichTdEvent.MessageEditDateUpdated { chat_id, message_id, edit_date }
+    } else if (kind == "updateSupergroup") {
+        match cur.opt_field("supergroup")? {
+            .Some(sg_cur) => {
+                if (sg_cur.kind()? == .Object) {
+                    let group_id = sg_cur.i64_or("id", 0)?
+                    let member_count = sg_cur.i64_or("member_count", 0)?
+                    if (group_id > 0) {
+                        RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id, member_count }
+                    } else {
+                        RichTdEvent.None
+                    }
                 } else {
                     RichTdEvent.None
                 }
             }
             .None => RichTdEvent.None
+        }
+    } else if (kind == "updateBasicGroup") {
+        match cur.opt_field("basic_group")? {
+            .Some(bg_cur) => {
+                if (bg_cur.kind()? == .Object) {
+                    let group_id = bg_cur.i64_or("id", 0)?
+                    let member_count = bg_cur.i64_or("member_count", 0)?
+                    if (group_id > 0) {
+                        RichTdEvent.ChatMemberCountUpdated { is_supergroup: false, group_id, member_count }
+                    } else {
+                        RichTdEvent.None
+                    }
+                } else {
+                    RichTdEvent.None
+                }
+            }
+            .None => RichTdEvent.None
+        }
+    } else if (kind == "updateChatOnlineMemberCount") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let online_count = cur.i64_or("online_member_count", 0)?
+        if (chat_id != 0) {
+            RichTdEvent.ChatOnlineCountUpdated { chat_id, online_count }
+        } else {
+            RichTdEvent.None
+        }
+    } else if (kind == "chatMembers") {
+        let extra = cur.str_or("@extra", "")?
+        if (extra.starts_with("admins:")) {
+            let chat_id = parse_prefixed_i64(extra, "admins:")
+            let (titles, _count) = parse_chat_member_titles(cur, 0)?
+            RichTdEvent.ChatAdminsLoaded { chat_id, titles, member_count: 0 }
+        } else {
+            RichTdEvent.None
+        }
+    } else if (kind == "basicGroupFullInfo") {
+        let extra = cur.str_or("@extra", "")?
+        if (extra.starts_with("bgroup:")) {
+            let chat_id = parse_prefixed_i64(extra, "bgroup:")
+            let creator_uid = cur.i64_or("creator_user_id", 0)?
+            let (titles, member_count) = parse_chat_member_titles(cur, creator_uid)?
+            RichTdEvent.ChatAdminsLoaded { chat_id, titles, member_count }
+        } else {
+            RichTdEvent.None
         }
     } else if (kind == "chatFolder") {
         let extra = cur.str_or("@extra", "")?
@@ -374,7 +490,7 @@ priv fn parse_message_media_and_reply_inner(raw_json: str) -> Vec<RichTdEvent> f
     let cur = std.json.Cursor.new(raw_bytes.view_of())
     let kind = cur.str_or("@type", "")?
     let events: Vec<RichTdEvent> = []
-    if (kind == "updateNewMessage") {
+    if (kind == "updateNewMessage" || kind == "updateMessageSendSucceeded" || kind == "updateMessageSendFailed") {
         match cur.opt_field("message")? {
             .Some(msg_cur) => {
                 if (msg_cur.kind()? == .Object) {
@@ -392,7 +508,10 @@ priv fn parse_message_media_and_reply_inner(raw_json: str) -> Vec<RichTdEvent> f
                         match iter.next_elem()? {
                             .Some(msg_cur) => {
                                 if (msg_cur.kind()? == .Object) {
-                                    collect_message_rich_events(msg_cur, mut events)?
+                                    let parsed = collect_message_rich_events_safe(msg_cur)
+                                    for pi in 0..parsed.len() {
+                                        events.push(parsed[pi].clone())
+                                    }
                                 }
                             }
                             .None => break
@@ -402,8 +521,61 @@ priv fn parse_message_media_and_reply_inner(raw_json: str) -> Vec<RichTdEvent> f
             }
             .None => {}
         }
+    } else if (kind == "updateUser") {
+        match cur.opt_field("user")? {
+            .Some(user_cur) => collect_user_bot_flag(user_cur, mut events)?
+            .None => {}
+        }
+    } else if (kind == "user") {
+        collect_user_bot_flag(cur, mut events)?
     }
     events
+}
+
+priv fn parse_rich_user_photo(user_cur: std.json.Cursor) -> RichTdEvent fails { std.json.Bad } {
+    if (user_cur.kind()? != .Object) {
+        return RichTdEvent.None
+    }
+    let user_id = user_cur.i64_or("id", 0)?
+    if (user_id == 0) {
+        return RichTdEvent.None
+    }
+    let (photo_file_id, local_path) = parse_user_profile_photo_small(user_cur)?
+    if (photo_file_id > 0) {
+        RichTdEvent.UserPhotoUpdated { user_id, photo_file_id, local_path }
+    } else {
+        RichTdEvent.None
+    }
+}
+
+priv fn collect_user_bot_flag(user_cur: std.json.Cursor, mut events: Vec<RichTdEvent>) fails { std.json.Bad } {
+    if (user_cur.kind()? != .Object) {
+        return
+    }
+    let user_id = user_cur.i64_or("id", 0)?
+    let is_bot = match user_cur.opt_field("type")? {
+        .Some(t_cur) => {
+            if (t_cur.kind()? == .Object) {
+                t_cur.str_or("@type", "")? == "userTypeBot"
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+    if (user_id != 0 && is_bot) {
+        events.push(RichTdEvent.UserBotFlagUpdated { user_id, is_bot: true })
+    }
+}
+
+priv fn collect_message_rich_events_safe(msg_cur: std.json.Cursor) -> Vec<RichTdEvent> {
+    let out: Vec<RichTdEvent> = []
+    try {
+        collect_message_rich_events(msg_cur, mut out)?
+        out
+    } catch {
+        std.json.Bad { .. } => []
+    }
 }
 
 priv fn collect_message_rich_events(msg_cur: std.json.Cursor, mut out: Vec<RichTdEvent>) fails { std.json.Bad } {
@@ -413,6 +585,10 @@ priv fn collect_message_rich_events(msg_cur: std.json.Cursor, mut out: Vec<RichT
     let reply_to_message_id = parse_reply_to_message_id(msg_cur)?
     if (media.file_id > 0 || !media.kind.is_empty() || reply_to_message_id > 0) {
         out.push(RichTdEvent.MessageMediaParsed { message_id, chat_id, media, reply_to_message_id })
+    }
+    let (links, preview) = parse_message_links_and_preview(msg_cur)?
+    if (!links.is_empty() || preview is .Some(_)) {
+        out.push(RichTdEvent.MessageLinksParsed { message_id, chat_id, links, preview })
     }
     let reactions = parse_interaction_reactions(msg_cur)?
     if (!reactions.is_empty()) {
@@ -582,6 +758,10 @@ priv fn parse_photo_attachment(content_cur: std.json.Cursor) -> MediaAttachment 
         }
         .None => return MediaAttachment {}
     }
+    select_best_photo_size(photo_cur, "photo")?
+}
+
+priv fn select_best_photo_size(photo_cur: std.json.Cursor, kind: str) -> MediaAttachment fails { std.json.Bad } {
     let sizes_cur = match photo_cur.opt_field("sizes")? {
         .Some(s) => {
             if (s.kind()? == .Array) {
@@ -612,11 +792,11 @@ priv fn parse_photo_attachment(content_cur: std.json.Cursor) -> MediaAttachment 
                 let area = width * height
                 if (area > best_any_area) {
                     best_any_area = area
-                    best_any = MediaAttachment { file_id, local_path: local_path.clone(), width, height, kind: "photo", file_name: "" }
+                    best_any = MediaAttachment { file_id, local_path: local_path.clone(), width, height, kind: kind.clone(), file_name: "" }
                 }
                 if (width <= 640 && height <= 640 && area > best_le_area) {
                     best_le_area = area
-                    best_le = MediaAttachment { file_id, local_path, width, height, kind: "photo", file_name: "" }
+                    best_le = MediaAttachment { file_id, local_path, width, height, kind: kind.clone(), file_name: "" }
                 }
             }
             .None => break
@@ -628,6 +808,313 @@ priv fn parse_photo_attachment(content_cur: std.json.Cursor) -> MediaAttachment 
         best_any
     } else {
         MediaAttachment {}
+    }
+}
+
+priv fn parse_message_links_and_preview(msg_cur: std.json.Cursor) -> (Vec<MessageLink>, Option<LinkPreviewData>) fails { std.json.Bad } {
+    let empty_links: Vec<MessageLink> = []
+    match msg_cur.opt_field("content")? {
+        .Some(content_cur) => {
+            if (content_cur.kind()? != .Object) {
+                return (empty_links, .None)
+            }
+            let ct = content_cur.str_or("@type", "")?
+            if (ct == "messageText") {
+                let links = parse_formatted_text_links(content_cur, "text")?
+                let preview = parse_link_preview(content_cur)?
+                (links, preview)
+            } else if (
+                ct == "messagePhoto"
+                || ct == "messageVideo"
+                || ct == "messageDocument"
+                || ct == "messageAnimation"
+                || ct == "messageAudio"
+            ) {
+                let links = parse_formatted_text_links(content_cur, "caption")?
+                (links, .None)
+            } else {
+                (empty_links, .None)
+            }
+        }
+        .None => (empty_links, .None)
+    }
+}
+
+priv fn parse_formatted_text_links(content_cur: std.json.Cursor, field: str) -> Vec<MessageLink> fails { std.json.Bad } {
+    let links: Vec<MessageLink> = []
+    let ft_cur = match content_cur.opt_field(field)? {
+        .Some(ft) => {
+            if (ft.kind()? == .Object) {
+                ft
+            } else {
+                return links
+            }
+        }
+        .None => return links
+    }
+    let body = ft_cur.str_or("text", "")?
+    match ft_cur.opt_field("entities")? {
+        .Some(arr_cur) => {
+            if (arr_cur.kind()? == .Array) {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(ent_cur) => {
+                            if (ent_cur.kind()? != .Object) {
+                                continue
+                            }
+                            let offset = ent_cur.i64_or("offset", 0)?
+                            let length = ent_cur.i64_or("length", 0)?
+                            match ent_cur.opt_field("type")? {
+                                .Some(type_cur) => {
+                                    if (type_cur.kind()? != .Object) {
+                                        continue
+                                    }
+                                    let et = type_cur.str_or("@type", "")?
+                                    let (raw_start, raw_end) = utf16_range_to_bytes(body, offset, length)
+                                    let (start_byte, end_byte) = trim_byte_span(body, raw_start, raw_end)
+                                    if (end_byte <= start_byte) {
+                                        continue
+                                    }
+                                    let raw_slice = body[start_byte..end_byte].clone()
+                                    if (et == "textEntityTypeUrl") {
+                                        let url = normalize_link_url(raw_slice)
+                                        if (is_safe_http_url(url) && !span_overlaps_links(links, start_byte, end_byte)) {
+                                            links.push(MessageLink {
+                                                label: raw_slice,
+                                                url,
+                                                start_byte,
+                                                end_byte,
+                                            })
+                                        }
+                                    } else if (et == "textEntityTypeTextUrl") {
+                                        let raw_url = type_cur.str_or("url", "")?.trim()
+                                        let url = normalize_link_url(raw_url)
+                                        if (is_safe_http_url(url) && !span_overlaps_links(links, start_byte, end_byte)) {
+                                            links.push(MessageLink {
+                                                label: raw_slice,
+                                                url,
+                                                start_byte,
+                                                end_byte,
+                                            })
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let scanned = scan_http_links(body)
+    for si in 0..scanned.len() {
+        let sc = scanned[si].clone()
+        if (!span_overlaps_links(links, sc.start_byte, sc.end_byte)) {
+            links.push(move sc)
+        }
+    }
+    sort_links_by_start(mut links)
+    links
+}
+
+priv fn parse_link_preview(content_cur: std.json.Cursor) -> Option<LinkPreviewData> fails { std.json.Bad } {
+    let lp_cur = match content_cur.opt_field("link_preview")? {
+        .Some(lp) => {
+            if (lp.kind()? == .Object) {
+                lp
+            } else {
+                return .None
+            }
+        }
+        .None => return .None
+    }
+    let raw_url = lp_cur.str_or("url", "")?.trim()
+    let display_url = lp_cur.str_or("display_url", "")?.trim()
+    let url = if (is_safe_http_url(raw_url)) {
+        raw_url
+    } else if (is_safe_http_url(normalize_link_url(display_url))) {
+        normalize_link_url(display_url)
+    } else {
+        return .None
+    }
+    let site_name = lp_cur.str_or("site_name", "")?.trim()
+    let title = lp_cur.str_or("title", "")?.trim()
+    let description = parse_rich_formatted_text(lp_cur, "description")?.trim()
+    let (thumb_file_id, thumb_local_path, thumb_w, thumb_h) = parse_link_preview_thumb(lp_cur)?
+    .Some(LinkPreviewData {
+        url,
+        site_name,
+        title,
+        description,
+        thumb_file_id,
+        thumb_local_path,
+        thumb_w,
+        thumb_h,
+    })
+}
+
+priv fn parse_link_preview_thumb(lp_cur: std.json.Cursor) -> (i64, str, i64, i64) fails { std.json.Bad } {
+    let type_cur = match lp_cur.opt_field("type")? {
+        .Some(tc) => {
+            if (tc.kind()? == .Object) {
+                tc
+            } else {
+                return (0, "", 0, 0)
+            }
+        }
+        .None => return (0, "", 0, 0)
+    }
+    let kind = type_cur.str_or("@type", "")?
+    if (
+        kind == "linkPreviewTypeArticle"
+        || kind == "linkPreviewTypePhoto"
+        || kind == "linkPreviewTypeApp"
+        || kind == "linkPreviewTypeWebApp"
+    ) {
+        return parse_photo_obj_thumb(type_cur, "photo")?
+    }
+    if (
+        kind == "linkPreviewTypeEmbeddedVideoPlayer"
+        || kind == "linkPreviewTypeEmbeddedAnimationPlayer"
+        || kind == "linkPreviewTypeEmbeddedAudioPlayer"
+    ) {
+        return parse_photo_obj_thumb(type_cur, "thumbnail")?
+    }
+    if (kind == "linkPreviewTypeVideo") {
+        return parse_photo_obj_thumb(type_cur, "cover")?
+    }
+    if (kind == "linkPreviewTypeStoryAlbum") {
+        return parse_photo_obj_thumb(type_cur, "photo_icon")?
+    }
+    if (
+        kind == "linkPreviewTypeChat"
+        || kind == "linkPreviewTypeUser"
+        || kind == "linkPreviewTypeChannelBoost"
+        || kind == "linkPreviewTypeSupergroupBoost"
+        || kind == "linkPreviewTypeDirectMessagesChat"
+        || kind == "linkPreviewTypeVideoChat"
+    ) {
+        match type_cur.opt_field("photo")? {
+            .Some(cp_cur) => {
+                if (cp_cur.kind()? == .Object) {
+                    let (fid, path) = parse_rich_file_field(cp_cur, "small")?
+                    if (fid > 0) {
+                        return (fid, path, 64, 64)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    (0, "", 0, 0)
+}
+
+priv fn parse_photo_obj_thumb(parent_cur: std.json.Cursor, field: str) -> (i64, str, i64, i64) fails { std.json.Bad } {
+    match parent_cur.opt_field(field)? {
+        .Some(p_cur) => {
+            if (p_cur.kind()? == .Object) {
+                let m = select_best_photo_size(p_cur, "photo")?
+                if (m.file_id > 0) {
+                    return (m.file_id, m.local_path, m.width, m.height)
+                }
+            }
+        }
+        .None => {}
+    }
+    (0, "", 0, 0)
+}
+
+priv fn normalize_link_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if (is_safe_http_url(trimmed)) {
+        trimmed
+    } else if (trimmed.starts_with("www.")) {
+        let with_scheme = "https://$trimmed"
+        if (is_safe_http_url(with_scheme)) { with_scheme } else { "" }
+    } else {
+        ""
+    }
+}
+
+priv fn span_overlaps_links(links: Vec<MessageLink>, start_byte: u64, end_byte: u64) -> bool {
+    for i in 0..links.len() {
+        let lk = links[i]
+        if (start_byte < lk.end_byte && end_byte > lk.start_byte) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_links_by_start(mut links: Vec<MessageLink>) {
+    let n = links.len()
+    let i: u64 = 1
+    while i < n {
+        let key = links[i].clone()
+        let j = i
+        while j > 0 && links[j - 1].start_byte > key.start_byte {
+            links[j] = links[j - 1].clone()
+            j -= 1
+        }
+        links[j] = move key
+        i += 1
+    }
+}
+
+priv fn trim_byte_span(text: str, start_byte: u64, end_byte: u64) -> (u64, u64) {
+    let s = start_byte
+    let e = end_byte
+    while s < e && text.byte(s) <= 32u8 {
+        s += 1
+    }
+    while e > s && text.byte(e - 1) <= 32u8 {
+        e -= 1
+    }
+    (s, e)
+}
+
+/// Converts TDLib's UTF-16 code-unit offset and length into an exact UTF-8 byte range.
+priv fn utf16_range_to_bytes(text: str, offset: i64, length: i64) -> (u64, u64) {
+    if (offset < 0 || length <= 0) {
+        return (0u64, 0u64)
+    }
+    let target_start = offset
+    let target_end = offset + length
+    let utf16_pos: i64 = 0
+    let byte_start: u64 = 0
+    let started = false
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if (!started && utf16_pos == target_start) {
+            byte_start = i
+            started = true
+        }
+        if (started && utf16_pos >= target_end) {
+            return (byte_start, i)
+        }
+        let b = text.byte(i)
+        let seq_len: u64 = if (b < 0x80u8) {
+            1
+        } else if ((b & 0xE0u8) == 0xC0u8) {
+            2
+        } else if ((b & 0xF0u8) == 0xE0u8) {
+            3
+        } else {
+            4
+        }
+        let units: i64 = if (seq_len == 4) { 2 } else { 1 }
+        utf16_pos += units
+        i = if (i + seq_len <= n) { i + seq_len } else { n }
+    }
+    if (started) {
+        (byte_start, n)
+    } else {
+        (0u64, 0u64)
     }
 }
 
@@ -796,11 +1283,76 @@ priv fn parse_prefixed_i64(extra: str, prefix: str) -> i64 {
     }
 }
 
+priv fn parse_chat_member_titles(cur: std.json.Cursor, creator_uid: i64) -> (Vec<UserAdminTitle>, i64) fails { std.json.Bad } {
+    let titles: Vec<UserAdminTitle> = []
+    let count: i64 = 0
+    match cur.opt_field("members")? {
+        .Some(arr_cur) => {
+            if (arr_cur.kind()? == .Array) {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(m_cur) => {
+                            if (m_cur.kind()? != .Object) {
+                                continue
+                            }
+                            count += 1
+                            let uid = match m_cur.opt_field("member_id")? {
+                                .Some(s_cur) => {
+                                    if (s_cur.kind()? == .Object && s_cur.str_or("@type", "")? == "messageSenderUser") {
+                                        s_cur.i64_or("user_id", 0)?
+                                    } else {
+                                        0
+                                    }
+                                }
+                                .None => 0
+                            }
+                            if (uid == 0) {
+                                continue
+                            }
+                            // TDLib 1.8.72 moved custom member titles from ChatMemberStatus.custom_title_ to chatMember.tag_.
+                            let tag = m_cur.str_or("tag", "")?.trim()
+                            let status_type = match m_cur.opt_field("status")? {
+                                .Some(st_cur) => {
+                                    if (st_cur.kind()? == .Object) {
+                                        st_cur.str_or("@type", "")?
+                                    } else {
+                                        ""
+                                    }
+                                }
+                                .None => ""
+                            }
+                            let label = if (!tag.is_empty()) {
+                                tag
+                            } else if (status_type == "chatMemberStatusCreator" || (creator_uid != 0 && uid == creator_uid)) {
+                                "owner"
+                            } else if (status_type == "chatMemberStatusAdministrator") {
+                                "admin"
+                            } else {
+                                ""
+                            }
+                            if (!label.is_empty()) {
+                                titles.push(UserAdminTitle { user_id: uid, title: label })
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    (titles, count)
+}
+
 priv fn parse_rich_message(c: std.json.Cursor) -> Message fails { std.json.Bad } {
     let id = c.i64_or("id", 0)?
     let chat_id = c.i64_or("chat_id", 0)?
     let is_outgoing = c.bool_or("is_outgoing", false)?
     let date = c.i64_or("date", 0)?
+    let edit_date = c.i64_or("edit_date", 0)?
+    let sender_tag = c.str_or("sender_tag", "")?.trim()
+    let author_signature = c.str_or("author_signature", "")?.trim()
     let text = match c.opt_field("content")? {
         .Some(content_cur) => {
             if (content_cur.kind()? == .Object) {
@@ -813,7 +1365,18 @@ priv fn parse_rich_message(c: std.json.Cursor) -> Message fails { std.json.Bad }
     }
     let sender_user_id = parse_rich_sender_user_id(c)?
     let sender_name = parse_rich_sender_name(c, is_outgoing)?
-    Message { id, chat_id, sender_name, is_outgoing, text, date, sender_user_id }
+    Message {
+        id,
+        chat_id,
+        sender_name,
+        is_outgoing,
+        text,
+        date,
+        sender_user_id,
+        edit_date,
+        sender_tag,
+        author_signature,
+    }
 }
 
 priv fn parse_rich_sender_user_id(c: std.json.Cursor) -> i64 fails { std.json.Bad } {

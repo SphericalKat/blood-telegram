@@ -39,8 +39,14 @@ pub enum AppMsg {
     OpenMessageMenu {
         chat_id: i64
         message_id: i64
+        anchor_x: f32
+        anchor_y: f32
     }
-    OpenChatMenu(i64)
+    OpenChatMenu {
+        chat_id: i64
+        anchor_x: f32
+        anchor_y: f32
+    }
     CloseContextMenu
     CopyMessageText(str)
     PinMessage {
@@ -48,6 +54,7 @@ pub enum AppMsg {
         message_id: i64
     }
     JumpToPinned
+    JumpToMessage(i64)
     StatusNotice(str)
     StartReply {
         message_id: i64
@@ -68,6 +75,13 @@ pub enum AppMsg {
         chat_id: i64
         message_id: i64
     }
+    PasteFromClipboard
+    AttachImage
+    ClearPendingPhoto
+    OpenUrl(str)
+    ScrollToBottom
+    TogglePicker
+    Picker(PickerAction)
     NoOp
 }
 
@@ -75,18 +89,314 @@ pub const SEARCH_FIELD_KEY: str = "search_input"
 pub const COMPOSER_FIELD_KEY: str = "composer_input"
 pub const TAHOE_COMPOSER_FIELD_KEY: str = "tahoe_draft"
 pub const CHAT_SEARCH_FIELD_KEY: str = "chat_search_input"
+pub const CHAT_LIST_ROW_GAP: f32 = 1.0
+pub const TAHOE_CHAT_ROW_STRIDE: f32 = TAHOE_ROW_H + CHAT_LIST_ROW_GAP
 
-/// Returns the exact `ui.Id` of the active chat's message scroll container.
-pub fn msg_list_scroll_id(platform: PlatformStyle, chat_id: i64) -> ui.Id {
-    let base = ui.key("root").child("workspace").child("chat_pane")
+/// Returns the fixed vertical stride (row height + gap) for virtualized chat list rows.
+pub fn chat_list_row_stride(platform: PlatformStyle) -> f32 {
     match platform {
-        .MacOs => base.child("pane_stack").child("msg_list_${chat_id}")
-        _ => base.child("msg_list_${chat_id}")
+        .MacOs => TAHOE_CHAT_ROW_STRIDE
+        .Windows => 60.0
+        .Linux => 62.0
     }
 }
 
-/// Maintains sticky-bottom scrolling on new messages / chat switches and preserves
-/// reading position when older messages are prepended above the viewport.
+/// Returns the exact `ui.Id` of the sidebar chat list scroll container.
+pub fn chat_list_scroll_id(platform: PlatformStyle) -> ui.Id {
+    match platform {
+        .MacOs => ui.key("root").child("workspace").child("tahoe_chat_card").child("chat_list_stack").child("chat_list")
+        _ => ui.key("root").child("workspace").child("sidebar_wrap").child("sidebar").child("chat_list")
+    }
+}
+
+/// Syncs sidebar chat list scroll offset & viewport height from `scene` and returns `true`
+/// only when the visible range approaches the overscan buffer edges (or viewport resizes)
+/// so scrolling inside the buffer never triggers unnecessary full-tree rebuilds.
+pub fn sync_chat_list_scroll_frame(mut s: AppState, scene: ui.Scene<AppMsg>, now_ns: u64) -> bool {
+    let scroll_id = chat_list_scroll_id(s.platform)
+    let sr = match scene.scroll_range_of(scroll_id) {
+        .Some(r) => r
+        .None => return false
+    }
+    let raw_scroll = scene.scroll_of(scroll_id)
+    let cur_scroll = if raw_scroll > 0.0 { raw_scroll } else { 0.0 }
+    let prev_scroll = s.chat_list_scroll_y
+    let scrolled = cur_scroll < prev_scroll - 0.5 || cur_scroll > prev_scroll + 0.5
+    if scrolled {
+        s.last_scroll_activity_ns = now_ns
+        s.chat_list_scroll_y = cur_scroll
+    }
+    let vp_h = if sr.height > 0.0 { sr.height } else { s.chat_list_viewport_h }
+    let vp_changed = vp_h < s.chat_list_viewport_h - 8.0 || vp_h > s.chat_list_viewport_h + 8.0
+    let total = filtered_chat_count(s)
+    let stride = chat_list_row_stride(s.platform)
+    let next_win = visible_chat_window(
+        total,
+        cur_scroll,
+        vp_h,
+        stride,
+        CHAT_LIST_OVERSCAN_ABOVE,
+        CHAT_LIST_OVERSCAN_BELOW,
+    )
+    let uninit = s.chat_list_win_end == 0u64 && total > 0u64
+    let shrunk = s.chat_list_win_end > total
+    let near_top_edge = s.chat_list_win_start > 0u64 && next_win.first_vis <= s.chat_list_win_start + 3u64
+    let near_bot_edge = s.chat_list_win_end < total && next_win.last_vis + 3u64 >= s.chat_list_win_end
+    let shifted_start = if next_win.start_idx > s.chat_list_win_start {
+        next_win.start_idx - s.chat_list_win_start >= 2u64
+    } else {
+        s.chat_list_win_start - next_win.start_idx >= 2u64
+    }
+    let shifted_end = if next_win.end_idx > s.chat_list_win_end {
+        next_win.end_idx - s.chat_list_win_end >= 2u64
+    } else {
+        s.chat_list_win_end - next_win.end_idx >= 2u64
+    }
+    let needs_window_rebuild = uninit
+        || shrunk
+        || vp_changed
+        || near_top_edge
+        || near_bot_edge
+        || (shifted_start && shifted_end && total > 0u64 && (next_win.first_vis < s.chat_list_win_start || next_win.last_vis > s.chat_list_win_end))
+    if !needs_window_rebuild {
+        return false
+    }
+    s.chat_list_viewport_h = vp_h
+    s.chat_list_win_start = next_win.start_idx
+    s.chat_list_win_end = next_win.end_idx
+    s.queues_dirty = true
+    s.images_dirty = true
+    true
+}
+
+pub const INITIAL_BOTTOM_SCROLL_SEED: f32 = 1_000_000_000.0
+
+/// Returns the exact `ui.Id` of the active chat's message scroll container.
+pub fn msg_list_scroll_id(_platform: PlatformStyle, chat_id: i64) -> ui.Id {
+    ui.key("root").child("workspace").child("chat_pane").child("pane_stack").child("msg_list_${chat_id}")
+}
+
+@derive(Copy)
+pub struct ChatScrollAnchor {
+    chat_id: i64 = 0
+    msg_id: i64 = 0
+    old_content_y: f32 = 0.0
+    old_most: f32 = 0.0
+    valid: bool = false
+}
+
+@derive(Copy)
+pub struct AnchorStepResult {
+    handled: bool = false
+    shifted: bool = false
+    chat_id: i64 = 0
+    anchor_msg_id: i64 = 0
+    correction: f32 = 0.0
+    new_most: f32 = 0.0
+}
+
+/// Pre-seeds the active chat's scroll offset before layout whenever the chat is pinned to the
+/// bottom so Blood's `Ephemera.fit_scrolls` clamps every redraw directly to `most` prior to
+/// `commit`, `project`, and `present` with zero 1-frame jump.
+pub fn seed_chat_bottom_before_draw(mut s: AppState, mut scene: ui.Scene<AppMsg>, now_ns: u64) -> bool {
+    let cid = match s.selected_chat_id {
+        .Some(id) => id
+        .None => return false
+    }
+    let has_msgs = match s.messages_by_chat.get_view(cid) {
+        .Some(xs) => !xs.is_empty()
+        .None => false
+    }
+    if !has_msgs {
+        return false
+    }
+    if s.scroll_anim_active || (s.pending_jump_chat_id == .Some(cid) && s.pending_jump_msg_id > 0) {
+        return false
+    }
+    if !s.scroll_needs_initial_bottom && (!s.stick_to_bottom || s.smooth_scroll_to_bottom) {
+        s.snap_bottom_before_paint = false
+        return false
+    }
+    let scroll_id = msg_list_scroll_id(s.platform, cid)
+    let target = scene.scroll_of(scroll_id)
+    let shown = scene.eph.scroll_at(scroll_id, now_ns).x
+    if !s.scroll_needs_initial_bottom {
+        if s.last_scroll_chat_id == cid && (target < s.last_scroll_y - 0.5 || shown < s.last_scroll_y - 0.5) {
+            s.stick_to_bottom = false
+            s.smooth_scroll_to_bottom = false
+            s.snap_bottom_before_paint = false
+            return false
+        }
+    }
+    s.scroll_needs_initial_bottom = false
+    s.snap_bottom_before_paint = false
+    s.smooth_scroll_to_bottom = false
+    s.stick_to_bottom = true
+    let _ = scene.eph.scroll_by(scroll_id, INITIAL_BOTTOM_SCROLL_SEED - shown, INITIAL_BOTTOM_SCROLL_SEED, now_ns)
+    true
+}
+
+/// Immediately syncs `last_scroll_chat_id`, `last_scroll_y`, and `last_scroll_most` right after
+/// a bottom-seeded draw finishes `after_draw` so consecutive redraws never read stale scroll state.
+pub fn sync_scroll_snapshot_after_draw(mut s: AppState, scene: ui.Scene<AppMsg>) {
+    let cid = match s.selected_chat_id {
+        .Some(id) => id
+        .None => return
+    }
+    let scroll_id = msg_list_scroll_id(s.platform, cid)
+    if scene.scroll_range_of(scroll_id) is .Some(sr) {
+        let cur = scene.scroll_of(scroll_id)
+        s.last_scroll_chat_id = cid
+        s.last_scroll_y = cur
+        s.last_scroll_most = sr.most
+        s.show_scroll_to_bottom_fab = !s.stick_to_bottom && sr.most - cur > 40.0
+    }
+}
+
+/// Captures the first visible message's content-space position before a `.Rebuild` layout pass
+/// while scrolled up (also detecting a just-happened manual scroll-up from bottom).
+pub fn capture_chat_scroll_anchor(mut s: AppState, scene: ui.Scene<AppMsg>, now_ns: u64) -> ChatScrollAnchor {
+    let cid = match s.selected_chat_id {
+        .Some(id) => id
+        .None => return ChatScrollAnchor {}
+    }
+    if s.scroll_needs_initial_bottom
+        || s.scroll_anim_active
+        || (s.pending_jump_chat_id == .Some(cid) && s.pending_jump_msg_id > 0)
+        || s.last_scroll_chat_id != cid
+    {
+        return ChatScrollAnchor {}
+    }
+    let scroll_id = msg_list_scroll_id(s.platform, cid)
+    if s.stick_to_bottom {
+        let target = scene.scroll_of(scroll_id)
+        let shown = scene.eph.scroll_at(scroll_id, now_ns).x
+        if target < s.last_scroll_y - 0.5 || shown < s.last_scroll_y - 0.5 {
+            s.stick_to_bottom = false
+            s.smooth_scroll_to_bottom = false
+            s.snap_bottom_before_paint = false
+        } else {
+            return ChatScrollAnchor {}
+        }
+    }
+    let old_most = match scene.scroll_range_of(scroll_id) {
+        .Some(r) => r.most
+        .None => return ChatScrollAnchor {}
+    }
+    let prev_shown = scene.eph.scroll_at(scroll_id, scene.shown_ns).x
+    if scene.rect_of(scroll_id) is .Some(vp) {
+        if s.messages_by_chat.get_view(cid) is .Some(msgs) {
+            for i in 0..msgs.len() {
+                let mid = msgs[i].id
+                if scene.rect_of(scroll_id.child("mb_wrap_${mid}")) is .Some(mr) {
+                    if mr.h > 0.0 && mr.y + mr.h > vp.y + 0.5 && mr.y < vp.y + vp.h {
+                        return ChatScrollAnchor {
+                            chat_id: cid
+                            msg_id: mid
+                            old_content_y: (mr.y - vp.y) + prev_shown
+                            old_most
+                            valid: true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ChatScrollAnchor {
+        chat_id: cid
+        msg_id: 0
+        old_content_y: 0.0
+        old_most
+        valid: true
+    }
+}
+
+/// Applies the exact content-space scroll correction for `anchor` immediately after layout so the
+/// visible anchor message keeps the exact same viewport-relative `y` before `present_slot`.
+pub fn apply_chat_scroll_anchor_after_layout(
+    mut s: AppState,
+    mut scene: ui.Scene<AppMsg>,
+    anchor: ChatScrollAnchor,
+    now_ns: u64,
+) -> AnchorStepResult {
+    if !anchor.valid || s.selected_chat_id != .Some(anchor.chat_id) {
+        return AnchorStepResult {}
+    }
+    let cid = anchor.chat_id
+    let scroll_id = msg_list_scroll_id(s.platform, cid)
+    let new_most = match scene.scroll_range_of(scroll_id) {
+        .Some(r) => r.most
+        .None => return AnchorStepResult {}
+    }
+    let cur_shown = scene.eph.scroll_at(scroll_id, scene.shown_ns).x
+    let correction: f32 = if anchor.msg_id != 0 {
+        match (scene.rect_of(scroll_id), scene.rect_of(scroll_id.child("mb_wrap_${anchor.msg_id}"))) {
+            (.Some(new_vp), .Some(new_mr)) => {
+                let new_content_y = (new_mr.y - new_vp.y) + cur_shown
+                new_content_y - anchor.old_content_y
+            }
+            _ => 0.0
+        }
+    } else if s.pending_prepend_anchor_chat == .Some(cid) && new_most > anchor.old_most + 0.5 {
+        new_most - anchor.old_most
+    } else {
+        0.0
+    }
+    s.pending_prepend_anchor_chat = .None
+    s.pending_prepend_anchor_base_most = 0.0
+    s.pending_prepend_anchor_frames = 0u8
+
+    let shifted = false
+    if correction.abs() > 0.5 && new_most > 0.0 {
+        let _ = scene.eph.scroll_by(scroll_id, correction, new_most, now_ns)
+        scene.scroll_moved = true
+        scene.pending = scene.pending.join(ui.engine.FrameKind.Paint)
+        shifted = true
+    }
+    let anchored_y = scene.scroll_of(scroll_id)
+    s.last_scroll_chat_id = cid
+    s.last_scroll_y = anchored_y
+    s.last_scroll_most = new_most
+    s.show_scroll_to_bottom_fab = !s.stick_to_bottom && new_most - anchored_y > 40.0
+    AnchorStepResult {
+        handled: true
+        shifted
+        chat_id: cid
+        anchor_msg_id: anchor.msg_id
+        correction
+        new_most
+    }
+}
+
+/// Runs a deferred-encode layout pass for scrolled-up `.Rebuild` frames, corrects scroll by the
+/// exact visible-message shift, and encodes only the anchored frame into `sh` before `present_slot`.
+pub fn anchor_scrolled_up_before_present(
+    mut s: AppState,
+    mut scene: ui.Scene<AppMsg>,
+    mut sh: ui.Window,
+    now_ns: u64,
+) -> AnchorStepResult needs { ui.WindowHost } {
+    if !(scene.pending is ui.engine.FrameKind.Rebuild { cause: _ }) {
+        return AnchorStepResult {}
+    }
+    let anchor = capture_chat_scroll_anchor(mut s, scene, now_ns)
+    if !anchor.valid {
+        return AnchorStepResult {}
+    }
+    let kind1 = scene.step_host_with_deferred(s, mut sh, draw_app)
+    let res = apply_chat_scroll_anchor_after_layout(mut s, mut scene, anchor, now_ns)
+    if res.shifted {
+        // Fast `.Paint`-only pass commits the anchored scroll and encodes to `sh` without re-laying out.
+        let _ = scene.step_host_with(s, mut sh, draw_app)
+    } else {
+        sh.encode(scene, kind1)
+    }
+    res
+}
+
+/// Maintains one-shot bottom landing on chat open, yields immediately on any manual scroll-up,
+/// smoothly glides on explicit scroll-to-bottom or new messages at bottom, and preserves reading
+/// position only when older messages are explicitly prepended above the viewport.
 pub fn sync_chat_scroll_frame(mut s: AppState, mut scene: ui.Scene<AppMsg>, now_ns: u64) -> bool {
     let cid = match s.selected_chat_id {
         .Some(id) => id
@@ -97,38 +407,193 @@ pub fn sync_chat_scroll_frame(mut s: AppState, mut scene: ui.Scene<AppMsg>, now_
         .Some(r) => r
         .None => return false
     }
-    let cur = scene.scroll_of(scroll_id)
+    let target = scene.scroll_of(scroll_id)
+    let shown = scene.eph.scroll_at(scroll_id, now_ns).x
     let most = sr.most
+    let cur = target
 
     if cid != s.last_scroll_chat_id {
         s.last_scroll_chat_id = cid
-        s.last_scroll_y = cur
+        s.last_scroll_y = target
         s.last_scroll_most = most
+        s.smooth_scroll_to_bottom = false
+        s.show_scroll_to_bottom_fab = false
     }
 
-    // Detect manual scroll-up by user
-    if most == s.last_scroll_most && cur < s.last_scroll_y - 3.0 && most - cur > 40.0 {
-        s.stick_to_bottom = false
+    let shrunk_to_bottom = most < s.last_scroll_most - 0.5 && most - target <= 2.0
+    let scrolled_up = !s.scroll_needs_initial_bottom
+        && !shrunk_to_bottom
+        && (target < s.last_scroll_y - 0.5 || shown < s.last_scroll_y - 0.5)
+    let scrolled_down = !s.scroll_needs_initial_bottom && target > s.last_scroll_y + 0.5
+    if scrolled_up || scrolled_down {
+        s.last_scroll_activity_ns = now_ns
     }
-    // Detect manual scroll back to bottom
-    if !s.stick_to_bottom && most > 0.0 && most - cur <= 24.0 {
+
+    // Immediately yield to manual user scroll-up (or any manual scroll mid-jump-animation).
+    if scrolled_up {
+        s.stick_to_bottom = false
+        s.smooth_scroll_to_bottom = false
+        s.scroll_needs_initial_bottom = false
+        s.snap_bottom_before_paint = false
+        clear_jump_state(mut s)
+    } else if s.scroll_anim_active && scrolled_down {
+        clear_jump_state(mut s)
+    } else if !s.stick_to_bottom && scrolled_down && most > 0.0 && most - target <= 4.0 {
+        // Re-arm sticky-bottom only when the user actually scrolls back down to the bottom.
         s.stick_to_bottom = true
+        s.smooth_scroll_to_bottom = false
     }
 
     let moved = false
-    if s.stick_to_bottom {
-        if most > 0.0 && most - cur > 0.5 {
-            let _ = scene.eph.scroll_by(scroll_id, most - cur, most, now_ns)
-            cur = most
+    if s.scroll_needs_initial_bottom {
+        let has_msgs = match s.messages_by_chat.get_view(cid) {
+            .Some(xs) => !xs.is_empty()
+            .None => false
+        }
+        if has_msgs {
+            if most > 0.0 {
+                let gap = most - shown
+                if gap > 0.5 {
+                    let _ = scene.eph.scroll_by(scroll_id, gap, most, now_ns)
+                    cur = most
+                    moved = true
+                }
+            }
+            s.scroll_needs_initial_bottom = false
+            s.snap_bottom_before_paint = false
+            s.smooth_scroll_to_bottom = false
+            s.stick_to_bottom = true
+        }
+    } else if s.pending_jump_chat_id == .Some(cid) && s.pending_jump_msg_id > 0 {
+        let target_id = s.pending_jump_msg_id
+        let msg_wrap_id = scroll_id.child("mb_wrap_${target_id}")
+        match (scene.rect_of(scroll_id), scene.rect_of(msg_wrap_id)) {
+            (.Some(sr_rect), .Some(mr_rect)) => {
+                // `Scene.rect_of` returns `shown.presented`, which is shifted by `-scroll_at(scroll_id)`.
+                let raw_target = shown + (mr_rect.y - sr_rect.y) - (sr_rect.h - mr_rect.h) * 0.5
+                let target_y = if raw_target < 0.0 {
+                    0.0
+                } else if raw_target > most {
+                    most
+                } else {
+                    raw_target
+                }
+                s.pending_jump_chat_id = .None
+                s.pending_jump_msg_id = 0
+                s.pending_jump_fetch_requested = false
+                s.highlighted_msg_id = .Some(target_id)
+                s.highlight_until_ns = now_ns + JUMP_HIGHLIGHT_DURATION_NS
+                if s.reduced_motion || (target_y - shown).abs() <= 0.5 {
+                    let _ = scene.eph.scroll_by(scroll_id, target_y - shown, most, now_ns)
+                    cur = scene.scroll_of(scroll_id)
+                    s.scroll_anim_active = false
+                    moved = true
+                } else {
+                    s.scroll_anim_active = true
+                    s.scroll_anim_start_y = shown
+                    s.scroll_anim_target_y = target_y
+                    s.scroll_anim_start_ns = now_ns
+                }
+            }
+            _ => {}
+        }
+    } else if s.scroll_anim_active {
+        let t_raw: f32 = if now_ns <= s.scroll_anim_start_ns {
+            0.0
+        } else {
+            let elapsed = (now_ns - s.scroll_anim_start_ns).to_f32()
+            let dur = SCROLL_JUMP_DURATION_NS.to_f32()
+            if elapsed >= dur { 1.0 } else { elapsed / dur }
+        }
+        let inv = 1.0 - t_raw
+        let eased = 1.0 - inv * inv * inv
+        let clamped_goal = if s.scroll_anim_target_y < 0.0 {
+            0.0
+        } else if s.scroll_anim_target_y > most {
+            most
+        } else {
+            s.scroll_anim_target_y
+        }
+        let desired = s.scroll_anim_start_y + (clamped_goal - s.scroll_anim_start_y) * eased
+        let dy = desired - shown
+        if dy.abs() > 0.01 {
+            let _ = scene.eph.scroll_by(scroll_id, dy, most, now_ns)
+            cur = scene.scroll_of(scroll_id)
             moved = true
         }
-    } else if most > s.last_scroll_most + 1.0 && s.last_scroll_most > 0.0 {
-        let delta = most - s.last_scroll_most
-        let _ = scene.eph.scroll_by(scroll_id, delta, most, now_ns)
-        cur = cur + delta
-        moved = true
+        if t_raw >= 1.0 || (clamped_goal - cur).abs() <= 0.5 {
+            let rem = clamped_goal - cur
+            if rem.abs() > 0.01 {
+                let _ = scene.eph.scroll_by(scroll_id, rem, most, now_ns)
+                cur = scene.scroll_of(scroll_id)
+                moved = true
+            }
+            s.scroll_anim_active = false
+        }
+    } else if s.stick_to_bottom {
+        let gap = most - cur
+        let grew = most > s.last_scroll_most + 0.5
+        if most > 0.0 && gap > 0.5 {
+            if s.smooth_scroll_to_bottom {
+                if !s.reduced_motion && gap > 1.5 {
+                    let raw_step = gap * 0.28
+                    let dy = if raw_step < 1.5 { 1.5 } else if raw_step > gap { gap } else { raw_step }
+                    let _ = scene.eph.scroll_by(scroll_id, dy, most, now_ns)
+                    cur = cur + dy
+                    moved = true
+                    if most - cur <= 0.5 {
+                        s.smooth_scroll_to_bottom = false
+                    }
+                } else {
+                    let _ = scene.eph.scroll_by(scroll_id, gap, most, now_ns)
+                    cur = most
+                    s.smooth_scroll_to_bottom = false
+                    moved = true
+                }
+            } else if grew {
+                let _ = scene.eph.scroll_by(scroll_id, gap, most, now_ns)
+                cur = most
+                moved = true
+            }
+        } else {
+            s.smooth_scroll_to_bottom = false
+        }
+    } else if s.pending_prepend_anchor_chat == .Some(cid) {
+        if s.pending_prepend_anchor_base_most > 0.0 && most > s.pending_prepend_anchor_base_most + 0.5 {
+            let delta = most - s.pending_prepend_anchor_base_most
+            let _ = scene.eph.scroll_by(scroll_id, delta, most, now_ns)
+            cur = scene.scroll_of(scroll_id)
+            moved = true
+            s.pending_prepend_anchor_chat = .None
+            s.pending_prepend_anchor_base_most = 0.0
+            s.pending_prepend_anchor_frames = 0u8
+        } else if s.pending_prepend_anchor_frames > 0u8 {
+            s.pending_prepend_anchor_frames -= 1u8
+            if s.pending_prepend_anchor_frames == 0u8 {
+                s.pending_prepend_anchor_chat = .None
+                s.pending_prepend_anchor_base_most = 0.0
+            }
+        } else {
+            s.pending_prepend_anchor_chat = .None
+            s.pending_prepend_anchor_base_most = 0.0
+        }
     }
 
+    // Trigger infinite scroll-up history load when user scrolls near the top
+    if !s.stick_to_bottom
+        && !s.scroll_needs_initial_bottom
+        && !s.scroll_anim_active
+        && s.pending_jump_chat_id is .None
+        && s.pending_prepend_anchor_chat is .None
+        && cur < 320.0
+        && most > 0.0
+        && !is_history_loading(s, cid)
+        && !is_history_exhausted(s, cid)
+    {
+        s.needs_older_history_chat = .Some(cid)
+    }
+
+    s.show_scroll_to_bottom_fab = !s.stick_to_bottom && most - cur > 40.0
     s.last_scroll_y = cur
     s.last_scroll_most = most
     moved
@@ -290,8 +755,14 @@ priv fn draw_auth_screen(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
 
 priv fn draw_messenger(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
     match t.platform {
-        .MacOs => v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, AppMsg.FocusSearch)
-        _ => v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, AppMsg.FocusSearch)
+        .MacOs => {
+            v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, AppMsg.FocusSearch)
+            v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, AppMsg.PasteFromClipboard)
+        }
+        _ => {
+            v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, AppMsg.FocusSearch)
+            v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { ctrl: true }, AppMsg.PasteFromClipboard)
+        }
     }
     v.key(ui.KeyIn.Down, ui.Mods {}, AppMsg.SelectNextChat)
     v.key(ui.KeyIn.Up, ui.Mods {}, AppMsg.SelectPrevChat)
@@ -306,6 +777,9 @@ priv fn draw_messenger(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
         }
     }
 
+    draw_picker_popover(mut v, s.picker, s.rich.media_images, t) { move act =>
+        AppMsg.Picker(move act)
+    }
     draw_context_menu_overlay(s, t, mut v)
 }
 
@@ -488,7 +962,7 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                 w: .Fill
                 h: .Fill
                 pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 66.0 }
-                gap: 1.0
+                gap: 0.0
             }) { mut v =>
                 if chats.is_empty() {
                     let empty_st = v.style(ui.Style {
@@ -511,7 +985,20 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                         v.text("empty_lbl", msg, empty_st)
                     }
                 } else {
-                    for i in 0..chats.len() {
+                    let win = latched_chat_window(
+                        chats.len(),
+                        s.chat_list_win_start,
+                        s.chat_list_win_end,
+                        s.chat_list_scroll_y,
+                        s.chat_list_viewport_h,
+                        TAHOE_CHAT_ROW_STRIDE,
+                        CHAT_LIST_OVERSCAN_ABOVE,
+                        CHAT_LIST_OVERSCAN_BELOW,
+                    )
+                    if win.top_h > 0.0 {
+                        v.rect("chat_top_sp", ui.Box { w: .Fill, h: .Fixed { pt: win.top_h } })
+                    }
+                    for i in win.start_idx..win.end_idx {
                         let chat = chats[i].clone()
                         let cid = chat.id
                         let is_selected = s.selected_chat_id == .Some(cid)
@@ -525,10 +1012,15 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                             .Some(lbl) => lbl
                             .None => ""
                         }
-                        let is_read_last = chat.last_message_is_outgoing && (
-                            (chat.last_message_id > 0 && chat.last_read_outbox_id >= chat.last_message_id)
-                            || is_outgoing_message_read(s.rich, cid, chat.last_message_id)
+                        let show_out_last = should_show_message_receipt(s, chat, chat.last_message_is_outgoing)
+                        let receipt_last = message_receipt_kind(
+                            s,
+                            chat,
+                            chat.last_message_id,
+                            chat.last_message_is_outgoing,
+                            chat.last_message_sending_state,
                         )
+                        let is_read_last = receipt_last is ReceiptKind.Read
                         let sender_prefix = if !chat.last_message_is_outgoing && chat.last_message_sender_id != 0 && chat.last_message_sender_id != cid {
                             match s.users_by_id.lookup(chat.last_message_sender_id) {
                                 .Some(name) => if name == chat.title { "" } else { name }
@@ -544,15 +1036,36 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                             selected: is_selected
                             is_pinned: chat.is_pinned || is_chat_pinned(s.rich, cid)
                             is_muted: chat.is_muted || is_chat_muted(s.rich, cid)
-                            is_outgoing_last: chat.last_message_is_outgoing
+                            is_outgoing_last: show_out_last
                             is_read_last
+                            receipt: receipt_last
                             sender_prefix
                             typing_label
+                            anim_tick: s.anim_tick
+                            reduced_motion: s.reduced_motion
                         }
-                        v.row("cr_wrap_${cid}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                            v.on_right_click(AppMsg.OpenChatMenu(cid))
+                        v.row("cr_wrap_${cid}", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: TAHOE_CHAT_ROW_STRIDE }
+                            pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: CHAT_LIST_ROW_GAP }
+                        }) { mut v =>
                             tahoe_chat_row(mut v, chat, row_meta, t, AppMsg.SelectChat(cid))
                         }
+                        v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                            match ev.kind {
+                                ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                                    ui.Reply.Send(AppMsg.OpenChatMenu {
+                                        chat_id: cid,
+                                        anchor_x: ev.rect.x + ev.x,
+                                        anchor_y: ev.rect.y + ev.y,
+                                    })
+                                }
+                                _ => ui.Reply.Pass
+                            }
+                        }
+                    }
+                    if win.bot_h > 0.0 {
+                        v.rect("chat_bot_sp", ui.Box { w: .Fill, h: .Fixed { pt: win.bot_h } })
                     }
                 }
             }
@@ -657,13 +1170,14 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                         let active_msgs = if s.rich.chat_search_open && !s.rich.chat_search_query.trim().is_empty() {
                             s.rich.chat_search_results.clone()
                         } else {
-                            msgs.clone()
+                            msgs
                         }
 
                         if active_msgs.is_empty() {
                             draw_empty_messages(s, t, mut v)
                         } else {
                             let is_group_chat = chat_has_group_senders(s, chat, active_msgs)
+                            let msg_idx = build_message_index_if_replies(s.rich, active_msgs)
                             for i in 0..active_msgs.len() {
                                 let cur = active_msgs[i].clone()
                                 let cur_day = cur.date / 86400
@@ -696,17 +1210,21 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                     true
                                 }
 
-                                let reply_snippet = match find_reply_preview(s.rich, msgs, cur.id) {
+                                let reply_to_msg_id: i64 = match s.rich.reply_target_by_msg.lookup(cur.id) {
+                                    .Some(rid) if rid > 0 => rid
+                                    _ => 0
+                                }
+                                let reply_snippet = match find_reply_preview_indexed(s.rich, active_msgs, msg_idx, cur.id) {
                                     .Some(sn) => sn
                                     .None => ""
                                 }
                                 let reply_sender = if !reply_snippet.is_empty() {
-                                    find_reply_sender(s, msgs, cur.id)
+                                    find_reply_sender_indexed(s, active_msgs, msg_idx, cur.id)
                                 } else {
                                     ""
                                 }
                                 let reply_seed = if !reply_snippet.is_empty() {
-                                    find_reply_seed(s, msgs, cur.id)
+                                    find_reply_seed_indexed(s, active_msgs, msg_idx, cur.id)
                                 } else {
                                     cur.id
                                 }
@@ -727,13 +1245,25 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                     .None => {}
                                 }
 
+                                let sender_badge = if !cur.is_outgoing && !grouped_prev {
+                                    resolve_sender_badge(s.rich, chat, cur)
+                                } else {
+                                    ""
+                                }
+                                let show_receipt = should_show_message_receipt(s, chat, cur.is_outgoing)
+                                let receipt = message_receipt_kind(s, chat, cur.id, cur.is_outgoing, cur.sending_state)
                                 let bubble_meta = TahoeBubbleMeta {
                                     grouped_with_prev: grouped_prev
                                     is_last_in_group
                                     show_avatar_column: is_group_chat
                                     sender_avatar_raw_id: user_avatar_raw_id(s, cur.sender_user_id)
-                                    is_read: cur.is_outgoing && is_outgoing_message_read(s.rich, chat.id, cur.id)
+                                    sender_badge
+                                    is_edited: cur.edit_date > 0
+                                    is_read: receipt is ReceiptKind.Read
+                                    show_receipt
+                                    receipt
                                     time_label: ""
+                                    reply_to_msg_id
                                     reply_sender
                                     reply_snippet
                                     quote_accent: sender_quote_accent(reply_seed, t.dark)
@@ -744,6 +1274,10 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                     media_h
                                     media_kind
                                     media_file_name
+                                    media_status: media_status_hint(s.rich, cur.id)
+                                    links: message_links(s.rich, cur.id)
+                                    link_preview: message_link_preview(s.rich, cur.id)
+                                    link_preview_thumb_raw_id: message_link_preview_thumb_raw_id(s.rich, cur.id)
                                 }
                                 let display_msg = Message {
                                     id: cur.id,
@@ -753,10 +1287,44 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                     text: cur.text.clone(),
                                     date: if cur.date > 0 { cur.date + s.tz_offset_secs } else { 0 },
                                     sender_user_id: cur.sender_user_id,
+                                    edit_date: cur.edit_date,
+                                    sender_tag: cur.sender_tag.clone(),
+                                    author_signature: cur.author_signature.clone(),
+                                    sending_state: cur.sending_state,
                                 }
-                                v.row("mb_wrap_${cur.id}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                                    v.on_right_click(AppMsg.OpenMessageMenu { chat_id: chat.id, message_id: cur.id })
-                                    tahoe_message_bubble(mut v, display_msg, bubble_meta, t, AppMsg.ToggleActiveMessage(cur.id))
+                                let is_highlighted = s.highlighted_msg_id == .Some(cur.id)
+                                let wrap_bg = if is_highlighted {
+                                    p.accent.with_alpha(if t.dark { 0.22 } else { 0.16 })
+                                } else {
+                                    ui.Color.clear()
+                                }
+                                let wrap_st = v.style(ui.Style {
+                                    bg: .Some(wrap_bg)
+                                    corners: ui.CornerShape.Rounded
+                                    radius: 10.0
+                                })
+                                let jump_reply_msg: Option<AppMsg> = if reply_to_msg_id > 0 {
+                                    .Some(AppMsg.JumpToMessage(reply_to_msg_id))
+                                } else {
+                                    .None
+                                }
+                                v.row("mb_wrap_${cur.id}", ui.Box { style: wrap_st, w: .Fill, h: .Hug }) { mut v =>
+                                    tahoe_message_bubble(mut v, display_msg, bubble_meta, t, AppMsg.ToggleActiveMessage(cur.id), move jump_reply_msg) { url =>
+                                        AppMsg.OpenUrl(url.clone())
+                                    }
+                                }
+                                v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                                    match ev.kind {
+                                        ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                                            ui.Reply.Send(AppMsg.OpenMessageMenu {
+                                                chat_id: chat.id,
+                                                message_id: cur.id,
+                                                anchor_x: ev.rect.x + ev.x,
+                                                anchor_y: ev.rect.y + ev.y,
+                                            })
+                                        }
+                                        _ => ui.Reply.Pass
+                                    }
                                 }
 
                                 draw_message_reactions_row(s, chat.id, cur, t, mut v)
@@ -777,7 +1345,11 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                             chat.id,
                             chat.title,
                             header_sub,
-                            is_typing,
+                            TahoeHeaderTyping {
+                                active: is_typing
+                                anim_tick: s.anim_tick
+                                reduced_motion: s.reduced_motion
+                            },
                             chat_avatar_raw_id(s, chat),
                             t,
                             AppMsg.ToggleChatSearch,
@@ -785,12 +1357,17 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                         )
                         match move pinned_opt {
                             .Some(pin) => {
+                                let pin_jump = if pin.message_id > 0 {
+                                    AppMsg.JumpToMessage(pin.message_id)
+                                } else {
+                                    AppMsg.JumpToPinned
+                                }
                                 tahoe_pinned_banner(
                                     mut v,
                                     pin.text,
                                     t,
-                                    AppMsg.JumpToPinned,
-                                    AppMsg.JumpToPinned,
+                                    pin_jump.clone(),
+                                    pin_jump,
                                 )
                             }
                             .None => {}
@@ -810,7 +1387,7 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                         }
                     }
 
-                    // Layer 2: Floating bottom Liquid Glass composer (+ optional reply/edit bar)
+                    // Layer 2: Floating bottom Liquid Glass composer (+ optional reply/edit bar & scroll-to-bottom FAB)
                     v.col("bottom_chrome", ui.Box {
                         style: passthrough_st
                         w: .Fill
@@ -819,6 +1396,17 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                         pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 2.0 }
                         gap: 6.0
                     }) { mut v =>
+                        if s.show_scroll_to_bottom_fab {
+                            v.row("scroll_fab_row", ui.Box {
+                                style: passthrough_st
+                                w: .Fill
+                                h: .Hug
+                                justify: .End
+                                pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 4.0 }
+                            }) { mut v =>
+                                scroll_to_bottom_fab(mut v, t, AppMsg.ScrollToBottom)
+                            }
+                        }
                         match s.rich.composer_mode {
                             ComposerMode.Normal => {}
                             ComposerMode.Replying { sender, snippet, .. } => {
@@ -828,14 +1416,24 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                 composer_mode_bar(mut v, "Editing message", original_text, t, AppMsg.CancelComposerMode)
                             }
                         }
+                        match s.pending_photo {
+                            .Some(photo) => {
+                                pending_photo_chip(mut v, "pending_photo_chip", photo.clone(), t, AppMsg.ClearPendingPhoto)
+                            }
+                            .None => {}
+                        }
                         v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SendMessage)
                         tahoe_floating_composer(
                             mut v,
                             s.composer_text,
+                            TahoeComposerFlags {
+                                has_attachment: s.pending_photo.is_some()
+                                picker_open: s.picker.open
+                            },
                             t,
                             |move text| AppMsg.SetComposer(move text),
-                            AppMsg.StatusNotice("Attachments coming soon"),
-                            AppMsg.StatusNotice("Emoji picker coming soon"),
+                            AppMsg.AttachImage,
+                            AppMsg.TogglePicker,
                             AppMsg.SendMessage,
                             AppMsg.StatusNotice("Voice notes coming soon"),
                         )
@@ -921,7 +1519,7 @@ priv fn draw_sidebar(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                 w: .Fill
                 h: .Fill
                 pad: ui.Insets.xy(SPACE_SM, SPACE_XS)
-                gap: 2.0
+                gap: 0.0
             }) { mut v =>
                 if chats.is_empty() {
                     let empty_st = v.style(ui.Style {
@@ -942,7 +1540,21 @@ priv fn draw_sidebar(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                         v.text("empty_lbl", msg, empty_st)
                     }
                 } else {
-                    for i in 0..chats.len() {
+                    let stride = chat_list_row_stride(t.platform)
+                    let win = latched_chat_window(
+                        chats.len(),
+                        s.chat_list_win_start,
+                        s.chat_list_win_end,
+                        s.chat_list_scroll_y,
+                        s.chat_list_viewport_h,
+                        stride,
+                        CHAT_LIST_OVERSCAN_ABOVE,
+                        CHAT_LIST_OVERSCAN_BELOW,
+                    )
+                    if win.top_h > 0.0 {
+                        v.rect("chat_top_sp", ui.Box { w: .Fill, h: .Fixed { pt: win.top_h } })
+                    }
+                    for i in win.start_idx..win.end_idx {
                         let chat = chats[i].clone()
                         let cid = chat.id
                         let is_selected = s.selected_chat_id == .Some(cid)
@@ -958,11 +1570,27 @@ priv fn draw_sidebar(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                             is_pinned: chat.is_pinned || is_chat_pinned(s.rich, cid)
                             is_muted: chat.is_muted || is_chat_muted(s.rich, cid)
                             typing_label
+                            anim_tick: s.anim_tick
+                            reduced_motion: s.reduced_motion
                         }
-                        v.row("cr_wrap_${cid}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                            v.on_right_click(AppMsg.OpenChatMenu(cid))
+                        v.row("cr_wrap_${cid}", ui.Box { w: .Fill, h: .Fixed { pt: stride } }) { mut v =>
                             chat_row(mut v, chat, row_meta, t, AppMsg.SelectChat(cid))
                         }
+                        v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                            match ev.kind {
+                                ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                                    ui.Reply.Send(AppMsg.OpenChatMenu {
+                                        chat_id: cid,
+                                        anchor_x: ev.rect.x + ev.x,
+                                        anchor_y: ev.rect.y + ev.y,
+                                    })
+                                }
+                                _ => ui.Reply.Pass
+                            }
+                        }
+                    }
+                    if win.bot_h > 0.0 {
+                        v.rect("chat_bot_sp", ui.Box { w: .Fill, h: .Fixed { pt: win.bot_h } })
                     }
                 }
             }
@@ -1035,13 +1663,18 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
 
                 match pinned_message_for(s.rich, chat.id) {
                     .Some(pin) => {
+                        let pin_jump = if pin.message_id > 0 {
+                            AppMsg.JumpToMessage(pin.message_id)
+                        } else {
+                            AppMsg.JumpToPinned
+                        }
                         v.row("pin_wrap", ui.Box {
                             style: surface_st
                             w: .Fill
                             h: .Hug
                             pad: ui.Insets.xy(SPACE_LG, SPACE_XS)
                         }) { mut v =>
-                            tahoe_pinned_banner(mut v, pin.text, t, AppMsg.JumpToPinned, AppMsg.JumpToPinned)
+                            tahoe_pinned_banner(mut v, pin.text, t, pin_jump.clone(), pin_jump)
                         }
                         v.rect("pin_div", ui.Box { style: border_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
                     }
@@ -1073,6 +1706,8 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                     overscroll: ui.Overscroll.Stretch
                     scroll_fade_top: 18u8
                 })
+                let fab_overlay_st = v.style(ui.Style { blocks_input: false })
+                v.stack("pane_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 v.scroll("msg_list_${chat.id}", ui.Box {
                     style: msg_list_st
                     w: .Fill
@@ -1086,11 +1721,12 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                     let active_msgs = if s.rich.chat_search_open && !s.rich.chat_search_query.trim().is_empty() {
                         s.rich.chat_search_results.clone()
                     } else {
-                        msgs.clone()
+                        msgs
                     }
                     if active_msgs.is_empty() {
                         draw_empty_messages(s, t, mut v)
                     } else {
+                        let msg_idx = build_message_index_if_replies(s.rich, active_msgs)
                         for i in 0..active_msgs.len() {
                             let cur = active_msgs[i].clone()
                             let cur_day = cur.date / 86400
@@ -1113,12 +1749,16 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                             } else {
                                 false
                             }
-                            let reply_snippet = match find_reply_preview(s.rich, msgs, cur.id) {
+                            let reply_to_msg_id: i64 = match s.rich.reply_target_by_msg.lookup(cur.id) {
+                                .Some(rid) if rid > 0 => rid
+                                _ => 0
+                            }
+                            let reply_snippet = match find_reply_preview_indexed(s.rich, active_msgs, msg_idx, cur.id) {
                                 .Some(sn) => sn
                                 .None => ""
                             }
                             let reply_sender = if !reply_snippet.is_empty() {
-                                find_reply_sender(s, msgs, cur.id)
+                                find_reply_sender_indexed(s, active_msgs, msg_idx, cur.id)
                             } else {
                                 ""
                             }
@@ -1137,9 +1777,21 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                 }
                                 .None => {}
                             }
+                            let sender_badge = if !cur.is_outgoing && !grouped {
+                                resolve_sender_badge(s.rich, chat, cur)
+                            } else {
+                                ""
+                            }
+                            let show_receipt = should_show_message_receipt(s, chat, cur.is_outgoing)
+                            let receipt = message_receipt_kind(s, chat, cur.id, cur.is_outgoing, cur.sending_state)
                             let bubble_meta = BubbleMeta {
                                 grouped_with_prev: grouped
-                                is_read: cur.is_outgoing && is_outgoing_message_read(s.rich, chat.id, cur.id)
+                                is_read: receipt is ReceiptKind.Read
+                                show_receipt
+                                receipt
+                                sender_badge
+                                is_edited: cur.edit_date > 0
+                                reply_to_msg_id
                                 reply_sender
                                 reply_snippet
                                 has_media
@@ -1148,6 +1800,10 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                 media_h
                                 media_kind
                                 media_file_name
+                                media_status: media_status_hint(s.rich, cur.id)
+                                links: message_links(s.rich, cur.id)
+                                link_preview: message_link_preview(s.rich, cur.id)
+                                link_preview_thumb_raw_id: message_link_preview_thumb_raw_id(s.rich, cur.id)
                             }
                             let display_msg = Message {
                                 id: cur.id,
@@ -1157,10 +1813,44 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                 text: cur.text.clone(),
                                 date: cur.date,
                                 sender_user_id: cur.sender_user_id,
+                                edit_date: cur.edit_date,
+                                sender_tag: cur.sender_tag.clone(),
+                                author_signature: cur.author_signature.clone(),
+                                sending_state: cur.sending_state,
                             }
-                            v.row("mb_wrap_${cur.id}", ui.Box { w: .Fill, h: .Hug }) { mut v =>
-                                v.on_right_click(AppMsg.OpenMessageMenu { chat_id: chat.id, message_id: cur.id })
-                                message_bubble(mut v, display_msg, bubble_meta, t, AppMsg.ToggleActiveMessage(cur.id))
+                            let is_highlighted = s.highlighted_msg_id == .Some(cur.id)
+                            let wrap_bg = if is_highlighted {
+                                p.accent.with_alpha(if t.dark { 0.22 } else { 0.16 })
+                            } else {
+                                ui.Color.clear()
+                            }
+                            let wrap_st = v.style(ui.Style {
+                                bg: .Some(wrap_bg)
+                                corners: ui.CornerShape.Rounded
+                                radius: 10.0
+                            })
+                            let jump_reply_msg: Option<AppMsg> = if reply_to_msg_id > 0 {
+                                .Some(AppMsg.JumpToMessage(reply_to_msg_id))
+                            } else {
+                                .None
+                            }
+                            v.row("mb_wrap_${cur.id}", ui.Box { style: wrap_st, w: .Fill, h: .Hug }) { mut v =>
+                                message_bubble(mut v, display_msg, bubble_meta, t, AppMsg.ToggleActiveMessage(cur.id), move jump_reply_msg) { url =>
+                                    AppMsg.OpenUrl(url.clone())
+                                }
+                            }
+                            v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+                                match ev.kind {
+                                    ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                                        ui.Reply.Send(AppMsg.OpenMessageMenu {
+                                            chat_id: chat.id,
+                                            message_id: cur.id,
+                                            anchor_x: ev.rect.x + ev.x,
+                                            anchor_y: ev.rect.y + ev.y,
+                                        })
+                                    }
+                                    _ => ui.Reply.Pass
+                                }
                             }
 
                             if s.rich.hovered_or_active_msg_id == cur.id {
@@ -1208,6 +1898,19 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                         }
                     }
                 }
+                if s.show_scroll_to_bottom_fab {
+                    v.col("scroll_fab_wrap", ui.Box {
+                        style: fab_overlay_st
+                        w: .Fill
+                        h: .Fill
+                        justify: .End
+                        align: .End
+                        pad: ui.Insets { left: 0.0, top: 0.0, right: SPACE_LG, bottom: SPACE_MD }
+                    }) { mut v =>
+                        scroll_to_bottom_fab(mut v, t, AppMsg.ScrollToBottom)
+                    }
+                }
+                }
 
                 match s.rich.composer_mode {
                     ComposerMode.Normal => {}
@@ -1233,6 +1936,20 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                     }
                 }
 
+                match s.pending_photo {
+                    .Some(photo) => {
+                        v.row("pending_photo_wrap", ui.Box {
+                            style: surface_st
+                            w: .Fill
+                            h: .Hug
+                            pad: ui.Insets { left: SPACE_LG, top: SPACE_XS, right: SPACE_LG, bottom: 0.0 }
+                        }) { mut v =>
+                            pending_photo_chip(mut v, "pending_photo_chip", photo.clone(), t, AppMsg.ClearPendingPhoto)
+                        }
+                    }
+                    .None => {}
+                }
+
                 v.rect("composer_div", ui.Box { style: border_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
                 v.row("composer", ui.Box {
                     style: surface_st
@@ -1243,6 +1960,7 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                     gap: SPACE_SM
                     align: .Center
                 }) { mut v =>
+                    icon_toggle_button(mut v, "attach_btn", "+", false, t, AppMsg.AttachImage)
                     let comp_st = v.style(ui.Style {
                         bg: .Some(p.surface_elevated)
                         border_w: HAIRLINE
@@ -1261,6 +1979,7 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                     v.field(COMPOSER_FIELD_KEY, "Write a message...", s.composer_text, comp_spec) { move text =>
                         AppMsg.SetComposer(move text)
                     }
+                    icon_toggle_button(mut v, "emoji_btn", "☺", s.picker.open, t, AppMsg.TogglePicker)
                     v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SendMessage)
                     primary_button(mut v, "send_btn", "Send", t, false, AppMsg.SendMessage)
                 }
@@ -1294,97 +2013,177 @@ priv fn draw_optional_info_drawer(s: AppState, t: DesignTokens, mut v: ui.View<A
     }
 }
 
+priv const CTX_MENU_EDGE_MARGIN: f32 = 8.0
+priv const CTX_MSG_MENU_W: f32 = 228.0
+priv const CTX_MSG_MENU_H_OUTGOING: f32 = 248.0
+priv const CTX_MSG_MENU_H_INCOMING: f32 = 216.0
+priv const CTX_CHAT_MENU_W: f32 = 212.0
+priv const CTX_CHAT_MENU_H: f32 = 192.0
+
+@derive(Copy)
+priv struct CtxMenuPlacement {
+    left: f32
+    top: f32
+    anchor_x: f32
+    anchor_y: f32
+}
+
+priv fn ctx_menu_origin(anchor_x: f32, anchor_y: f32, menu_w: f32, menu_h: f32, vw: f32, vh: f32) -> CtxMenuPlacement {
+    if anchor_x < 0.0 || anchor_y < 0.0 {
+        let cx = if vw > menu_w { (vw - menu_w) * 0.5 } else { CTX_MENU_EDGE_MARGIN }
+        let cy = if vh > menu_h { (vh - menu_h) * 0.5 } else { CTX_MENU_EDGE_MARGIN }
+        return CtxMenuPlacement { left: cx, top: cy, anchor_x: 0.5, anchor_y: 0.5 }
+    }
+    let max_x = if vw > menu_w + CTX_MENU_EDGE_MARGIN { vw - menu_w - CTX_MENU_EDGE_MARGIN } else { CTX_MENU_EDGE_MARGIN }
+    let max_y = if vh > menu_h + CTX_MENU_EDGE_MARGIN { vh - menu_h - CTX_MENU_EDGE_MARGIN } else { CTX_MENU_EDGE_MARGIN }
+    let flip_x = anchor_x + menu_w + CTX_MENU_EDGE_MARGIN > vw && anchor_x - menu_w >= CTX_MENU_EDGE_MARGIN
+    let flip_y = anchor_y + menu_h + CTX_MENU_EDGE_MARGIN > vh && anchor_y - menu_h >= CTX_MENU_EDGE_MARGIN
+    let raw_x = if flip_x { anchor_x - menu_w } else { anchor_x }
+    let raw_y = if flip_y { anchor_y - menu_h } else { anchor_y }
+    let left = if raw_x < CTX_MENU_EDGE_MARGIN { CTX_MENU_EDGE_MARGIN } else if raw_x > max_x { max_x } else { raw_x }
+    let top = if raw_y < CTX_MENU_EDGE_MARGIN { CTX_MENU_EDGE_MARGIN } else if raw_y > max_y { max_y } else { raw_y }
+    CtxMenuPlacement {
+        left
+        top
+        anchor_x: if flip_x { 1.0 } else { 0.0 }
+        anchor_y: if flip_y { 1.0 } else { 0.0 }
+    }
+}
+
 priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
+    let menu_open = !(s.rich.context_menu is ContextMenuState.None)
+    let menu_scale = v.spring("ctx_menu_scale", if menu_open { 1.0 } else { 0.94 }, motion.POP)
     match s.rich.context_menu {
         ContextMenuState.None => {}
-        ContextMenuState.MessageMenu { chat_id, message_id } => {
+        ContextMenuState.MessageMenu { chat_id, message_id, anchor_x, anchor_y } => {
             v.key(ui.KeyIn.Escape, ui.Mods {}, AppMsg.CloseContextMenu)
             let p = t.colors
+            let scrim_alpha: f32 = if t.dark { 0.06 } else { 0.03 }
+            let scrim_wrap_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: false
+            })
             let scrim_st = v.style(ui.Style {
-                bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.22))
+                bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha))
                 overlay: true
+                blocks_input: true
             })
-            let card_bg = if t.platform is .MacOs { p.glass_pill_bg } else { p.surface_elevated }
-            let menu_st = v.style(ui.Style {
-                bg: .Some(card_bg)
-                border_w: HAIRLINE
-                border: .Some(p.border_strong)
-                corners: ui.CornerShape.Squircle
-                radius: 14.0
-                pad: ui.Insets.all(6.0)
-                overlay: true
-                shadow_blur: 18.0
-                shadow_dy: 6.0
-                shadow_alpha: 0.40
-                fade_enter: true
-                enter_dy: 4.0
-                transition: ui.Transition.Curve(motion.SWIFT.enter)
-            })
+            let card_bg = if t.dark { p.surface_elevated.with_alpha(0.96) } else { p.surface_elevated.with_alpha(0.97) }
             let msg_opt = find_message_by_id(s, chat_id, message_id)
-            v.col("ctx_scrim", ui.Box {
-                style: scrim_st
-                w: .Fill
-                h: .Fill
-                justify: .Center
-                align: .Center
-            }) { mut v =>
-                v.on_click(AppMsg.CloseContextMenu)
-                v.on_right_click(AppMsg.CloseContextMenu)
+            let vw = v.width()
+            let vh = v.height()
+            v.stack("ctx_scrim", ui.Box { style: scrim_wrap_st, w: .Fill, h: .Fill }) { mut v =>
+                v.row("ctx_backdrop", ui.Box {
+                    style: scrim_st
+                    w: .Fill
+                    h: .Fill
+                }) { mut v =>
+                    v.on_click(AppMsg.CloseContextMenu)
+                    v.on_right_click(AppMsg.CloseContextMenu)
+                }
 
                 match move msg_opt {
                     .None => {}
                     .Some(msg) => {
+                        let first_link = first_message_link_url(s.rich, message_id)
+                        let link_extra_h: f32 = if first_link is .Some(_) { 32.0 } else { 0.0 }
+                        let est_h = (if msg.is_outgoing { CTX_MSG_MENU_H_OUTGOING } else { CTX_MSG_MENU_H_INCOMING }) + link_extra_h
+                        let place = ctx_menu_origin(anchor_x, anchor_y, CTX_MSG_MENU_W, est_h, vw, vh)
+                        let menu_st = v.style(ui.Style {
+                            bg: .Some(card_bg)
+                            border_w: HAIRLINE
+                            border: .Some(p.border_strong)
+                            corners: ui.CornerShape.Squircle
+                            radius: 14.0
+                            pad: ui.Insets.all(6.0)
+                            overlay: true
+                            blocks_input: true
+                            frost: 0.72
+                            shadow_blur: 24.0
+                            shadow_dy: 10.0
+                            shadow_alpha: 0.44
+                            scale: menu_scale
+                            anchor_x: place.anchor_x
+                            anchor_y: place.anchor_y
+                            fade_enter: true
+                            fade_exit: true
+                            enter_dy: 4.0
+                            transition: ui.Transition.Curve(motion.POP.enter)
+                        })
                         let sender = resolve_sender_name(s, msg)
                         let snippet = if msg.text.trim().is_empty() { "[Media]" } else { msg.text.clone() }
-                        v.col("ctx_menu", ui.Box {
-                            style: menu_st
-                            w: .Fixed { pt: 228.0 }
-                            h: .Hug
-                            gap: 2.0
+                        v.col("ctx_anchor", ui.Box {
+                            style: scrim_wrap_st
+                            w: .Fill
+                            h: .Fill
+                            pad: ui.Insets { left: place.left, top: place.top, right: 0.0, bottom: 0.0 }
                         }) { mut v =>
-                            // Quick reactions bar
-                            v.row("ctx_rx", ui.Box {
-                                w: .Fill
+                            v.col("ctx_menu", ui.Box {
+                                style: menu_st
+                                w: .Fixed { pt: CTX_MSG_MENU_W }
                                 h: .Hug
-                                pad: ui.Insets.xy(4.0, 4.0)
-                                gap: 4.0
-                                justify: .SpaceEvenly
-                                align: .Center
+                                gap: 2.0
                             }) { mut v =>
-                                ctx_rx_btn(mut v, "rx_up", "👍", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "👍" })
-                                ctx_rx_btn(mut v, "rx_heart", "❤️", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "❤️" })
-                                ctx_rx_btn(mut v, "rx_fire", "🔥", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "🔥" })
-                                ctx_rx_btn(mut v, "rx_joy", "😂", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "😂" })
-                            }
-                            ctx_menu_sep(mut v, "sep_top", t)
-                            ctx_menu_item(mut v, "mi_reply", "Reply", false, t, AppMsg.StartReply {
-                                message_id,
-                                sender,
-                                snippet,
-                            })
-                            ctx_menu_item(mut v, "mi_copy", "Copy Text", false, t, AppMsg.CopyMessageText(msg.text.clone()))
-                            if msg.is_outgoing {
-                                ctx_menu_item(mut v, "mi_edit", "Edit", false, t, AppMsg.StartEdit {
+                                // Quick reactions bar
+                                v.row("ctx_rx", ui.Box {
+                                    w: .Fill
+                                    h: .Hug
+                                    pad: ui.Insets.xy(4.0, 4.0)
+                                    gap: 4.0
+                                    justify: .SpaceEvenly
+                                    align: .Center
+                                }) { mut v =>
+                                    ctx_rx_btn(mut v, "rx_up", "👍", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "👍" })
+                                    ctx_rx_btn(mut v, "rx_heart", "❤️", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "❤️" })
+                                    ctx_rx_btn(mut v, "rx_fire", "🔥", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "🔥" })
+                                    ctx_rx_btn(mut v, "rx_joy", "😂", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "😂" })
+                                }
+                                ctx_menu_sep(mut v, "sep_top", t)
+                                ctx_menu_item(mut v, "mi_reply", "Reply", false, t, AppMsg.StartReply {
                                     message_id,
-                                    original_text: msg.text.clone(),
+                                    sender,
+                                    snippet,
                                 })
+                                ctx_menu_item(mut v, "mi_copy", "Copy Text", false, t, AppMsg.CopyMessageText(msg.text.clone()))
+                                match move first_link {
+                                    .Some(url) => {
+                                        ctx_menu_item(mut v, "mi_open_link", "Open Link", false, t, AppMsg.OpenUrl(url))
+                                    }
+                                    .None => {}
+                                }
+                                if msg.is_outgoing {
+                                    ctx_menu_item(mut v, "mi_edit", "Edit", false, t, AppMsg.StartEdit {
+                                        message_id,
+                                        original_text: msg.text.clone(),
+                                    })
+                                }
+                                ctx_menu_item(mut v, "mi_pin", "Pin Message", false, t, AppMsg.PinMessage { chat_id, message_id })
+                                ctx_menu_sep(mut v, "sep_del", t)
+                                ctx_menu_item(mut v, "mi_del", "Delete", true, t, AppMsg.DeleteMessage { chat_id, message_id })
                             }
-                            ctx_menu_item(mut v, "mi_pin", "Pin Message", false, t, AppMsg.PinMessage { chat_id, message_id })
-                            ctx_menu_sep(mut v, "sep_del", t)
-                            ctx_menu_item(mut v, "mi_del", "Delete", true, t, AppMsg.DeleteMessage { chat_id, message_id })
                         }
                     }
                 }
             }
         }
-        ContextMenuState.ChatMenu { chat_id } => {
+        ContextMenuState.ChatMenu { chat_id, anchor_x, anchor_y } => {
             v.key(ui.KeyIn.Escape, ui.Mods {}, AppMsg.CloseContextMenu)
             let p = t.colors
-            let scrim_st = v.style(ui.Style {
-                bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.22))
+            let scrim_alpha: f32 = if t.dark { 0.06 } else { 0.03 }
+            let scrim_wrap_st = v.style(ui.Style {
                 overlay: true
+                blocks_input: false
             })
-            let card_bg = if t.platform is .MacOs { p.glass_pill_bg } else { p.surface_elevated }
+            let scrim_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, scrim_alpha))
+                overlay: true
+                blocks_input: true
+            })
+            let card_bg = if t.dark { p.surface_elevated.with_alpha(0.96) } else { p.surface_elevated.with_alpha(0.97) }
+            let chat_opt = find_chat_by_id(s, chat_id)
+            let vw = v.width()
+            let vh = v.height()
+            let place = ctx_menu_origin(anchor_x, anchor_y, CTX_CHAT_MENU_W, CTX_CHAT_MENU_H, vw, vh)
             let menu_st = v.style(ui.Style {
                 bg: .Some(card_bg)
                 border_w: HAIRLINE
@@ -1393,41 +2192,53 @@ priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<A
                 radius: 14.0
                 pad: ui.Insets.all(6.0)
                 overlay: true
-                shadow_blur: 18.0
-                shadow_dy: 6.0
-                shadow_alpha: 0.40
+                blocks_input: true
+                frost: 0.72
+                shadow_blur: 24.0
+                shadow_dy: 10.0
+                shadow_alpha: 0.44
+                scale: menu_scale
+                anchor_x: place.anchor_x
+                anchor_y: place.anchor_y
                 fade_enter: true
+                fade_exit: true
                 enter_dy: 4.0
-                transition: ui.Transition.Curve(motion.SWIFT.enter)
+                transition: ui.Transition.Curve(motion.POP.enter)
             })
-            let chat_opt = find_chat_by_id(s, chat_id)
-            v.col("ctx_scrim", ui.Box {
-                style: scrim_st
-                w: .Fill
-                h: .Fill
-                justify: .Center
-                align: .Center
-            }) { mut v =>
-                v.on_click(AppMsg.CloseContextMenu)
-                v.on_right_click(AppMsg.CloseContextMenu)
+            v.stack("ctx_scrim", ui.Box { style: scrim_wrap_st, w: .Fill, h: .Fill }) { mut v =>
+                v.row("ctx_backdrop", ui.Box {
+                    style: scrim_st
+                    w: .Fill
+                    h: .Fill
+                }) { mut v =>
+                    v.on_click(AppMsg.CloseContextMenu)
+                    v.on_right_click(AppMsg.CloseContextMenu)
+                }
 
                 match move chat_opt {
                     .None => {}
                     .Some(chat) => {
                         let pinned = chat.is_pinned || is_chat_pinned(s.rich, chat_id)
                         let muted = chat.is_muted || is_chat_muted(s.rich, chat_id)
-                        v.col("ctx_menu", ui.Box {
-                            style: menu_st
-                            w: .Fixed { pt: 212.0 }
-                            h: .Hug
-                            gap: 2.0
+                        v.col("ctx_anchor", ui.Box {
+                            style: scrim_wrap_st
+                            w: .Fill
+                            h: .Fill
+                            pad: ui.Insets { left: place.left, top: place.top, right: 0.0, bottom: 0.0 }
                         }) { mut v =>
-                            ctx_menu_item(mut v, "ci_pin", if pinned { "Unpin" } else { "Pin" }, false, t, AppMsg.ToggleChatPin(chat_id))
-                            ctx_menu_item(mut v, "ci_mute", if muted { "Unmute" } else { "Mute" }, false, t, AppMsg.ToggleChatMute(chat_id))
-                            ctx_menu_item(mut v, "ci_read", "Mark as Read", false, t, AppMsg.MarkChatRead(chat_id))
-                            ctx_menu_item(mut v, "ci_arch", if chat.is_archived { "Unarchive" } else { "Archive" }, false, t, AppMsg.ToggleChatArchive(chat_id))
-                            ctx_menu_sep(mut v, "sep_info", t)
-                            ctx_menu_item(mut v, "ci_info", "Chat Info", false, t, AppMsg.OpenChatInfoFor(chat_id))
+                            v.col("ctx_menu", ui.Box {
+                                style: menu_st
+                                w: .Fixed { pt: CTX_CHAT_MENU_W }
+                                h: .Hug
+                                gap: 2.0
+                            }) { mut v =>
+                                ctx_menu_item(mut v, "ci_pin", if pinned { "Unpin" } else { "Pin" }, false, t, AppMsg.ToggleChatPin(chat_id))
+                                ctx_menu_item(mut v, "ci_mute", if muted { "Unmute" } else { "Mute" }, false, t, AppMsg.ToggleChatMute(chat_id))
+                                ctx_menu_item(mut v, "ci_read", "Mark as Read", false, t, AppMsg.MarkChatRead(chat_id))
+                                ctx_menu_item(mut v, "ci_arch", if chat.is_archived { "Unarchive" } else { "Archive" }, false, t, AppMsg.ToggleChatArchive(chat_id))
+                                ctx_menu_sep(mut v, "sep_info", t)
+                                ctx_menu_item(mut v, "ci_info", "Chat Info", false, t, AppMsg.OpenChatInfoFor(chat_id))
+                            }
                         }
                     }
                 }
@@ -1438,25 +2249,29 @@ priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<A
 
 priv fn ctx_rx_btn(mut v: ui.View<AppMsg>, key: str, emoji: str, t: DesignTokens, move msg: AppMsg) {
     let hover = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.12) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.08) }
+    let pressed = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.18) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.12) }
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        pressed_opacity: .Some(0.72)
         corners: ui.CornerShape.Circle
         overlay: true
+        transition: ui.Transition.Curve(motion.INSTANT.enter)
     })
     v.row(key, ui.Box {
         style: st
-        w: .Fixed { pt: 36.0 }
-        h: .Fixed { pt: 32.0 }
+        w: .Fixed { pt: 40.0 }
+        h: .Fixed { pt: 34.0 }
         justify: .Center
         align: .Center
     }) { mut v =>
         v.on_click(move msg)
         let lbl_st = v.style(ui.Style {
             color: .Some(t.colors.text_primary)
-            font: ui.Font.sized(16.0, ui.FACE_REGULAR)
+            font: ui.Font.aligned(17.0, ui.FACE_REGULAR, .Center)
         })
-        v.text("e", emoji, lbl_st)
+        v.text_box("e", emoji, .Fixed { pt: 34.0 }, .Fixed { pt: 24.0 }, lbl_st)
     }
 }
 
@@ -1470,13 +2285,17 @@ priv fn ctx_menu_item(
 ) {
     let p = t.colors
     let hover = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.10) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.06) }
+    let pressed = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.16) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.10) }
     let row_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        pressed_opacity: .Some(0.72)
         corners: ui.CornerShape.Squircle
         radius: 8.0
-        pad: ui.Insets.xy(10.0, 7.0)
+        pad: ui.Insets.xy(10.0, 6.0)
         overlay: true
+        transition: ui.Transition.Curve(motion.INSTANT.enter)
     })
     v.row(key, ui.Box {
         style: row_st
@@ -1490,7 +2309,7 @@ priv fn ctx_menu_item(
             color: .Some(ink)
             font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
         })
-        v.text("lbl", label, lbl_st)
+        v.text_box("lbl", label, .Fill, .Hug, lbl_st)
     }
 }
 
@@ -1669,7 +2488,7 @@ priv fn platform_status_label(p: PlatformStyle) -> str {
 }
 
 priv fn chat_last_date(s: AppState, chat_id: i64) -> i64 {
-    match s.messages_by_chat.lookup(chat_id) {
+    match s.messages_by_chat.get_view(chat_id) {
         .Some(xs) => {
             if xs.is_empty() { 0 } else { xs[xs.len() - 1].date }
         }
@@ -1677,35 +2496,66 @@ priv fn chat_last_date(s: AppState, chat_id: i64) -> i64 {
     }
 }
 
-priv fn find_reply_sender(s: AppState, msgs: Vec<Message>, msg_id: i64) -> str {
+priv fn find_reply_sender_indexed(
+    s: AppState,
+    msgs: Vec<Message>,
+    msg_idx: Map<i64, u64>,
+    msg_id: i64,
+) -> str {
     let target_id = match s.rich.reply_target_by_msg.lookup(msg_id) {
-        .Some(id) => id
-        .None => return ""
+        .Some(id) if id > 0 => id
+        _ => return ""
     }
-    for i in 0..msgs.len() {
-        if msgs[i].id == target_id {
-            return resolve_sender_name(s, msgs[i])
-        }
+    match msg_idx.lookup(target_id) {
+        .Some(i) if i < msgs.len() => resolve_sender_name(s, msgs[i])
+        _ => ""
     }
-    ""
 }
 
-priv fn find_reply_seed(s: AppState, msgs: Vec<Message>, msg_id: i64) -> i64 {
+priv fn find_reply_seed_indexed(
+    s: AppState,
+    msgs: Vec<Message>,
+    msg_idx: Map<i64, u64>,
+    msg_id: i64,
+) -> i64 {
     let target_id = match s.rich.reply_target_by_msg.lookup(msg_id) {
-        .Some(id) => id
-        .None => return msg_id
+        .Some(id) if id > 0 => id
+        _ => return msg_id
     }
-    for i in 0..msgs.len() {
-        if msgs[i].id == target_id {
-            return if msgs[i].sender_user_id != 0 { msgs[i].sender_user_id } else { msgs[i].id }
+    match msg_idx.lookup(target_id) {
+        .Some(i) if i < msgs.len() => {
+            if msgs[i].sender_user_id != 0 { msgs[i].sender_user_id } else { msgs[i].id }
         }
+        _ => target_id
     }
-    target_id
 }
 
 priv fn find_selected_chat(s: AppState) -> Option<Chat> {
     match s.selected_chat_id {
         .None => .None
         .Some(cid) => find_chat_by_id(s, cid)
+    }
+}
+
+priv fn message_receipt_kind(
+    s: AppState,
+    chat: Chat,
+    msg_id: i64,
+    is_outgoing: bool,
+    sending_state: SendingState,
+) -> ReceiptKind {
+    if !should_show_message_receipt(s, chat, is_outgoing) {
+        return ReceiptKind.None
+    }
+    match sending_state {
+        SendingState.Pending => ReceiptKind.Sending
+        SendingState.Failed => ReceiptKind.Failed
+        SendingState.Sent => {
+            if message_is_read_by_peer(s, chat, msg_id, is_outgoing, sending_state) {
+                ReceiptKind.Read
+            } else {
+                ReceiptKind.Sent
+            }
+        }
     }
 }

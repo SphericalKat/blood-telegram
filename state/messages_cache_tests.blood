@@ -1,0 +1,212 @@
+namespace blood_telegram
+
+test "messages_cache_file_path joins data_dir cleanly" {
+    assert messages_cache_file_path("") == "messages_cache.json"
+    assert messages_cache_file_path("/tmp/bt") == "/tmp/bt/messages_cache.json"
+}
+
+test "messages_cache round-trips chats, messages, and users with escaping and int64 ids" {
+    let snap = new_messages_snapshot()
+    snap.chats.push(Chat {
+        id: -1001234567890
+        title: "Core \"Dev\" Team"
+        last_message: "line1\nline2"
+        unread_count: 4
+        order: 7456789012345678
+        last_date: 1798567200
+        photo_file_id: 42
+        photo_local_path: "/tmp/avatar.jpg"
+        last_message_id: 9999999
+        last_message_is_outgoing: true
+        last_message_sender_id: 77
+        last_read_outbox_id: 9999990
+        is_muted: true
+        is_pinned: true
+        is_archived: false
+        chat_kind: ChatKind.Supergroup
+        group_id: 1234567890
+    })
+    snap.chats.push(Chat {
+        id: 202
+        title: "Archived Old"
+        last_message: "bye"
+        unread_count: 0
+        order: 100
+        last_date: 1700000000
+        is_archived: true
+    })
+
+    let msgs: Vec<Message> = [
+        Message {
+            id: 20
+            chat_id: -1001234567890
+            sender_name: "You"
+            is_outgoing: true
+            text: "second \"quoted\"\nmsg"
+            date: 200
+            sender_user_id: 1
+        },
+        Message {
+            id: 10
+            chat_id: -1001234567890
+            sender_name: "Ada"
+            is_outgoing: false
+            text: "first"
+            date: 100
+            sender_user_id: 77
+            edit_date: 150
+            sender_tag: "owner"
+            author_signature: "Ada S."
+        },
+    ]
+    snap.messages_by_chat.insert(-1001234567890, move msgs)
+    snap.users_by_id.insert(77, "Ada Lovelace")
+    snap.users_by_id.insert(1, "You")
+
+    let encoded = encode_messages_cache(snap)
+    let decoded = decode_messages_cache(encoded)
+
+    assert decoded.chats.len() == 2
+    assert decoded.chats[0].id == -1001234567890
+    assert decoded.chats[0].title == "Core \"Dev\" Team"
+    assert decoded.chats[0].last_message == "line1\nline2"
+    assert decoded.chats[0].unread_count == 4
+    assert decoded.chats[0].order == 7456789012345678
+    assert decoded.chats[0].last_date == 1798567200
+    assert decoded.chats[0].photo_file_id == 42
+    assert decoded.chats[0].photo_local_path == "/tmp/avatar.jpg"
+    assert decoded.chats[0].last_message_id == 9999999
+    assert decoded.chats[0].last_message_is_outgoing
+    assert decoded.chats[0].last_message_sender_id == 77
+    assert decoded.chats[0].last_read_outbox_id == 9999990
+    assert decoded.chats[0].is_muted
+    assert decoded.chats[0].is_pinned
+    assert !decoded.chats[0].is_archived
+    assert decoded.chats[0].chat_kind is ChatKind.Supergroup
+    assert decoded.chats[0].group_id == 1234567890
+
+    assert decoded.chats[1].id == 202
+    assert decoded.chats[1].is_archived
+
+    match decoded.messages_by_chat.lookup(-1001234567890) {
+        .Some(restored) => {
+            assert restored.len() == 2
+            assert restored[0].id == 10
+            assert restored[0].text == "first"
+            assert restored[0].sender_user_id == 77
+            assert restored[0].edit_date == 150
+            assert restored[0].sender_tag == "owner"
+            assert restored[0].author_signature == "Ada S."
+            assert restored[1].id == 20
+            assert restored[1].text == "second \"quoted\"\nmsg"
+            assert restored[1].is_outgoing
+        }
+        .None => assert false
+    }
+
+    assert decoded.users_by_id.lookup(77) == .Some("Ada Lovelace")
+    assert decoded.users_by_id.lookup(1) == .Some("You")
+}
+
+test "messages_cache enforces 60 chat and 50 message-per-chat caps keeping newest" {
+    let snap = new_messages_snapshot()
+    for ci in 1..66 {
+        let cid = ci.to_i64()
+        snap.chats.push(Chat {
+            id: cid
+            title: "Chat $cid"
+            last_message: ""
+            unread_count: 0
+            order: cid * 10
+        })
+        let msgs: Vec<Message> = []
+        for mi in 1..61 {
+            let mid = mi.to_i64()
+            msgs.push(Message {
+                id: mid
+                chat_id: cid
+                sender_name: "U"
+                is_outgoing: false
+                text: "m$mid"
+                date: mid * 100
+            })
+        }
+        snap.messages_by_chat.insert(cid, move msgs)
+    }
+
+    let decoded = decode_messages_cache(encode_messages_cache(snap))
+    assert decoded.chats.len() == 65
+    assert decoded.chats[0].id == 65
+    assert decoded.messages_by_chat.len() == MAX_CACHED_MESSAGE_CHATS
+
+    // Top-order chat (65) kept its newest 50 messages (11..60).
+    match decoded.messages_by_chat.lookup(65) {
+        .Some(xs) => {
+            assert xs.len() == MAX_CACHED_MSGS_PER_CHAT
+            assert xs[0].id == 11
+            assert xs[49].id == 60
+        }
+        .None => assert false
+    }
+
+    // Lowest-order chats (1..5) were dropped from message cache while keeping metadata.
+    assert decoded.messages_by_chat.lookup(1) is .None
+    assert decoded.messages_by_chat.lookup(5) is .None
+    assert decoded.messages_by_chat.lookup(6) is .Some(_)
+}
+
+test "messages_cache falls back safely on malformed json or wrong version" {
+    let bad = decode_messages_cache("{not valid json")
+    assert bad.chats.is_empty()
+    assert bad.messages_by_chat.is_empty()
+    assert bad.users_by_id.is_empty()
+
+    let wrong_ver = decode_messages_cache("{\"version\":99,\"chats\":[{\"id\":1,\"title\":\"x\"}],\"messages\":[],\"users\":[]}")
+    assert wrong_ver.chats.is_empty()
+    assert wrong_ver.messages_by_chat.is_empty()
+
+    let empty = decode_messages_cache("")
+    assert empty.chats.is_empty()
+}
+
+test "snapshot_messages_cache and apply_messages_cache preserve live chats and restore metadata" {
+    let live = new_app_state()
+    apply_event(mut live, TdEvent.ChatLoaded(Chat {
+        id: -10077
+        title: "Cached Group"
+        last_message: "hello"
+        unread_count: 2
+        order: 500
+        photo_file_id: 19
+        photo_local_path: "/tmp/p19.jpg"
+        last_read_outbox_id: 40
+        is_muted: true
+        is_pinned: true
+        chat_kind: ChatKind.Supergroup
+        group_id: 77
+    }))
+    apply_event(mut live, TdEvent.UserLoaded { id: 9, display_name: "Grace Hopper" })
+    let msgs: Vec<Message> = [
+        Message { id: 42, chat_id: -10077, sender_name: "Grace", is_outgoing: false, text: "hi", date: 100, sender_user_id: 9, sender_tag: "admin" },
+    ]
+    apply_event(mut live, TdEvent.HistoryLoaded { chat_id: -10077, messages: move msgs })
+
+    let json = encode_messages_cache(snapshot_messages_cache(live))
+    let restored = new_app_state()
+    // Pre-seed a newer live version of chat -10077 to verify apply_messages_cache doesn't overwrite it.
+    apply_event(mut restored, TdEvent.ChatLoaded(Chat {
+        id: -10077
+        title: "Live Group Title"
+        last_message: "newer"
+        unread_count: 0
+        order: 600
+    }))
+    apply_messages_cache(mut restored, decode_messages_cache(json))
+    assert restored.chats.len() == 1
+    assert restored.chats[0].title == "Live Group Title"
+    assert restored.file_paths.lookup(19) == .Some("/tmp/p19.jpg")
+    assert is_chat_muted(restored.rich, -10077)
+    assert is_chat_pinned(restored.rich, -10077)
+    assert restored.users_by_id.lookup(9) == .Some("Grace Hopper")
+    assert has_cached_messages(restored, -10077)
+}

@@ -167,7 +167,8 @@ test "chat store manages reactions and reply previews" {
         Message { id: 3, chat_id: 5, sender_name: "Alice", is_outgoing: false, text: "reply", date: 30 },
     ]
     set_message_reply_target(mut store, 3, 1)
-    assert find_reply_preview(store, msgs, 3) == .Some("Hello there")
+    let msg_idx = build_message_index_if_replies(store, msgs)
+    assert find_reply_preview_indexed(store, msgs, msg_idx, 3) == .Some("Hello there")
 
     // Empty text message falls back to media label when registered.
     register_message_media(mut store, 2, InlineMedia {
@@ -177,14 +178,14 @@ test "chat store manages reactions and reply previews" {
         height: 300,
     })
     set_message_reply_target(mut store, 3, 2)
-    assert find_reply_preview(store, msgs, 3) == .Some("[Photo]")
+    assert find_reply_preview_indexed(store, msgs, msg_idx, 3) == .Some("[Photo]")
 
     // Missing target message returns None.
     set_message_reply_target(mut store, 3, 999)
-    assert find_reply_preview(store, msgs, 3) == .None
+    assert find_reply_preview_indexed(store, msgs, msg_idx, 3) == .None
 
     set_message_reply_target(mut store, 3, 0)
-    assert find_reply_preview(store, msgs, 3) == .None
+    assert find_reply_preview_indexed(store, msgs, msg_idx, 3) == .None
 }
 
 test "chat store deduplicates media downloads and uploads and resolves GPU image IDs" {

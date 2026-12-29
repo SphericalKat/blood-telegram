@@ -17,6 +17,7 @@ priv enum TahoeTestMsg {
     Mic
     SelectChat(i64)
     ClickMessage(i64)
+    OpenUrl(str)
 }
 
 @derive(Copy)
@@ -149,7 +150,7 @@ priv fn draw_tahoe_fixture(fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>) {
                 303,
                 "// (Degenerate) Ecchi Chat (and yellow fever enthusiasts)",
                 if fx.is_typing { "Morgan is typing" } else { "42 members" },
-                fx.is_typing,
+                TahoeHeaderTyping { active: fx.is_typing },
                 0u32,
                 t,
                 TahoeTestMsg.HeaderSearch,
@@ -167,12 +168,16 @@ priv fn draw_tahoe_fixture(fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>) {
                     reply_snippet: "Spherical Flying Kat: https://x.com/kitlang..."
                     quote_accent: pink_accent
                     quote_bg: pink_bg
-                }, t, TahoeTestMsg.ClickMessage(1))
+                }, t, TahoeTestMsg.ClickMessage(1), .Some(TahoeTestMsg.JumpPinned)) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
 
                 tahoe_message_bubble(mut v, msg_short_out, TahoeBubbleMeta {
                     is_read: true
                     time_label: "16:57"
-                }, t, TahoeTestMsg.ClickMessage(2))
+                }, t, TahoeTestMsg.ClickMessage(2), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
 
                 tahoe_message_bubble(mut v, msg_long_in, TahoeBubbleMeta {
                     show_avatar_column: true
@@ -183,14 +188,25 @@ priv fn draw_tahoe_fixture(fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>) {
                     reply_snippet: "Also hello from bloodygram"
                     quote_accent: green_accent
                     quote_bg: green_bg
-                }, t, TahoeTestMsg.ClickMessage(4))
+                    links: [MessageLink { label: "Docs", url: "https://example.com/docs" }]
+                    link_preview: .Some(LinkPreviewData {
+                        url: "https://example.com/post"
+                        site_name: "Example"
+                        title: "Example Preview"
+                        description: "A concise preview description."
+                    })
+                }, t, TahoeTestMsg.ClickMessage(4), .Some(TahoeTestMsg.JumpPinned)) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
 
                 tahoe_message_bubble(mut v, msg_short_in, TahoeBubbleMeta {
                     show_avatar_column: true
                     grouped_with_prev: true
                     is_last_in_group: true
                     time_label: "16:58"
-                }, t, TahoeTestMsg.ClickMessage(3))
+                }, t, TahoeTestMsg.ClickMessage(3), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
 
                 tahoe_message_bubble(mut v, msg_media, TahoeBubbleMeta {
                     show_avatar_column: true
@@ -199,12 +215,15 @@ priv fn draw_tahoe_fixture(fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>) {
                     media_kind: "Photo"
                     media_file_name: "sunset.jpg"
                     time_label: "16:59"
-                }, t, TahoeTestMsg.ClickMessage(5))
+                }, t, TahoeTestMsg.ClickMessage(5), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
             }
 
             tahoe_floating_composer(
                 mut v,
                 draft,
+                TahoeComposerFlags {},
                 t,
                 { move q => TahoeTestMsg.DraftChanged(move q) },
                 TahoeTestMsg.Attach,
@@ -310,7 +329,9 @@ priv fn draw_tahoe_edge_fixture(_fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>)
             grouped_with_prev: true
             is_last_in_group: false
             is_read: false
-        }, t, TahoeTestMsg.ClickMessage(99))
+        }, t, TahoeTestMsg.ClickMessage(99), .None) { url =>
+            TahoeTestMsg.OpenUrl(url.clone())
+        }
     }
 }
 
@@ -325,4 +346,844 @@ test "tahoe components handle empty and mismatched inputs safely" {
         has_draft: false
     }, mut win, ui.OutlineText {}, draw_tahoe_edge_fixture)
     assert !(kind is .Idle)
+}
+
+test "sticker media helpers classify sticker kinds and extract emojis" {
+    assert is_sticker_media("sticker")
+    assert is_sticker_media("Sticker")
+    assert is_sticker_media("STICKER")
+    assert is_sticker_media("  StIcKeR ")
+    assert !is_sticker_media("photo")
+    assert !is_sticker_media("Photo")
+    assert !is_sticker_media("document")
+    assert !is_sticker_media("")
+
+    assert extract_sticker_emoji("😂 Sticker") == "😂"
+    assert extract_sticker_emoji("🐸 sticker") == "🐸"
+    assert extract_sticker_emoji("🔥") == "🔥"
+    assert extract_sticker_emoji("Sticker") == ""
+    assert extract_sticker_emoji("[Sticker]") == ""
+    assert extract_sticker_emoji("") == ""
+}
+
+@derive(Copy)
+priv struct StickerScreenshotFixture {
+    sticker_out_raw_id: u32
+    sticker_in_raw_id: u32
+}
+
+priv fn make_demo_sticker_rgba(size: u64, accent_r: u8, accent_g: u8, accent_b: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    let cx = size.to_f32() * 0.5
+    let cy = size.to_f32() * 0.5
+    let r_outer = size.to_f32() * 0.44
+    let r_inner = size.to_f32() * 0.39
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x.to_f32() - cx
+            let dy = y.to_f32() - cy
+            let d2 = dx * dx + dy * dy
+            let r_out2 = r_outer * r_outer
+            let r_in2 = r_inner * r_inner
+
+            // Eyes & smile geometry inside the circular transparent sticker
+            let lex = cx - size.to_f32() * 0.14
+            let rex = cx + size.to_f32() * 0.14
+            let ey = cy - size.to_f32() * 0.10
+            let er2 = (size.to_f32() * 0.06) * (size.to_f32() * 0.06)
+            let d_le = (x.to_f32() - lex) * (x.to_f32() - lex) + (y.to_f32() - ey) * (y.to_f32() - ey)
+            let d_re = (x.to_f32() - rex) * (x.to_f32() - rex) + (y.to_f32() - ey) * (y.to_f32() - ey)
+
+            let sy = cy + size.to_f32() * 0.04
+            let d_smile = dx * dx + (y.to_f32() - sy) * (y.to_f32() - sy)
+            let s_out2 = (size.to_f32() * 0.21) * (size.to_f32() * 0.21)
+            let s_in2 = (size.to_f32() * 0.15) * (size.to_f32() * 0.15)
+            let in_smile = y.to_f32() > sy + size.to_f32() * 0.04 && d_smile <= s_out2 && d_smile >= s_in2
+
+            if d2 > r_out2 {
+                // Fully transparent outside sticker silhouette
+                pixels.push(0u8)
+                pixels.push(0u8)
+                pixels.push(0u8)
+                pixels.push(0u8)
+            } else if d2 > r_in2 || d_le <= er2 || d_re <= er2 || in_smile {
+                // Crisp dark outline & facial features
+                pixels.push(20u8)
+                pixels.push(24u8)
+                pixels.push(32u8)
+                pixels.push(255u8)
+            } else {
+                // Filled sticker face
+                pixels.push(accent_r)
+                pixels.push(accent_g)
+                pixels.push(accent_b)
+                pixels.push(255u8)
+            }
+        }
+    }
+    pixels
+}
+
+priv fn draw_tahoe_sticker_screenshot(fx: StickerScreenshotFixture, mut v: ui.View<TahoeTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let folder_ids: Vec<i64> = [0, 1, 2, 3]
+    let folder_names: Vec<str> = ["All Chats", "Travel", "Not travel", "SFW"]
+    let folder_unreads: Vec<i64> = [0, 0, 41, 0]
+
+    let chat_clanker = Chat {
+        id: 100
+        title: "Clanker"
+        last_message: "Gateway online — Hermes is back and ready."
+        unread_count: 0
+        order: 950
+    }
+    let chat_pinned = Chat {
+        id: 101
+        title: "Milind Lele"
+        last_message: "Outgoing Call (11 min)"
+        unread_count: 0
+        order: 900
+    }
+    let chat_group = Chat {
+        id: 202
+        title: "Cats 😺"
+        last_message: "Hi cats, how's your health now?"
+        unread_count: 0
+        order: 800
+    }
+    let chat_selected = Chat {
+        id: 303
+        title: "// (Degenerate) Ecchi Chat (and yellow fever enthusiasts)"
+        last_message: "😂 Sticker"
+        unread_count: 0
+        order: 700
+    }
+
+    let msg_text_in = Message {
+        id: 10
+        chat_id: 303
+        sender_name: "Omkar Chandorkar"
+        is_outgoing: false
+        text: "HumourBench"
+        date: 1767030300
+        sender_user_id: 21
+    }
+    let msg_sticker_out = Message {
+        id: 11
+        chat_id: 303
+        sender_name: "You"
+        is_outgoing: true
+        text: "😂 Sticker"
+        date: 1767030300
+        sender_user_id: 1
+    }
+    let msg_sticker_in = Message {
+        id: 12
+        chat_id: 303
+        sender_name: "Morgan Lee"
+        is_outgoing: false
+        text: "🐸 Sticker"
+        date: 1767030360
+        sender_user_id: 11
+    }
+    let msg_sticker_fallback = Message {
+        id: 13
+        chat_id: 303
+        sender_name: "You"
+        is_outgoing: true
+        text: "🔥 Sticker"
+        date: 1767030420
+        sender_user_id: 1
+    }
+
+    let blue_accent = ui.Color.from_rgb(0x4ea8ffu32, 1.0)
+    let blue_bg = ui.Color.srgb(78u8, 168u8, 255u8, 0.16)
+
+    let root_st = v.style(ui.Style { bg: .Some(t.colors.canvas) })
+    v.row("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_folder_rail(mut v, folder_ids, folder_names, folder_unreads, 0, t, { id =>
+            TahoeTestMsg.SelectFolder(id)
+        }, TahoeTestMsg.EditFolders)
+
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 292.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+            tahoe_archived_row(mut v, 5, false, t, TahoeTestMsg.ToggleArchive)
+
+            tahoe_chat_row(mut v, chat_clanker, TahoeChatRowMeta {
+                time_label: "12/20/26"
+                is_pinned: true
+            }, t, TahoeTestMsg.SelectChat(100))
+
+            tahoe_chat_row(mut v, chat_pinned, TahoeChatRowMeta {
+                time_label: "17:19"
+                is_pinned: true
+                is_outgoing_last: true
+                is_read_last: true
+            }, t, TahoeTestMsg.SelectChat(101))
+
+            tahoe_chat_row(mut v, chat_group, TahoeChatRowMeta {
+                time_label: "Mon"
+                is_pinned: true
+                sender_prefix: "Bharati Lele"
+            }, t, TahoeTestMsg.SelectChat(202))
+
+            tahoe_chat_row(mut v, chat_selected, TahoeChatRowMeta {
+                time_label: "17:45"
+                selected: true
+                is_muted: true
+                is_outgoing_last: true
+                is_read_last: true
+            }, t, TahoeTestMsg.SelectChat(303))
+
+            v.col("nav_spacer", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center }) { mut v =>
+                tahoe_bottom_nav_pill(mut v, 2, t) { tab =>
+                    TahoeTestMsg.SelectNav(tab)
+                }
+            }
+        }
+
+        v.col("detail", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            tahoe_floating_header(
+                mut v,
+                303,
+                "// (Degenerate) Ecchi Chat (and yellow fever enthusiasts)",
+                "49 members",
+                TahoeHeaderTyping { active: false },
+                0u32,
+                t,
+                TahoeTestMsg.HeaderSearch,
+                TahoeTestMsg.HeaderInfo,
+            )
+
+            tahoe_pinned_banner(mut v, "Video", t, TahoeTestMsg.JumpPinned, TahoeTestMsg.PinAction)
+
+            v.col("messages", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                tahoe_message_bubble(mut v, msg_text_in, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    is_last_in_group: true
+                    sender_badge: "owner"
+                    time_label: "17:45"
+                }, t, TahoeTestMsg.ClickMessage(10), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_sticker_out, TahoeBubbleMeta {
+                    is_read: true
+                    time_label: "17:45"
+                    reply_sender: "horbiswalls bot"
+                    reply_snippet: "OC'D: https://x.com/danve..."
+                    quote_accent: blue_accent
+                    quote_bg: blue_bg
+                    has_media: true
+                    media_raw_id: fx.sticker_out_raw_id
+                    media_w: 512
+                    media_h: 512
+                    media_kind: "sticker"
+                }, t, TahoeTestMsg.ClickMessage(11), .Some(TahoeTestMsg.JumpPinned)) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_sticker_in, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    is_last_in_group: true
+                    sender_badge: "admin"
+                    time_label: "17:46"
+                    has_media: true
+                    media_raw_id: fx.sticker_in_raw_id
+                    media_w: 512
+                    media_h: 448
+                    media_kind: "Sticker"
+                }, t, TahoeTestMsg.ClickMessage(12), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_sticker_fallback, TahoeBubbleMeta {
+                    is_read: false
+                    time_label: "17:47"
+                    has_media: true
+                    media_raw_id: 0u32
+                    media_w: 512
+                    media_h: 512
+                    media_kind: "sticker"
+                }, t, TahoeTestMsg.ClickMessage(13), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+            }
+
+            tahoe_floating_composer(
+                mut v,
+                "",
+                TahoeComposerFlags {},
+                t,
+                { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Attach,
+                TahoeTestMsg.Emoji,
+                TahoeTestMsg.Send,
+                TahoeTestMsg.Mic,
+            )
+        }
+    }
+}
+
+test "tahoe bubbleless stickers render Retina 2x headless screenshot" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(
+            1280.0,
+            820.0,
+            "Tahoe Bubbleless Stickers",
+            .Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+        assert win.is_open()
+
+        let out_rgba = make_demo_sticker_rgba(256u64, 248u8, 249u8, 252u8)
+        let in_rgba = make_demo_sticker_rgba(256u64, 134u8, 239u8, 172u8)
+        let out_img = win.upload_image(out_rgba.view_of(), 256u64, 256u64)
+        let in_img = win.upload_image(in_rgba.view_of(), 256u64, 256u64)
+        assert out_img.raw != 0u32
+        assert in_img.raw != 0u32
+
+        let scene = ui.Scene.open<TahoeTestMsg>(1024, 1280.0, 820.0)
+        let fx = StickerScreenshotFixture {
+            sticker_out_raw_id: out_img.raw
+            sticker_in_raw_id: in_img.raw
+        }
+        let kind = scene.step_host_with(fx, mut win, draw_tahoe_sticker_screenshot)
+        assert !(kind is .Idle)
+        let _ = win.present_offscreen(mut scene, kind, true)
+        let out_path = "/Users/sphericalkat/.gemini/antigravity-cli/brain/0945e187-32db-4c50-87e1-447cec4a1824/tahoe_bubbleless_stickers.png"
+        assert win.screenshot(out_path)
+        win.close()
+    }
+}
+
+priv fn draw_tahoe_checkmarks_screenshot(fx: StickerScreenshotFixture, mut v: ui.View<TahoeTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let folder_ids: Vec<i64> = [0, 1, 2, 3]
+    let folder_names: Vec<str> = ["All Chats", "Travel", "Not travel", "SFW"]
+    let folder_unreads: Vec<i64> = [0, 0, 41, 0]
+
+    let chat_clanker = Chat {
+        id: 100
+        title: "Clanker"
+        last_message: "Gateway online — Hermes is back and ready."
+        unread_count: 0
+        order: 950
+    }
+    let chat_read = Chat {
+        id: 101
+        title: "Milind Lele"
+        last_message: "Outgoing Call (11 min)"
+        unread_count: 0
+        order: 900
+    }
+    let chat_sent = Chat {
+        id: 102
+        title: "Bharati Lele"
+        last_message: "On my way home now"
+        unread_count: 0
+        order: 850
+    }
+    let chat_sending = Chat {
+        id: 103
+        title: "Design Sync"
+        last_message: "Uploading Retina 2x build..."
+        unread_count: 0
+        order: 800
+    }
+    let chat_failed = Chat {
+        id: 104
+        title: "Ops Alerts"
+        last_message: "Retry deployment check"
+        unread_count: 0
+        order: 750
+    }
+    let chat_selected = Chat {
+        id: 303
+        title: "// (Degenerate) Ecchi Chat (and yellow fever enthusiasts)"
+        last_message: "😂 Sticker"
+        unread_count: 0
+        order: 700
+    }
+
+    let msg_in = Message {
+        id: 10
+        chat_id: 303
+        sender_name: "Omkar Chandorkar"
+        is_outgoing: false
+        text: "HumourBench"
+        date: 1767030300
+        sender_user_id: 21
+    }
+    let msg_out_read = Message {
+        id: 11
+        chat_id: 303
+        sender_name: "You"
+        is_outgoing: true
+        text: "liveleaks"
+        date: 1767030300
+        sender_user_id: 1
+    }
+    let msg_out_sent = Message {
+        id: 12
+        chat_id: 303
+        sender_name: "You"
+        is_outgoing: true
+        text: "one sec"
+        date: 1767030360
+        sender_user_id: 1
+    }
+    let msg_out_sending = Message {
+        id: 13
+        chat_id: 303
+        sender_name: "You"
+        is_outgoing: true
+        text: "uploading build..."
+        date: 1767030420
+        sender_user_id: 1
+    }
+    let msg_out_failed = Message {
+        id: 14
+        chat_id: 303
+        sender_name: "You"
+        is_outgoing: true
+        text: "Could not reach server. Tap to retry sending this message."
+        date: 1767030480
+        sender_user_id: 1
+    }
+    let msg_sticker_read = Message {
+        id: 15
+        chat_id: 303
+        sender_name: "You"
+        is_outgoing: true
+        text: "😂 Sticker"
+        date: 1767030540
+        sender_user_id: 1
+    }
+    let msg_sticker_sent = Message {
+        id: 16
+        chat_id: 303
+        sender_name: "You"
+        is_outgoing: true
+        text: "🔥 Sticker"
+        date: 1767030600
+        sender_user_id: 1
+    }
+
+    let root_st = v.style(ui.Style { bg: .Some(t.colors.canvas) })
+    v.row("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_folder_rail(mut v, folder_ids, folder_names, folder_unreads, 0, t, { id =>
+            TahoeTestMsg.SelectFolder(id)
+        }, TahoeTestMsg.EditFolders)
+
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 292.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+            tahoe_archived_row(mut v, 5, false, t, TahoeTestMsg.ToggleArchive)
+
+            tahoe_chat_row(mut v, chat_clanker, TahoeChatRowMeta {
+                time_label: "12/20/26"
+                is_pinned: true
+            }, t, TahoeTestMsg.SelectChat(100))
+
+            tahoe_chat_row(mut v, chat_read, TahoeChatRowMeta {
+                time_label: "17:19"
+                is_pinned: true
+                is_outgoing_last: true
+                receipt: ReceiptKind.Read
+            }, t, TahoeTestMsg.SelectChat(101))
+
+            tahoe_chat_row(mut v, chat_sent, TahoeChatRowMeta {
+                time_label: "17:24"
+                is_pinned: true
+                is_outgoing_last: true
+                receipt: ReceiptKind.Sent
+            }, t, TahoeTestMsg.SelectChat(102))
+
+            tahoe_chat_row(mut v, chat_sending, TahoeChatRowMeta {
+                time_label: "17:44"
+                is_outgoing_last: true
+                receipt: ReceiptKind.Sending
+            }, t, TahoeTestMsg.SelectChat(103))
+
+            tahoe_chat_row(mut v, chat_failed, TahoeChatRowMeta {
+                time_label: "17:44"
+                is_outgoing_last: true
+                receipt: ReceiptKind.Failed
+            }, t, TahoeTestMsg.SelectChat(104))
+
+            tahoe_chat_row(mut v, chat_selected, TahoeChatRowMeta {
+                time_label: "17:45"
+                selected: true
+                is_muted: true
+                is_outgoing_last: true
+                receipt: ReceiptKind.Read
+            }, t, TahoeTestMsg.SelectChat(303))
+
+            v.col("nav_spacer", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center }) { mut v =>
+                tahoe_bottom_nav_pill(mut v, 2, t) { tab =>
+                    TahoeTestMsg.SelectNav(tab)
+                }
+            }
+        }
+
+        v.col("detail", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            tahoe_floating_header(
+                mut v,
+                303,
+                "// (Degenerate) Ecchi Chat (and yellow fever enthusiasts)",
+                "49 members",
+                TahoeHeaderTyping { active: false },
+                0u32,
+                t,
+                TahoeTestMsg.HeaderSearch,
+                TahoeTestMsg.HeaderInfo,
+            )
+
+            tahoe_pinned_banner(mut v, "Video", t, TahoeTestMsg.JumpPinned, TahoeTestMsg.PinAction)
+
+            v.col("messages", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                tahoe_message_bubble(mut v, msg_in, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    is_last_in_group: true
+                    sender_badge: "owner"
+                    time_label: "17:35"
+                }, t, TahoeTestMsg.ClickMessage(10), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_out_read, TahoeBubbleMeta {
+                    receipt: ReceiptKind.Read
+                    time_label: "17:36"
+                }, t, TahoeTestMsg.ClickMessage(11), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_out_sent, TahoeBubbleMeta {
+                    grouped_with_prev: true
+                    is_last_in_group: false
+                    receipt: ReceiptKind.Sent
+                    time_label: "17:40"
+                }, t, TahoeTestMsg.ClickMessage(12), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_out_sending, TahoeBubbleMeta {
+                    grouped_with_prev: true
+                    is_last_in_group: false
+                    receipt: ReceiptKind.Sending
+                    time_label: "17:44"
+                }, t, TahoeTestMsg.ClickMessage(13), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_out_failed, TahoeBubbleMeta {
+                    grouped_with_prev: true
+                    is_last_in_group: true
+                    receipt: ReceiptKind.Failed
+                    time_label: "17:44"
+                }, t, TahoeTestMsg.ClickMessage(14), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_sticker_read, TahoeBubbleMeta {
+                    receipt: ReceiptKind.Read
+                    time_label: "17:45"
+                    has_media: true
+                    media_raw_id: fx.sticker_out_raw_id
+                    media_w: 512
+                    media_h: 512
+                    media_kind: "sticker"
+                }, t, TahoeTestMsg.ClickMessage(15), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_sticker_sent, TahoeBubbleMeta {
+                    receipt: ReceiptKind.Sent
+                    time_label: "17:47"
+                    has_media: true
+                    media_raw_id: 0u32
+                    media_w: 512
+                    media_h: 512
+                    media_kind: "sticker"
+                }, t, TahoeTestMsg.ClickMessage(16), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+            }
+
+            tahoe_floating_composer(
+                mut v,
+                "",
+                TahoeComposerFlags {},
+                t,
+                { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Attach,
+                TahoeTestMsg.Emoji,
+                TahoeTestMsg.Send,
+                TahoeTestMsg.Mic,
+            )
+        }
+    }
+}
+
+test "tahoe checkmarks and receipt states render Retina 2x headless screenshot" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(
+            1280.0,
+            820.0,
+            "Tahoe Checkmarks and Receipts",
+            .Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+        assert win.is_open()
+
+        let out_rgba = make_demo_sticker_rgba(256u64, 248u8, 249u8, 252u8)
+        let out_img = win.upload_image(out_rgba.view_of(), 256u64, 256u64)
+        assert out_img.raw != 0u32
+
+        let scene = ui.Scene.open<TahoeTestMsg>(1024, 1280.0, 820.0)
+        let fx = StickerScreenshotFixture {
+            sticker_out_raw_id: out_img.raw
+            sticker_in_raw_id: 0u32
+        }
+        let kind = scene.step_host_with(fx, mut win, draw_tahoe_checkmarks_screenshot)
+        assert !(kind is .Idle)
+        let _ = win.present_offscreen(mut scene, kind, true)
+        let out_path = "/Users/sphericalkat/.gemini/antigravity-cli/brain/721ffef2-20ef-477f-9c8b-90a0bf1b285c/tahoe_checkmarks_receipts.png"
+        assert win.screenshot(out_path)
+        win.close()
+    }
+}
+
+priv fn draw_tahoe_inline_links_screenshot(_fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let folder_ids: Vec<i64> = [0, 1, 2, 3]
+    let folder_names: Vec<str> = ["All Chats", "Work", "Dev", "Saved"]
+    let folder_unreads: Vec<i64> = [0, 3, 12, 0]
+
+    let chat_dev = Chat {
+        id: 404
+        title: "Blood Lang & UI"
+        last_message: "Check https://blood-lang.org/docs for the latest guide!"
+        unread_count: 0
+        order: 900
+    }
+    let chat_other = Chat {
+        id: 405
+        title: "Design Review"
+        last_message: "Inline links look crisp"
+        unread_count: 2
+        order: 800
+    }
+
+    let msg_in_url = Message {
+        id: 201
+        chat_id: 404
+        sender_name: "Morgan Lee"
+        is_outgoing: false
+        text: "Check https://blood-lang.org right now, the 0.0.26 UI layout engine is super fast!"
+        date: 1767031200
+        sender_user_id: 11
+    }
+    let msg_out_named = Message {
+        id: 202
+        chat_id: 404
+        sender_name: "You"
+        is_outgoing: true
+        text: "Nice! Read the release notes and visit https://github.com/blood-lang/blood for benchmarks."
+        date: 1767031260
+        sender_user_id: 1
+    }
+    let msg_in_named = Message {
+        id: 203
+        chat_id: 404
+        sender_name: "Omkar Chandorkar"
+        is_outgoing: false
+        text: "Also bookmark the API reference here — it covers text measurement and inline wrapping."
+        date: 1767031320
+        sender_user_id: 21
+    }
+    let msg_out_preview = Message {
+        id: 204
+        chat_id: 404
+        sender_name: "You"
+        is_outgoing: true
+        text: "https://blood-lang.org/blog/tahoe-liquid-glass"
+        date: 1767031380
+        sender_user_id: 1
+    }
+    let msg_in_long = Message {
+        id: 205
+        chat_id: 404
+        sender_name: "Morgan Lee"
+        is_outgoing: false
+        text: "Long URL wrap test: https://docs.blood-lang.org/v0.0.26/reference/ui/components/inline-rich-text-wrapping?theme=tahoe&mode=dark"
+        date: 1767031440
+        sender_user_id: 11
+    }
+
+    let root_st = v.style(ui.Style { bg: .Some(t.colors.canvas) })
+    v.row("root", ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_folder_rail(mut v, folder_ids, folder_names, folder_unreads, 0, t, { id =>
+            TahoeTestMsg.SelectFolder(id)
+        }, TahoeTestMsg.EditFolders)
+
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+            tahoe_archived_row(mut v, 2, false, t, TahoeTestMsg.ToggleArchive)
+
+            tahoe_chat_row(mut v, chat_dev, TahoeChatRowMeta {
+                time_label: "18:04"
+                selected: true
+                is_pinned: true
+                is_outgoing_last: true
+                receipt: ReceiptKind.Read
+            }, t, TahoeTestMsg.SelectChat(404))
+
+            tahoe_chat_row(mut v, chat_other, TahoeChatRowMeta {
+                time_label: "17:40"
+            }, t, TahoeTestMsg.SelectChat(405))
+
+            v.col("nav_spacer", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center }) { mut v =>
+                tahoe_bottom_nav_pill(mut v, 2, t) { tab =>
+                    TahoeTestMsg.SelectNav(tab)
+                }
+            }
+        }
+
+        v.col("detail", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            tahoe_floating_header(
+                mut v,
+                404,
+                "Blood Lang & UI",
+                "14 members, 5 online",
+                TahoeHeaderTyping { active: false },
+                0u32,
+                t,
+                TahoeTestMsg.HeaderSearch,
+                TahoeTestMsg.HeaderInfo,
+            )
+
+            v.col("messages", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                tahoe_message_bubble(mut v, msg_in_url, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    is_last_in_group: true
+                    time_label: "18:00"
+                    links: [
+                        MessageLink {
+                            label: "https://blood-lang.org"
+                            url: "https://blood-lang.org"
+                            start_byte: 6u64
+                            end_byte: 28u64
+                        }
+                    ]
+                }, t, TahoeTestMsg.ClickMessage(201), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_out_named, TahoeBubbleMeta {
+                    receipt: ReceiptKind.Read
+                    time_label: "18:01"
+                    links: [
+                        MessageLink {
+                            label: "release notes"
+                            url: "https://blood-lang.org/releases/0.0.26"
+                            start_byte: 15u64
+                            end_byte: 28u64
+                        }
+                        MessageLink {
+                            label: "https://github.com/blood-lang/blood"
+                            url: "https://github.com/blood-lang/blood"
+                            start_byte: 39u64
+                            end_byte: 74u64
+                        }
+                    ]
+                }, t, TahoeTestMsg.ClickMessage(202), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_in_named, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    is_last_in_group: true
+                    sender_badge: "admin"
+                    time_label: "18:02"
+                    links: [
+                        MessageLink {
+                            label: "API reference"
+                            url: "https://blood-lang.org/docs/ui"
+                            start_byte: 18u64
+                            end_byte: 31u64
+                        }
+                    ]
+                }, t, TahoeTestMsg.ClickMessage(203), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_out_preview, TahoeBubbleMeta {
+                    receipt: ReceiptKind.Read
+                    time_label: "18:03"
+                    links: [
+                        MessageLink {
+                            label: "https://blood-lang.org/blog/tahoe-liquid-glass"
+                            url: "https://blood-lang.org/blog/tahoe-liquid-glass"
+                            start_byte: 0u64
+                            end_byte: 46u64
+                        }
+                    ]
+                    link_preview: .Some(LinkPreviewData {
+                        url: "https://blood-lang.org/blog/tahoe-liquid-glass"
+                        site_name: "Blood Lang"
+                        title: "Tahoe Liquid Glass & Inline Rich Text"
+                        description: "Native macOS visual polish with clickable inline links and zero bottom link pills."
+                    })
+                }, t, TahoeTestMsg.ClickMessage(204), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+
+                tahoe_message_bubble(mut v, msg_in_long, TahoeBubbleMeta {
+                    show_avatar_column: true
+                    is_last_in_group: true
+                    time_label: "18:04"
+                }, t, TahoeTestMsg.ClickMessage(205), .None) { url =>
+                    TahoeTestMsg.OpenUrl(url.clone())
+                }
+            }
+
+            tahoe_floating_composer(
+                mut v,
+                "",
+                TahoeComposerFlags {},
+                t,
+                { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Attach,
+                TahoeTestMsg.Emoji,
+                TahoeTestMsg.Send,
+                TahoeTestMsg.Mic,
+            )
+        }
+    }
+}
+
+test "tahoe inline highlighted links render Retina 2x headless screenshot" {
+    provide { ui.WindowHost } {
+        let win = ui.Window.open(
+            1280.0,
+            820.0,
+            "Tahoe Inline Highlighted Links",
+            .Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+        assert win.is_open()
+
+        let scene = ui.Scene.open<TahoeTestMsg>(1024, 1280.0, 820.0)
+        let fx = TahoeFixture {
+            dark: true
+            viewing_archive: false
+            active_nav: 2
+            is_typing: false
+            has_draft: false
+        }
+        let kind = scene.step_host_with(fx, mut win, draw_tahoe_inline_links_screenshot)
+        assert !(kind is .Idle)
+        let _ = win.present_offscreen(mut scene, kind, true)
+        let out_path = "/Users/sphericalkat/.gemini/antigravity-cli/brain/25ccabc4-494a-47e3-8a46-4f44f0bdea5b/tahoe_inline_links.png"
+        assert win.screenshot(out_path)
+        win.close()
+    }
 }

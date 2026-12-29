@@ -53,12 +53,12 @@ priv fn draw_rich_fixture(f: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
                 RichTestMsg.SearchChanged(move q)
             }, RichTestMsg.CloseSearch)
 
-            reply_quote_inline(mut v, "reply_in", "Alice", "Have you checked the dark theme contrast ratios?", false, t)
-            reply_quote_inline(mut v, "reply_out", "You", "Yes, all 6 platform themes pass WCAG AA.", true, t)
+            reply_quote_inline(mut v, "reply_in", "Alice", "Have you checked the dark theme contrast ratios?", false, t, .None)
+            reply_quote_inline(mut v, "reply_out", "You", "Yes, all 6 platform themes pass WCAG AA.", true, t, .None)
 
-            inline_photo_box(mut v, "photo_loaded", f.img_raw_id, 1280, 960, "Photo", "demo.png", t)
-            inline_photo_box(mut v, "media_doc", 0u32, 0, 0, "Document", "release-notes.pdf", t)
-            inline_photo_box(mut v, "media_vid", 0u32, 640, 360, "Video", "clip.mp4", t)
+            inline_photo_box(mut v, "photo_loaded", f.img_raw_id, 1280, 960, "Photo", "demo.png", "", t)
+            inline_photo_box(mut v, "media_doc", 0u32, 0, 0, "Document", "release-notes.pdf", "", t)
+            inline_photo_box(mut v, "media_vid", 0u32, 640, 360, "Video", "clip.mp4", "", t)
 
             reaction_row(mut v, "react_in", emojis.clone(), counts.clone(), chosens.clone(), false, t) { emoji =>
                 RichTestMsg.ToggleReaction(emoji.clone())
@@ -81,9 +81,11 @@ priv fn draw_rich_fixture(f: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
 
             composer_mode_bar(mut v, "Reply to Alice", "Have you checked the dark theme contrast ratios?", t, RichTestMsg.CancelMode)
 
-            let receipt_st = v.style(ui.Style { color: .Some(t.colors.text_secondary) })
-            v.text("sent_tick", read_receipt_label(false), receipt_st)
-            v.text("read_tick", read_receipt_label(true), receipt_st)
+            draw_receipt_icon(mut v, "ico_none", ReceiptKind.None, t.colors.accent, 11.0, t)
+            draw_receipt_icon(mut v, "ico_sending", ReceiptKind.Sending, t.colors.accent, 11.0, t)
+            draw_receipt_icon(mut v, "ico_failed", ReceiptKind.Failed, t.colors.accent, 11.0, t)
+            draw_receipt_icon(mut v, "ico_sent", ReceiptKind.Sent, t.colors.accent, 11.0, t)
+            draw_receipt_icon(mut v, "ico_read", ReceiptKind.Read, t.colors.accent, 11.0, t)
         }
 
         chat_info_drawer(
@@ -128,9 +130,19 @@ priv fn render_platform_mode(platform: PlatformStyle, dark: bool) -> bool {
     !(k1 is .Idle) && !(k2 is .Idle)
 }
 
-test "read_receipt_label returns single and double check marks" {
-    assert read_receipt_label(false) == "✓"
-    assert read_receipt_label(true) == "✓✓"
+test "resolve_receipt handles outgoing, explicit states, and legacy fallback" {
+    assert resolve_receipt(false, ReceiptKind.None, false) == ReceiptKind.None
+    assert resolve_receipt(false, ReceiptKind.Read, true) == ReceiptKind.None
+    assert resolve_receipt(false, ReceiptKind.Sending, false) == ReceiptKind.None
+    assert resolve_receipt(false, ReceiptKind.Failed, false) == ReceiptKind.None
+
+    assert resolve_receipt(true, ReceiptKind.None, false) == ReceiptKind.Sent
+    assert resolve_receipt(true, ReceiptKind.None, true) == ReceiptKind.Read
+
+    assert resolve_receipt(true, ReceiptKind.Sending, true) == ReceiptKind.Sending
+    assert resolve_receipt(true, ReceiptKind.Failed, true) == ReceiptKind.Failed
+    assert resolve_receipt(true, ReceiptKind.Sent, true) == ReceiptKind.Sent
+    assert resolve_receipt(true, ReceiptKind.Read, false) == ReceiptKind.Read
 }
 
 test "all rich components render headlessly on macOS dark and light" {
@@ -174,8 +186,8 @@ priv fn draw_empty_fixture(f: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
         reaction_row(mut v, "short_react", one_emoji, two_counts, two_chosens, true, t) { emoji =>
             RichTestMsg.ToggleReaction(emoji.clone())
         }
-        reply_quote_inline(mut v, "empty_reply", "", "", false, t)
-        inline_photo_box(mut v, "tiny_photo", 3u32, 10, 10, "", "", t)
+        reply_quote_inline(mut v, "empty_reply", "", "", false, t, .None)
+        inline_photo_box(mut v, "tiny_photo", 3u32, 10, 10, "", "", "", t)
         chat_search_bar(mut v, "", 1, t, { move q =>
             RichTestMsg.SearchChanged(move q)
         }, RichTestMsg.CloseSearch)
@@ -195,4 +207,155 @@ test "rich components handle empty collections and mismatched lengths safely" {
     }
     let kind = scene.step_outline_with(fx, mut win, ui.OutlineText {}, draw_empty_fixture)
     assert !(kind is .Idle)
+}
+
+test "split_message_link_segments splits plain text and inline URLs accurately" {
+    let empty_links: Vec<MessageLink> = []
+    let segs = split_message_link_segments("Check https://blood-lang.org now!", empty_links)
+    assert segs.len() == 3
+    assert segs[0] == TextSegment.Plain("Check ")
+    assert segs[1] == TextSegment.Link { text: "https://blood-lang.org", url: "https://blood-lang.org" }
+    assert segs[2] == TextSegment.Plain(" now!")
+
+    let www_links: Vec<MessageLink> = []
+    let www_segs = split_message_link_segments("Visit www.example.org/docs.", www_links)
+    assert www_segs.len() == 3
+    assert www_segs[0] == TextSegment.Plain("Visit ")
+    assert www_segs[1] == TextSegment.Link { text: "www.example.org/docs", url: "https://www.example.org/docs" }
+    assert www_segs[2] == TextSegment.Plain(".")
+}
+
+test "split_message_link_segments highlights only custom textEntityTypeTextUrl span" {
+    let text = "Read the docs here"
+    let links: Vec<MessageLink> = [
+        MessageLink {
+            label: "docs"
+            url: "https://blood-lang.org/docs"
+            start_byte: 9u64
+            end_byte: 13u64
+        }
+    ]
+    let segs = split_message_link_segments(text, links)
+    assert segs.len() == 3
+    assert segs[0] == TextSegment.Plain("Read the ")
+    assert segs[1] == TextSegment.Link { text: "docs", url: "https://blood-lang.org/docs" }
+    assert segs[2] == TextSegment.Plain(" here")
+}
+
+test "wrap_text_segments handles multiple links, newlines, and long unbreakable URLs without overflow" {
+    let text = "Line 1: https://a.example/one and docs\nLine 2:\nhttps://very-long-sub.example.com/path/to/resource/with/many/segments?alpha=1&beta=2"
+    let links: Vec<MessageLink> = [
+        MessageLink {
+            label: "https://a.example/one"
+            url: "https://a.example/one"
+            start_byte: 8u64
+            end_byte: 29u64
+        }
+        MessageLink {
+            label: "docs"
+            url: "https://docs.example.org"
+            start_byte: 34u64
+            end_byte: 38u64
+        }
+    ]
+    let segs = split_message_link_segments(text, links)
+    let max_w: f32 = 200.0
+    let lines = wrap_text_segments(segs, max_w) { s => s.len().to_f32() * 8.0 }
+
+    // Must preserve explicit newlines and break the 82-char URL across multiple lines.
+    assert lines.len() >= 5
+    let long_url_chunks: u64 = 0u64
+    let saw_docs = false
+    for li in 0..lines.len() {
+        let line = lines[li].clone()
+        let line_w: f32 = 0.0
+        for si in 0..line.len() {
+            match line[si].clone() {
+                TextSegment.Plain(s) => {
+                    line_w += s.len().to_f32() * 8.0
+                }
+                TextSegment.Link { text: piece, url } => {
+                    line_w += piece.len().to_f32() * 8.0
+                    if url == "https://docs.example.org" && piece == "docs" {
+                        saw_docs = true
+                    }
+                    if url.starts_with("https://very-long-sub.example.com/") {
+                        long_url_chunks += 1u64
+                    }
+                }
+            }
+        }
+        assert line_w <= max_w
+    }
+    assert saw_docs
+    assert long_url_chunks >= 3u64
+}
+
+@derive(Eq)
+priv enum InlineLinkClickMsg {
+    OpenUrl(str)
+}
+
+priv struct InlineLinkClickApp {
+    opened_url: str = ""
+}
+
+priv fn draw_inline_link_click(_app: InlineLinkClickApp, mut v: ui.View<InlineLinkClickMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let font = ui.Font { size_pt: 13.5, face: ui.FACE_REGULAR, line_height: 18.5 }
+    let links: Vec<MessageLink> = [
+        MessageLink {
+            label: "https://blood-lang.org"
+            url: "https://blood-lang.org"
+            start_byte: 6u64
+            end_byte: 28u64
+        }
+    ]
+    v.col("root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        inline_linked_message_text(
+            mut v,
+            "body",
+            "Check https://blood-lang.org now!",
+            links,
+            font,
+            t.colors.bubble_in_text,
+            false,
+            420.0,
+            t,
+        ) { url =>
+            InlineLinkClickMsg.OpenUrl(url.clone())
+        }
+    }
+}
+
+test "inline_linked_message_text click routing emits OpenUrl for inline link" {
+    let app = InlineLinkClickApp {}
+    let scene = ui.Scene.open<InlineLinkClickMsg>(256, 600.0, 200.0)
+    let win = ui.Window.headless(.Dark)
+    let kind = scene.step_outline_with(app, mut win, ui.OutlineText {}, draw_inline_link_click)
+    assert !(kind is .Idle)
+
+    let link_id = ui.Id.root().child("root").child("body").child("ln_0").child("link_0_1")
+    assert scene.control(link_id) is .Some(_)
+    let rect = match scene.rect_of(link_id) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert rect.w > 20.0 && rect.h > 10.0
+
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    let _ = scene.input_with(mut app, ui.Input.Down { x: cx, y: cy }, draw_inline_link_click) { mut a, move m, move c =>
+        match move m {
+            InlineLinkClickMsg.OpenUrl(url) => { a.opened_url = url }
+        }
+        move c
+    }
+    let _ = scene.input_with(mut app, ui.Input.Up { x: cx, y: cy }, draw_inline_link_click) { mut a, move m, move c =>
+        match move m {
+            InlineLinkClickMsg.OpenUrl(url) => { a.opened_url = url }
+        }
+        move c
+    }
+    assert app.opened_url == "https://blood-lang.org"
 }

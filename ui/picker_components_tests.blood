@@ -1,0 +1,65 @@
+namespace blood_telegram
+
+priv fn sample_picker_store(tab: PickerTab) -> PickerStore {
+    let st = new_picker_store()
+    st.open = true
+    st.active_tab = tab
+    st.recent_stickers = [
+        PickerSticker { file_id: 1001, thumb_file_id: 2001, emoji: "🐸", set_id: 500, width: 512, height: 512 },
+        PickerSticker { file_id: 1002, thumb_file_id: 2002, emoji: "🐱", set_id: 500, width: 512, height: 512 },
+        PickerSticker { file_id: 1003, thumb_file_id: 2003, emoji: "🤡", set_id: 500, width: 512, height: 512 },
+    ]
+    st.favorite_stickers = [
+        PickerSticker { file_id: 1004, thumb_file_id: 2004, emoji: "🔥", set_id: 501, width: 512, height: 512 },
+    ]
+    st.sticker_sets = [
+        PickerStickerSet {
+            id: 500
+            title: "Classic Memes"
+            thumb_file_id: 2001
+            stickers: st.recent_stickers.clone()
+        },
+    ]
+    st.saved_gifs = [
+        PickerGif { file_id: 3001, thumb_file_id: 4001, width: 320, height: 240, file_name: "happy_cat.mp4" },
+        PickerGif { file_id: 3002, thumb_file_id: 4002, width: 320, height: 240, file_name: "thumbs_up.mp4" },
+        PickerGif { file_id: 3003, thumb_file_id: 4003, width: 320, height: 240, file_name: "party_dance.mp4" },
+    ]
+    st
+}
+
+test "picker popover renders all three tabs headlessly on macOS and Linux" {
+    let thumbs: Map<i64, u32> = Map.new()
+    let win_dark = ui.Window.headless(.Dark)
+    let win_light = ui.Window.headless(.Light)
+
+    let tabs: Vec<PickerTab> = [PickerTab.Emoji, PickerTab.Stickers, PickerTab.Gifs]
+    for i in 0..tabs.len() {
+        let store = sample_picker_store(tabs[i])
+        let scene_mac = ui.Scene.open<PickerAction>(512, 918.0, 584.0)
+        let t_mac = design_tokens(.MacOs, true)
+        let k_mac = scene_mac.step_outline_with(store, mut win_dark, ui.OutlineText {}) { st, mut v =>
+            draw_picker_popover(mut v, st, thumbs, t_mac) { move act => act }
+        }
+        assert !(k_mac is .Idle)
+
+        let scene_lin = ui.Scene.open<PickerAction>(512, 918.0, 584.0)
+        let t_lin = design_tokens(.Linux, false)
+        let k_lin = scene_lin.step_outline_with(store, mut win_light, ui.OutlineText {}) { st, mut v =>
+            draw_picker_popover(mut v, st, thumbs, t_lin) { move act => act }
+        }
+        assert !(k_lin is .Idle)
+    }
+}
+
+test "picker popover renders nothing when closed" {
+    let st = new_picker_store()
+    assert !st.open
+    let thumbs: Map<i64, u32> = Map.new()
+    let scene = ui.Scene.open<PickerAction>(128, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let t = design_tokens(.MacOs, true)
+    let _ = scene.step_outline_with(st, mut win, ui.OutlineText {}) { s, mut v =>
+        draw_picker_popover(mut v, s, thumbs, t) { move act => act }
+    }
+}

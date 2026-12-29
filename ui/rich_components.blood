@@ -5,6 +5,10 @@ priv const MEDIA_MAX_H: f32 = 240.0
 priv const MEDIA_DEFAULT_W: f32 = 220.0
 priv const MEDIA_DEFAULT_H: f32 = 165.0
 priv const MEDIA_MIN_DIM: f32 = 48.0
+priv const STICKER_MAX_DIM: f32 = 168.0
+priv const STICKER_DEFAULT_DIM: f32 = 160.0
+priv const STICKER_EMPTY_DIM: f32 = 120.0
+priv const STICKER_MIN_DIM: f32 = 64.0
 priv const INFO_DRAWER_W: f32 = 280.0
 priv const INFO_AVATAR_SIZE: f32 = 72.0
 
@@ -52,10 +56,12 @@ pub fn reply_quote_inline<Msg>(
     snippet: str,
     is_outgoing: bool,
     t: DesignTokens,
+    move on_jump: Option<Msg>,
 ) {
     let p = t.colors
     let light_out_bubble = is_outgoing && !t.dark && !(t.platform is .MacOs)
     let use_light_ink = is_outgoing && !light_out_bubble
+    let is_clickable = on_jump is .Some(_)
 
     let bg = if use_light_ink {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
@@ -65,6 +71,32 @@ pub fn reply_quote_inline<Msg>(
         ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
     } else {
         ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+    }
+    let hover_bg: Option<ui.Color> = if is_clickable {
+        if use_light_ink {
+            .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.24))
+        } else if is_outgoing {
+            .Some(p.accent.with_alpha(0.19))
+        } else if t.dark {
+            .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
+        } else {
+            .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.10))
+        }
+    } else {
+        .None
+    }
+    let pressed_bg: Option<ui.Color> = if is_clickable {
+        if use_light_ink {
+            .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.30))
+        } else if is_outgoing {
+            .Some(p.accent.with_alpha(0.25))
+        } else if t.dark {
+            .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
+        } else {
+            .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.14))
+        }
+    } else {
+        .None
     }
     let bar_color = if use_light_ink {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.85)
@@ -86,6 +118,8 @@ pub fn reply_quote_inline<Msg>(
 
     let box_st = v.style(ui.Style {
         bg: .Some(bg)
+        hover_bg
+        pressed_bg
         corners: ui.CornerShape.Rounded
         radius: 6.0
         pad: ui.Insets { left: 6.0, top: 4.0, right: SPACE_SM, bottom: 4.0 }
@@ -98,6 +132,10 @@ pub fn reply_quote_inline<Msg>(
         gap: 6.0
         align: .Center
     }) { mut v =>
+        match move on_jump {
+            .Some(jump_msg) => v.on_click(move jump_msg)
+            .None => {}
+        }
         let bar_st = v.style(ui.Style {
             bg: .Some(bar_color)
             corners: ui.CornerShape.Capsule
@@ -227,8 +265,323 @@ pub fn reaction_row<Msg>(
     }
 }
 
+/// Returns true when a media kind string represents a Telegram sticker (case-insensitive).
+pub fn is_sticker_media(kind: str) -> bool {
+    ascii_eq_ignore_case(kind.trim(), "sticker")
+}
+
+/// Extracts the representative emoji from a sticker message's fallback text
+/// (e.g. `"😂 Sticker"` -> `"😂"`, `"Sticker"` / `"[Sticker]"` -> `""`).
+pub fn extract_sticker_emoji(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty()
+        || ascii_eq_ignore_case(trimmed, "sticker")
+        || ascii_eq_ignore_case(trimmed, "[sticker]")
+    {
+        return ""
+    }
+    if trimmed.len() > 8 {
+        let tail = trimmed[trimmed.len() - 8..trimmed.len()]
+        if ascii_eq_ignore_case(tail, " sticker") {
+            return trimmed[0..trimmed.len() - 8].trim()
+        }
+    }
+    trimmed
+}
+
+/// Compact floating translucent sender name + optional admin/bot title pill shown above
+/// incoming group stickers when `show_sender_header` is true.
+pub fn sticker_sender_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    sender_name: str,
+    sender_color: ui.Color,
+    sender_badge: str,
+    t: DesignTokens,
+) {
+    let trimmed_name = sender_name.trim()
+    let trimmed_badge = sender_badge.trim()
+    if trimmed_name.is_empty() && trimmed_badge.is_empty() {
+        return
+    }
+    let pill_bg = if t.dark {
+        ui.Color.srgb(24u8, 32u8, 42u8, 0.78)
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.88)
+    }
+    let pill_border = if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.06)
+    }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pill_bg)
+        border_w: HAIRLINE
+        border: .Some(pill_border)
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(9.0, 3.0)
+    })
+    v.row(key, ui.Box {
+        style: pill_st
+        w: .Hug
+        h: .Hug
+        gap: 6.0
+        align: .Center
+    }) { mut v =>
+        if !trimmed_name.is_empty() {
+            let name_st = v.style(ui.Style {
+                color: .Some(sender_color)
+                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                text_trim: .Cap
+            })
+            v.text("sender", trimmed_name, name_st)
+        }
+        if !trimmed_badge.is_empty() {
+            sender_badge_pill(mut v, "sender_badge", trimmed_badge, t)
+        }
+    }
+}
+
+/// Compact floating translucent rounded reply quote pill rendered cleanly above a
+/// bubbleless sticker (never merged into a bubble around the sticker).
+pub fn sticker_reply_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    sender: str,
+    snippet: str,
+    accent: ui.Color,
+    t: DesignTokens,
+    move on_jump: Option<Msg>,
+) {
+    let p = t.colors
+    let is_clickable = on_jump is .Some(_)
+    let pill_bg = if t.dark {
+        ui.Color.srgb(26u8, 39u8, 54u8, 0.84)
+    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.90)
+    }
+    let hover_bg: Option<ui.Color> = if is_clickable {
+        if t.dark {
+            .Some(ui.Color.srgb(38u8, 56u8, 76u8, 0.92))
+        } else {
+            .Some(ui.Color.srgb(242u8, 246u8, 252u8, 0.96))
+        }
+    } else {
+        .None
+    }
+    let pressed_bg: Option<ui.Color> = if is_clickable {
+        if t.dark {
+            .Some(ui.Color.srgb(48u8, 69u8, 92u8, 0.96))
+        } else {
+            .Some(ui.Color.srgb(230u8, 238u8, 248u8, 0.98))
+        }
+    } else {
+        .None
+    }
+    let pill_border = if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.07)
+    }
+    let box_st = v.style(ui.Style {
+        bg: .Some(pill_bg)
+        hover_bg
+        pressed_bg
+        border_w: HAIRLINE
+        border: .Some(pill_border)
+        corners: ui.CornerShape.Rounded
+        radius: 10.0
+        pad: ui.Insets { left: 7.0, top: 5.0, right: 10.0, bottom: 5.0 }
+        clip_children: true
+    })
+    v.row(key, ui.Box {
+        style: box_st
+        w: .Fixed { pt: 212.0 }
+        h: .Hug
+        gap: 7.0
+        align: .Center
+    }) { mut v =>
+        match move on_jump {
+            .Some(jump_msg) => v.on_click(move jump_msg)
+            .None => {}
+        }
+        let bar_st = v.style(ui.Style {
+            bg: .Some(accent)
+            corners: ui.CornerShape.Capsule
+        })
+        v.rect("accent_bar", ui.Box {
+            style: bar_st
+            w: .Fixed { pt: 2.5 }
+            h: .Fixed { pt: 30.0 }
+        })
+        v.col("quote_copy", ui.Box { w: .Fill, h: .Hug, gap: 1.5 }) { mut v =>
+            let shown_sender = if sender.trim().is_empty() { "Message" } else { sender.trim() }
+            let sender_st = v.style(ui.Style {
+                color: .Some(accent)
+                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                text_trim: .Cap
+            })
+            v.text_box("sender", shown_sender, .Fill, .Fixed { pt: 15.0 }, sender_st)
+
+            let snippet_st = v.style(ui.Style {
+                color: .Some(p.text_primary)
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+                text_trim: .Cap
+            })
+            v.text_box("snippet", clean_single_line(snippet), .Fill, .Fixed { pt: 15.0 }, snippet_st)
+        }
+    }
+}
+
+/// Display parameters for `sticker_media_box`.
+pub struct StickerBoxSpec {
+    img_raw_id: u32 = 0u32
+    w_px: i64 = 0
+    h_px: i64 = 0
+    fallback_text: str = ""
+    ts: str = ""
+    is_outgoing: bool = false
+    is_read: bool = false
+    receipt: ReceiptKind = ReceiptKind.None
+}
+
+/// Renders a Telegram sticker directly on the chat canvas with ZERO chat bubble chrome:
+/// - Decoded GPU sticker (`img_raw_id != 0`): aspect-preserved up to `168×168pt` on transparent background.
+/// - Undecoded/animated fallback (`img_raw_id == 0`): transparent `120×120pt` slot with sticker emoji or subtle placeholder icon.
+/// - Floating dark translucent capsule timestamp + read-receipt pill anchored at the bottom-right corner.
+pub fn sticker_media_box<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    spec: StickerBoxSpec,
+    t: DesignTokens,
+    move on_click: Msg,
+) {
+    let size = if spec.img_raw_id != 0u32 {
+        fit_sticker_size(spec.w_px, spec.h_px)
+    } else {
+        ui.Size { w: STICKER_EMPTY_DIM, h: STICKER_EMPTY_DIM }
+    }
+    let stack_st = v.style(ui.Style {
+        fade_enter: true
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+
+    v.stack(key, ui.Box {
+        style: stack_st
+        w: .Fixed { pt: size.w }
+        h: .Fixed { pt: size.h }
+    }) { mut v =>
+        v.on_click(move on_click)
+        if spec.img_raw_id != 0u32 {
+            v.row("sticker_canvas", ui.Box {
+                w: .Fixed { pt: size.w }
+                h: .Fixed { pt: size.h }
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                v.image("sticker_img", size, ui.ImageId { raw: spec.img_raw_id })
+            }
+        } else {
+            let emoji = extract_sticker_emoji(spec.fallback_text)
+            if !emoji.is_empty() {
+                v.row("sticker_emoji_slot", ui.Box {
+                    w: .Fixed { pt: size.w }
+                    h: .Fixed { pt: size.h }
+                    justify: .Center
+                    align: .Center
+                }) { mut v =>
+                    let emoji_st = v.style(ui.Style {
+                        font: ui.Font.aligned(64.0, ui.FACE_REGULAR, .Center)
+                    })
+                    v.text_box("emoji", emoji, .Fill, .Fixed { pt: 84.0 }, emoji_st)
+                }
+            } else {
+                let slot_bg = if t.dark {
+                    ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
+                } else {
+                    ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+                }
+                let slot_st = v.style(ui.Style {
+                    bg: .Some(slot_bg)
+                    corners: ui.CornerShape.Squircle
+                    radius: 24.0
+                })
+                v.row("sticker_placeholder_slot", ui.Box {
+                    style: slot_st
+                    w: .Fixed { pt: size.w }
+                    h: .Fixed { pt: size.h }
+                    justify: .Center
+                    align: .Center
+                }) { mut v =>
+                    let ico_color = if t.dark {
+                        ui.Color.srgb(255u8, 255u8, 255u8, 0.42)
+                    } else {
+                        ui.Color.srgb(0u8, 0u8, 0u8, 0.36)
+                    }
+                    let ico_st = v.style(ui.Style {
+                        color: .Some(ico_color)
+                        font: ui.Font.aligned(42.0, ui.FACE_REGULAR, .Center)
+                    })
+                    if t.platform is .MacOs {
+                        v.icon_styled("sticker_ico", "face.smiling", ui.Size { w: 44.0, h: 44.0 }, ui.IconSpec {
+                            kind: ui.IconKind.Symbol
+                            weight: 0u8
+                            pt_size: 40.0
+                            tint: ui.IconTint.StyleInk
+                        }, ico_st)
+                    } else {
+                        v.text("sticker_ico_txt", "☺", ico_st)
+                    }
+                }
+            }
+        }
+
+        let receipt_kind = resolve_receipt(spec.is_outgoing, spec.receipt, spec.is_read)
+        if !spec.ts.is_empty() || !(receipt_kind is .None) {
+            v.row("sticker_stamp_pos", ui.Box {
+                w: .Fixed { pt: size.w }
+                h: .Fixed { pt: size.h }
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 4.0 }
+                justify: .End
+                align: .End
+            }) { mut v =>
+                let pill_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.48))
+                    corners: ui.CornerShape.Capsule
+                    pad: ui.Insets.xy(7.0, 2.5)
+                })
+                v.row("sticker_stamp_pill", ui.Box {
+                    style: pill_st
+                    w: .Hug
+                    h: .Hug
+                    gap: 3.0
+                    align: .Center
+                }) { mut v =>
+                    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+                    if !spec.ts.is_empty() {
+                        let ts_font = ui.Font {
+                            size_pt: 11.0
+                            face: ui.FACE_REGULAR
+                            align: .Right
+                            tabular_digits: true
+                        }
+                        let ts_st = v.style(ui.Style {
+                            color: .Some(white)
+                            font: ts_font
+                        })
+                        v.text("time", spec.ts, ts_st)
+                    }
+                    if !(receipt_kind is .None) {
+                        draw_receipt_icon(mut v, "receipt", receipt_kind, white, 10.5, t)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Displays a decoded GPU photo/sticker scaled proportionally within `280pt × 240pt`,
-/// or a crisp native placeholder card while downloading.
+/// or a crisp native placeholder card with explicit status copy while loading.
 pub fn inline_photo_box<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -237,6 +590,7 @@ pub fn inline_photo_box<Msg>(
     h_px: i64,
     kind_label: str,
     file_name: str,
+    status_hint: str,
     t: DesignTokens,
 ) {
     let p = t.colors
@@ -247,8 +601,6 @@ pub fn inline_photo_box<Msg>(
             corners: t.corner_shape
             radius: t.control_radius + 2.0
             clip_children: true
-            fade_enter: true
-            transition: ui.Transition.Curve(motion.SWIFT.enter)
         })
         v.row(key, ui.Box {
             style: frame_st
@@ -272,10 +624,11 @@ pub fn inline_photo_box<Msg>(
         pad: ui.Insets.xy(SPACE_MD, SPACE_MD)
         clip_children: true
     })
+    let reserve_exact_size = w_px > 0 && h_px > 0 && (shown_kind == "Photo" || shown_kind == "Video" || shown_kind == "GIF" || shown_kind == "Animation")
     v.row(key, ui.Box {
         style: card_st
-        w: .Fixed { pt: MEDIA_DEFAULT_W }
-        h: .Hug
+        w: if reserve_exact_size { .Fixed { pt: size.w } } else { .Fixed { pt: MEDIA_DEFAULT_W } }
+        h: if reserve_exact_size { .Fixed { pt: size.h } } else { .Hug }
         min_h: 64.0
         gap: SPACE_SM
         align: .Center
@@ -313,7 +666,13 @@ pub fn inline_photo_box<Msg>(
             })
             v.text_box("kind", shown_kind, .Fill, .Fixed { pt: 16.0 }, kind_st)
 
-            let sub_text = if file_name.trim().is_empty() { "Downloading..." } else { file_name }
+            let sub_text = if !file_name.trim().is_empty() {
+                file_name
+            } else if !status_hint.trim().is_empty() {
+                status_hint
+            } else {
+                "Downloading..."
+            }
             let sub_st = v.style(ui.Style {
                 color: .Some(p.text_secondary)
                 font: ui.Font.sized(t.font_meta, ui.FACE_REGULAR)
@@ -481,6 +840,9 @@ pub fn chat_info_drawer<Msg>(
     let is_pinned = flags.is_pinned
     let p = t.colors
     let div_st = v.style(ui.Style { bg: .Some(p.border) })
+    let wrap_st = v.style(ui.Style {
+        transition: ui.Transition.Curve(motion.SETTLE.enter)
+    })
     let drawer_st = v.style(ui.Style {
         bg: .Some(p.sidebar)
         fade_enter: true
@@ -489,7 +851,8 @@ pub fn chat_info_drawer<Msg>(
         transition: ui.Transition.Curve(motion.SETTLE.enter)
     })
 
-    v.row("chat_info_wrap", ui.Box { w: .Fixed { pt: INFO_DRAWER_W }, h: .Fill }) { mut v =>
+    v.row("chat_info_wrap", ui.Box { style: wrap_st, w: .Fixed { pt: INFO_DRAWER_W }, h: .Fill }) { mut v =>
+        v.spring_size()
         v.rect("info_divider", ui.Box { style: div_st, w: .Fixed { pt: HAIRLINE }, h: .Fill })
         v.col("chat_info_drawer", ui.Box {
             style: drawer_st
@@ -575,9 +938,173 @@ pub fn chat_info_drawer<Msg>(
     }
 }
 
-/// Returns `"✓✓"` when an outgoing message is read, or `"✓"` when sent.
-pub fn read_receipt_label(is_read: bool) -> str {
-    if is_read { "✓✓" } else { "✓" }
+/// Delivery and read receipt state for an outgoing message or sidebar chat preview.
+@derive(Copy, Eq)
+pub enum ReceiptKind {
+    None
+    Sending
+    Failed
+    Sent
+    Read
+}
+
+/// Resolves the effective `ReceiptKind` from an explicit `ReceiptKind` and legacy
+/// `(is_outgoing, is_read)` flags.
+/// Non-outgoing messages always resolve to `ReceiptKind.None`.
+/// Explicit non-`None` states take precedence over `is_read`.
+priv fn resolve_receipt(is_outgoing: bool, explicit: ReceiptKind, is_read: bool) -> ReceiptKind {
+    if !is_outgoing {
+        return ReceiptKind.None
+    }
+    if !(explicit is .None) {
+        return explicit
+    }
+    if is_read { ReceiptKind.Read } else { ReceiptKind.Sent }
+}
+
+/// Renders Telegram-style delivery and read receipt icons:
+/// - `Sending`: crisp `clock` SF Symbol
+/// - `Failed`: crisp red `exclamationmark.circle.fill` SF Symbol
+/// - `Sent`: single crisp `checkmark` SF Symbol
+/// - `Read`: two tightly overlapped `checkmark` SF Symbols (~4.2-4.6pt offset) matching Telegram macOS
+pub fn draw_receipt_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    kind: ReceiptKind,
+    color: ui.Color,
+    size_pt: f32,
+    t: DesignTokens,
+) {
+    if kind is .None {
+        return
+    }
+    let sz = if size_pt > 0.0 { size_pt } else { 10.5 }
+    let overlap_dx = sz * 0.42
+    let ink = if kind is .Failed { t.colors.danger } else { color }
+    let ico_st = v.style(ui.Style {
+        color: .Some(ink)
+        font: ui.Font.sized(sz, ui.FACE_SEMIBOLD)
+    })
+
+    if t.platform is .MacOs {
+        match kind {
+            .None => {}
+            .Sending => {
+                let clock_sz = sz + 0.5
+                v.row(key, ui.Box {
+                    w: .Fixed { pt: clock_sz }
+                    h: .Fixed { pt: clock_sz }
+                    justify: .Center
+                    align: .Center
+                }) { mut v =>
+                    v.icon_styled("ico", "clock", ui.Size { w: clock_sz, h: clock_sz }, ui.IconSpec {
+                        kind: ui.IconKind.Symbol
+                        weight: 1u8
+                        pt_size: sz - 0.5
+                        tint: ui.IconTint.StyleInk
+                    }, ico_st)
+                }
+            }
+            .Failed => {
+                let err_sz = sz + 1.5
+                v.row(key, ui.Box {
+                    w: .Fixed { pt: err_sz }
+                    h: .Fixed { pt: err_sz }
+                    justify: .Center
+                    align: .Center
+                }) { mut v =>
+                    v.icon_styled("ico", "exclamationmark.circle.fill", ui.Size { w: err_sz, h: err_sz }, ui.IconSpec {
+                        kind: ui.IconKind.Symbol
+                        weight: 1u8
+                        pt_size: sz + 0.5
+                        tint: ui.IconTint.StyleInk
+                    }, ico_st)
+                }
+            }
+            .Sent => {
+                v.row(key, ui.Box {
+                    w: .Fixed { pt: sz }
+                    h: .Fixed { pt: sz }
+                    justify: .Center
+                    align: .Center
+                }) { mut v =>
+                    v.icon_styled("ico", "checkmark", ui.Size { w: sz, h: sz }, ui.IconSpec {
+                        kind: ui.IconKind.Symbol
+                        weight: 2u8
+                        pt_size: sz - 0.5
+                        tint: ui.IconTint.StyleInk
+                    }, ico_st)
+                }
+            }
+            .Read => {
+                let total_w = sz + overlap_dx
+                v.stack(key, ui.Box {
+                    w: .Fixed { pt: total_w }
+                    h: .Fixed { pt: sz }
+                }) { mut v =>
+                    v.row("chk_1", ui.Box {
+                        w: .Fixed { pt: sz }
+                        h: .Fixed { pt: sz }
+                        justify: .Center
+                        align: .Center
+                    }) { mut v =>
+                        v.icon_styled("ico_1", "checkmark", ui.Size { w: sz, h: sz }, ui.IconSpec {
+                            kind: ui.IconKind.Symbol
+                            weight: 2u8
+                            pt_size: sz - 0.5
+                            tint: ui.IconTint.StyleInk
+                        }, ico_st)
+                    }
+                    v.row("chk_2", ui.Box {
+                        w: .Fixed { pt: total_w }
+                        h: .Fixed { pt: sz }
+                        pad: ui.Insets { left: overlap_dx, top: 0.0, right: 0.0, bottom: 0.0 }
+                        justify: .Start
+                        align: .Center
+                    }) { mut v =>
+                        v.icon_styled("ico_2", "checkmark", ui.Size { w: sz, h: sz }, ui.IconSpec {
+                            kind: ui.IconKind.Symbol
+                            weight: 2u8
+                            pt_size: sz - 0.5
+                            tint: ui.IconTint.StyleInk
+                        }, ico_st)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    // Non-macOS fallback: compact text glyphs with tightly overlapped stack for Read
+    match kind {
+        .None => {}
+        .Sending => { v.text(key, "◷", ico_st) }
+        .Failed => { v.text(key, "!", ico_st) }
+        .Sent => { v.text(key, "✓", ico_st) }
+        .Read => {
+            let total_w = sz + overlap_dx
+            v.stack(key, ui.Box {
+                w: .Fixed { pt: total_w }
+                h: .Fixed { pt: sz + 2.0 }
+            }) { mut v =>
+                v.row("chk_1", ui.Box {
+                    w: .Fixed { pt: sz }
+                    h: .Fixed { pt: sz + 2.0 }
+                    align: .Center
+                }) { mut v =>
+                    v.text("g_1", "✓", ico_st)
+                }
+                v.row("chk_2", ui.Box {
+                    w: .Fixed { pt: total_w }
+                    h: .Fixed { pt: sz + 2.0 }
+                    pad: ui.Insets { left: overlap_dx, top: 0.0, right: 0.0, bottom: 0.0 }
+                    align: .Center
+                }) { mut v =>
+                    v.text("g_2", "✓", ico_st)
+                }
+            }
+        }
+    }
 }
 
 priv fn folder_tab_pill<Msg>(
@@ -618,41 +1145,57 @@ priv fn folder_tab_pill<Msg>(
     } else {
         p.text_secondary
     }
-    let pill_st = v.style(ui.Style {
-        bg: .Some(bg)
-        hover_bg: .Some(if active { bg } else { p.surface_hover })
-        pressed_bg: .Some(if active { bg } else { p.surface_pressed })
+    let tab_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(if active { ui.Color.clear() } else { p.surface_hover })
+        pressed_bg: .Some(if active { ui.Color.clear() } else { p.surface_pressed })
         corners: shape
         radius
-        pad: ui.Insets.xy(8.0, 4.0)
         animate: true
         transition: ui.Transition.Curve(motion.SWIFT.enter)
     })
+    let active_pill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        corners: shape
+        radius
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
 
-    v.col(key, ui.Box {
-        style: pill_st
+    v.stack(key, ui.Box {
+        style: tab_st
         w: .Hug
         h: .Hug
-        gap: 2.0
-        align: .Center
     }) { mut v =>
         v.on_click(move on_select)
-        let lbl_st = v.style(ui.Style {
-            color: .Some(fg)
-            font: ui.Font.sized(t.font_meta + 0.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
-            text_trim: .Cap
-        })
-        v.text("lbl", label, lbl_st)
-        if t.platform is .Windows {
-            let ul_st = v.style(ui.Style {
-                bg: .Some(if active { p.accent } else { ui.Color.clear() })
-                corners: ui.CornerShape.Capsule
+        if active {
+            v.rect("active_pill", ui.Box { style: active_pill_st, w: .Fill, h: .Fill })
+            v.shared("folder_active_pill")
+            v.decorative()
+        }
+        v.col("tab_content", ui.Box {
+            w: .Hug
+            h: .Hug
+            pad: ui.Insets.xy(8.0, 4.0)
+            gap: 2.0
+            align: .Center
+        }) { mut v =>
+            let lbl_st = v.style(ui.Style {
+                color: .Some(fg)
+                font: ui.Font.sized(t.font_meta + 0.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                text_trim: .Cap
             })
-            v.rect("underline", ui.Box {
-                style: ul_st
-                w: .Fixed { pt: 18.0 }
-                h: .Fixed { pt: 2.5 }
-            })
+            v.text("lbl", label, lbl_st)
+            if t.platform is .Windows {
+                let ul_st = v.style(ui.Style {
+                    bg: .Some(if active { p.accent } else { ui.Color.clear() })
+                    corners: ui.CornerShape.Capsule
+                })
+                v.rect("underline", ui.Box {
+                    style: ul_st
+                    w: .Fixed { pt: 18.0 }
+                    h: .Fixed { pt: 2.5 }
+                })
+            }
         }
     }
 }
@@ -889,6 +1432,39 @@ priv fn drawer_stat_row<Msg>(
     }
 }
 
+priv fn fit_sticker_size(w_px: i64, h_px: i64) -> ui.Size {
+    if w_px <= 0 || h_px <= 0 {
+        return ui.Size { w: STICKER_DEFAULT_DIM, h: STICKER_DEFAULT_DIM }
+    }
+    let wf = w_px.to_f32()
+    let hf = h_px.to_f32()
+    let sx = STICKER_MAX_DIM / wf
+    let sy = STICKER_MAX_DIM / hf
+    let scale = if sx < sy { sx } else { sy }
+    let capped = if scale > 1.0 { 1.0 } else { scale }
+    let rw = wf * capped
+    let rh = hf * capped
+    let out_w = if rw < STICKER_MIN_DIM { STICKER_MIN_DIM } else { rw }
+    let out_h = if rh < STICKER_MIN_DIM { STICKER_MIN_DIM } else { rh }
+    ui.Size { w: out_w, h: out_h }
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let mut_ba = a.byte(i)
+        let mut_bb = b.byte(i)
+        let la = if mut_ba >= 65u8 && mut_ba <= 90u8 { mut_ba + 32u8 } else { mut_ba }
+        let lb = if mut_bb >= 65u8 && mut_bb <= 90u8 { mut_bb + 32u8 } else { mut_bb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
 priv fn fit_media_size(w_px: i64, h_px: i64, max_w: f32, max_h: f32) -> ui.Size {
     if w_px <= 0 || h_px <= 0 {
         return ui.Size { w: MEDIA_DEFAULT_W, h: MEDIA_DEFAULT_H }
@@ -935,6 +1511,924 @@ priv fn media_glyph(kind_label: str) -> str {
 priv fn clean_single_line(text: str) -> str {
     let collapsed = text.trim().replace("\n", " ").replace("\r", " ")
     if collapsed.is_empty() { " " } else { collapsed }
+}
+
+/// Compact pending-photo preview chip rendered above the composer for pasted/attached images.
+pub fn pending_photo_chip<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    photo: PendingPhotoAttachment,
+    t: DesignTokens,
+    move on_remove: Msg,
+) {
+    let p = t.colors
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface_elevated)
+        border_w: HAIRLINE
+        border: .Some(p.border_strong)
+        corners: t.corner_shape
+        radius: t.control_radius + 4.0
+        pad: ui.Insets.xy(SPACE_SM, SPACE_XS + 2.0)
+        fade_enter: true
+        enter_dy: 4.0
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+    let thumb_size = fit_media_size(photo.width, photo.height, 44.0, 44.0)
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        corners: t.corner_shape
+        radius: 6.0
+        clip_children: true
+    })
+    v.row(key, ui.Box {
+        style: card_st
+        w: .Fill
+        h: .Hug
+        gap: SPACE_SM
+        align: .Center
+    }) { mut v =>
+        v.row("thumb_wrap", ui.Box {
+            style: thumb_st
+            w: .Fixed { pt: 44.0 }
+            h: .Fixed { pt: 44.0 }
+            justify: .Center
+            align: .Center
+        }) { mut v =>
+            if photo.preview_raw_id != 0u32 {
+                v.image("thumb_img", thumb_size, ui.ImageId { raw: photo.preview_raw_id })
+            } else {
+                let ico_st = v.style(ui.Style { color: .Some(p.accent) })
+                v.text("thumb_ico", "▣", ico_st)
+            }
+        }
+
+        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            let name_label = if photo.file_name.trim().is_empty() { "Attached image" } else { photo.file_name }
+            let name_st = v.style(ui.Style {
+                color: .Some(p.text_primary)
+                font: ui.Font.sized(t.font_body - 0.5, ui.FACE_SEMIBOLD)
+                text_trim: .Cap
+            })
+            v.text_box("name", clean_single_line(name_label), .Fill, .Fixed { pt: 16.0 }, name_st)
+
+            let dim_label = if photo.width > 0 && photo.height > 0 {
+                "${photo.width}×${photo.height} · Press Enter to send"
+            } else {
+                "Ready to send"
+            }
+            let dim_st = v.style(ui.Style {
+                color: .Some(p.text_secondary)
+                font: ui.Font.sized(t.font_meta, ui.FACE_REGULAR)
+                text_trim: .Cap
+            })
+            v.text_box("dims", dim_label, .Fill, .Fixed { pt: 14.0 }, dim_st)
+        }
+
+        let close_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            hover_bg: .Some(p.surface_hover)
+            pressed_bg: .Some(p.surface_pressed)
+            pressed_opacity: .Some(0.72)
+            corners: ui.CornerShape.Circle
+            color: .Some(p.text_secondary)
+            transition: ui.Transition.Curve(motion.INSTANT.enter)
+        })
+        v.row("remove_btn", ui.Box {
+            style: close_st
+            w: .Fixed { pt: 24.0 }
+            h: .Fixed { pt: 24.0 }
+            justify: .Center
+            align: .Center
+        }) { mut v =>
+            v.on_click(move on_remove)
+            v.describe_click_label("Remove attached photo")
+            if t.platform is .MacOs {
+                v.icon_styled("x_ico", "xmark", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec {
+                    kind: ui.IconKind.Symbol
+                    weight: 2u8
+                    pt_size: 11.0
+                    tint: ui.IconTint.StyleInk
+                }, close_st)
+            } else {
+                v.text("x_txt", "×", close_st)
+            }
+        }
+    }
+}
+
+/// Official Telegram in-bubble clickable link preview card with `2.5pt` accent bar,
+/// subtle tinted container, accent `site_name`, bold `title`, 2-line `description`,
+/// and optional rounded thumbnail (`ui.ImageId`).
+pub fn link_preview_card<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    preview: LinkPreviewData,
+    thumb_raw_id: u32,
+    is_outgoing: bool,
+    t: DesignTokens,
+    move on_open: Msg,
+) {
+    let p = t.colors
+    let light_out_bubble = is_outgoing && !t.dark && !(t.platform is .MacOs)
+    let use_light_ink = is_outgoing && !light_out_bubble
+
+    let bg = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+    } else if is_outgoing {
+        p.accent.with_alpha(0.11)
+    } else if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+    }
+    let hover_bg = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.22)
+    } else {
+        p.accent.with_alpha(if t.dark { 0.20 } else { 0.14 })
+    }
+    let bar_color = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.88)
+    } else {
+        p.accent
+    }
+    let site_color = if use_light_ink {
+        p.bubble_out_text
+    } else {
+        p.accent
+    }
+    let title_color = if is_outgoing { p.bubble_out_text } else { p.bubble_in_text }
+    let desc_color = if is_outgoing { p.bubble_out_meta } else { p.bubble_in_meta }
+
+    let card_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        corners: ui.CornerShape.Rounded
+        radius: 6.0
+        pad: ui.Insets { left: 6.0, top: 6.0, right: SPACE_SM, bottom: 6.0 }
+        clip_children: true
+        animate: true
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
+    v.row(key, ui.Box {
+        style: card_st
+        w: .Fill
+        h: .Hug
+        min_w: 220.0
+        gap: 8.0
+        align: .Center
+    }) { mut v =>
+        v.on_click(move on_open)
+        v.describe_click_label("Open link")
+
+        let bar_st = v.style(ui.Style {
+            bg: .Some(bar_color)
+            corners: ui.CornerShape.Capsule
+        })
+        let has_desc = !preview.description.trim().is_empty()
+        let has_title = !preview.title.trim().is_empty()
+        let bar_h: f32 = if has_desc && has_title { 54.0 } else if has_desc || has_title { 36.0 } else { 22.0 }
+        v.rect("accent_bar", ui.Box {
+            style: bar_st
+            w: .Fixed { pt: 2.5 }
+            h: .Fixed { pt: bar_h }
+        })
+
+        v.col("lp_copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            let shown_site = if !preview.site_name.trim().is_empty() {
+                preview.site_name.trim()
+            } else {
+                url_host_label(preview.url)
+            }
+            let site_st = v.style(ui.Style {
+                color: .Some(site_color)
+                font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_SEMIBOLD)
+                text_trim: .Cap
+            })
+            v.text_box("site", clean_single_line(shown_site), .Fill, .Fixed { pt: 15.0 }, site_st)
+
+            if has_title {
+                let title_st = v.style(ui.Style {
+                    color: .Some(title_color)
+                    font: ui.Font.sized(t.font_meta + 1.0, ui.FACE_SEMIBOLD)
+                    text_trim: .Cap
+                })
+                v.text_box("title", clean_single_line(preview.title), .Fill, .Fixed { pt: 16.0 }, title_st)
+            }
+
+            if has_desc {
+                let desc_st = v.style(ui.Style {
+                    color: .Some(desc_color)
+                    font: ui.Font {
+                        size_pt: t.font_meta + 0.5
+                        face: ui.FACE_REGULAR
+                        line_height: 15.0
+                    }
+                })
+                let desc_text = truncate_preview_text(clean_single_line(preview.description), 120)
+                v.text_box("desc", desc_text, .Fill, .Hug, desc_st)
+            }
+        }
+
+        if thumb_raw_id != 0u32 {
+            let thumb_sz = fit_media_size(preview.thumb_w, preview.thumb_h, 58.0, 58.0)
+            let thumb_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                corners: ui.CornerShape.Rounded
+                radius: 6.0
+                clip_children: true
+            })
+            v.row("lp_thumb", ui.Box {
+                style: thumb_st
+                w: .Fixed { pt: thumb_sz.w }
+                h: .Fixed { pt: thumb_sz.h }
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                v.image("thumb_img", thumb_sz, ui.ImageId { raw: thumb_raw_id })
+            }
+        }
+    }
+}
+
+/// Ordered rich-text segment inside a message body: either plain prose or a clickable inline link.
+@derive(Eq)
+pub enum TextSegment {
+    Plain(str)
+    Link {
+        text: str
+        url: str
+    }
+}
+
+/// Splits `text` into ordered `Plain` and `Link` segments using exact UTF-8 byte ranges from
+/// `links` (falling back to substring lookup for caption/legacy links and inline HTTP(S)/`www.` scanning).
+pub fn split_message_link_segments(text: str, links: Vec<MessageLink>) -> Vec<TextSegment> {
+    let out: Vec<TextSegment> = []
+    if text.is_empty() {
+        return out
+    }
+    let resolved: Vec<MessageLink> = []
+    let search_from: u64 = 0u64
+
+    for i in 0..links.len() {
+        let lk = links[i].clone()
+        if !is_safe_http_url(lk.url) {
+            continue
+        }
+        let valid_span = lk.end_byte > lk.start_byte
+            && lk.end_byte <= text.len()
+            && is_utf8_boundary(text, lk.start_byte)
+            && is_utf8_boundary(text, lk.end_byte)
+        if valid_span {
+            let slice = text[lk.start_byte..lk.end_byte]
+            if lk.label.is_empty() || slice == lk.label || slice.trim() == lk.label.trim() {
+                if !link_span_overlaps(resolved, lk.start_byte, lk.end_byte) {
+                    resolved.push(MessageLink {
+                        label: slice.clone(),
+                        url: lk.url,
+                        start_byte: lk.start_byte,
+                        end_byte: lk.end_byte,
+                    })
+                }
+                continue
+            }
+        }
+        // Fallback when offsets are unset (e.g. shifted photo caption or manually constructed MessageLink).
+        let needle = if !lk.label.is_empty() { lk.label.clone() } else { lk.url.clone() }
+        if !needle.is_empty() {
+            match find_substring_from(text, needle, search_from) {
+                .Some(pos) => {
+                    let end_byte = pos + needle.len()
+                    if !link_span_overlaps(resolved, pos, end_byte) {
+                        resolved.push(MessageLink {
+                            label: needle,
+                            url: lk.url,
+                            start_byte: pos,
+                            end_byte,
+                        })
+                    }
+                    search_from = end_byte
+                }
+                .None => {
+                    match find_substring_from(text, needle, 0u64) {
+                        .Some(pos) => {
+                            let end_byte = pos + needle.len()
+                            if !link_span_overlaps(resolved, pos, end_byte) {
+                                resolved.push(MessageLink {
+                                    label: needle,
+                                    url: lk.url,
+                                    start_byte: pos,
+                                    end_byte,
+                                })
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let scanned = scan_http_links(text)
+    for si in 0..scanned.len() {
+        let sc = scanned[si].clone()
+        if !link_span_overlaps(resolved, sc.start_byte, sc.end_byte) {
+            resolved.push(move sc)
+        }
+    }
+
+    if resolved.is_empty() {
+        out.push(TextSegment.Plain(text.clone()))
+        return out
+    }
+
+    sort_resolved_links(mut resolved)
+
+    let cursor: u64 = 0u64
+    for ri in 0..resolved.len() {
+        let span = resolved[ri].clone()
+        if span.start_byte < cursor || span.end_byte <= span.start_byte || span.end_byte > text.len() {
+            continue
+        }
+        if span.start_byte > cursor {
+            out.push(TextSegment.Plain(text[cursor..span.start_byte].clone()))
+        }
+        out.push(TextSegment.Link {
+            text: text[span.start_byte..span.end_byte].clone(),
+            url: span.url,
+        })
+        cursor = span.end_byte
+    }
+    if cursor < text.len() {
+        out.push(TextSegment.Plain(text[cursor..text.len()].clone()))
+    }
+    out
+}
+
+/// Wraps ordered `TextSegment`s to fit within `max_w` using a caller-supplied width measurer.
+/// Preserves `\n` hard line breaks, wraps at word boundaries, and cleanly breaks long unbreakable
+/// tokens (such as long URLs) at UTF-8 character boundaries without overflowing `max_w`.
+pub fn wrap_text_segments(
+    segments: Vec<TextSegment>,
+    max_w: f32,
+    measure: |str| -> f32,
+) -> Vec<Vec<TextSegment>> {
+    let limit = if max_w > 32.0 { max_w } else { 32.0 }
+    let paragraphs = split_segments_by_newline(segments)
+    let lines: Vec<Vec<TextSegment>> = []
+
+    for pi in 0..paragraphs.len() {
+        let para = paragraphs[pi].clone()
+        if para.is_empty() {
+            let empty_line: Vec<TextSegment> = []
+            lines.push(move empty_line)
+            continue
+        }
+        let tokens = tokenize_paragraph_segments(para)
+        let cur_line: Vec<TextSegment> = []
+        let cur_w: f32 = 0.0
+        let soft_wrapped = false
+
+        for ti in 0..tokens.len() {
+            let tok = tokens[ti].clone()
+            let tok_w = measure(tok.text.clone())
+            if tok.is_space {
+                if cur_line.is_empty() && soft_wrapped {
+                    continue
+                }
+                if cur_line.is_empty() || cur_w + tok_w <= limit {
+                    push_coalesced_segment(mut cur_line, tok.to_segment())
+                    cur_w += tok_w
+                    soft_wrapped = false
+                } else {
+                    trim_trailing_plain_space(mut cur_line)
+                    lines.push(move cur_line)
+                    cur_line = []
+                    cur_w = 0.0
+                    soft_wrapped = true
+                }
+                continue
+            }
+
+            if cur_w > 0.0 && cur_w + tok_w > limit {
+                if tok_w <= limit {
+                    trim_trailing_plain_space(mut cur_line)
+                    lines.push(move cur_line)
+                    cur_line = []
+                    cur_w = 0.0
+                    push_coalesced_segment(mut cur_line, tok.to_segment())
+                    cur_w = tok_w
+                    soft_wrapped = false
+                } else {
+                    if limit - cur_w < 72.0 {
+                        trim_trailing_plain_space(mut cur_line)
+                        lines.push(move cur_line)
+                        cur_line = []
+                        cur_w = 0.0
+                    }
+                    let rest_start: u64 = 0u64
+                    while rest_start < tok.text.len() {
+                        let avail = if limit - cur_w > 16.0 { limit - cur_w } else { limit }
+                        let next_end = fit_chunk_end(tok.text, rest_start, avail, measure)
+                        let chunk = tok.text[rest_start..next_end].clone()
+                        let chunk_w = measure(chunk.clone())
+                        let chunk_seg = if tok.is_link {
+                            TextSegment.Link { text: chunk, url: tok.url.clone() }
+                        } else {
+                            TextSegment.Plain(chunk)
+                        }
+                        push_coalesced_segment(mut cur_line, move chunk_seg)
+                        cur_w += chunk_w
+                        rest_start = next_end
+                        if rest_start < tok.text.len() {
+                            lines.push(move cur_line)
+                            cur_line = []
+                            cur_w = 0.0
+                            soft_wrapped = true
+                        } else {
+                            soft_wrapped = false
+                        }
+                    }
+                }
+            } else if tok_w > limit {
+                let rest_start: u64 = 0u64
+                while rest_start < tok.text.len() {
+                    let next_end = fit_chunk_end(tok.text, rest_start, limit, measure)
+                    let chunk = tok.text[rest_start..next_end].clone()
+                    let chunk_w = measure(chunk.clone())
+                    let chunk_seg = if tok.is_link {
+                        TextSegment.Link { text: chunk, url: tok.url.clone() }
+                    } else {
+                        TextSegment.Plain(chunk)
+                    }
+                    push_coalesced_segment(mut cur_line, move chunk_seg)
+                    cur_w += chunk_w
+                    rest_start = next_end
+                    if rest_start < tok.text.len() {
+                        lines.push(move cur_line)
+                        cur_line = []
+                        cur_w = 0.0
+                        soft_wrapped = true
+                    } else {
+                        soft_wrapped = false
+                    }
+                }
+            } else {
+                push_coalesced_segment(mut cur_line, tok.to_segment())
+                cur_w += tok_w
+                soft_wrapped = false
+            }
+        }
+
+        if !cur_line.is_empty() {
+            lines.push(move cur_line)
+        }
+    }
+
+    lines
+}
+
+/// Renders message body text with authentic inline highlighted clickable links (zero overhead
+/// single `v.text` fast path when the message contains no links).
+pub fn inline_linked_message_text<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    links: Vec<MessageLink>,
+    body_font: ui.Font,
+    text_color: ui.Color,
+    is_outgoing: bool,
+    max_w: f32,
+    t: DesignTokens,
+    on_open_url: |str| -> Msg,
+) {
+    if links.is_empty() && !text_may_contain_url(text) {
+        let body_st = v.style(ui.Style {
+            color: .Some(text_color)
+            font: body_font
+        })
+        v.text(key, text, body_st)
+        return
+    }
+
+    let segments = split_message_link_segments(text, links)
+    if !segments_contain_link(segments) {
+        let body_st = v.style(ui.Style {
+            color: .Some(text_color)
+            font: body_font
+        })
+        v.text(key, text, body_st)
+        return
+    }
+
+    let run_font = ui.Font {
+        size_pt: body_font.size_pt
+        face: body_font.face
+    }
+    let wrapped_lines = wrap_text_segments(segments, max_w) { s =>
+        v.measure_text(s, run_font)
+    }
+
+    let light_out_bubble = is_outgoing && !t.dark && !(t.platform is .MacOs)
+    let use_light_ink = is_outgoing && !light_out_bubble
+
+    let link_color = if use_light_ink {
+        ui.Color.from_rgb(0xffffffu32, 1.0)
+    } else if t.dark {
+        ui.Color.from_rgb(0x5ea8ffu32, 1.0)
+    } else {
+        ui.Color.from_rgb(0x007affu32, 1.0)
+    }
+    let link_hover_color = if use_light_ink {
+        ui.Color.from_rgb(0xd6ecffu32, 1.0)
+    } else if t.dark {
+        ui.Color.from_rgb(0x88c0ffu32, 1.0)
+    } else {
+        ui.Color.from_rgb(0x005ec2u32, 1.0)
+    }
+    let link_hover_bg = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
+    } else if t.dark {
+        ui.Color.srgb(94u8, 168u8, 255u8, 0.14)
+    } else {
+        ui.Color.srgb(0u8, 122u8, 255u8, 0.10)
+    }
+    let underline_color = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.78)
+    } else {
+        link_color.with_alpha(0.55)
+    }
+    let underline_hover_color = if use_light_ink {
+        ui.Color.from_rgb(0xffffffu32, 1.0)
+    } else {
+        link_hover_color
+    }
+
+    let plain_st = v.style(ui.Style {
+        color: .Some(text_color)
+        font: run_font
+    })
+    let link_wrap_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(link_hover_bg)
+        pressed_bg: .Some(link_hover_bg)
+        corners: ui.CornerShape.Rounded
+        radius: 3.0
+        animate: true
+        transition: ui.Transition.Curve(motion.INSTANT.enter)
+    })
+    let link_text_st = v.style(ui.Style {
+        color: .Some(link_color)
+        hover_color: .Some(link_hover_color)
+        pressed_color: .Some(link_hover_color)
+        font: run_font
+        inherit_hover: true
+    })
+    let underline_st = v.style(ui.Style {
+        bg: .Some(underline_color)
+        hover_bg: .Some(underline_hover_color)
+        pressed_bg: .Some(underline_hover_color)
+        inherit_hover: true
+    })
+    let blank_line_h: f32 = if body_font.line_height > 0.0 {
+        body_font.line_height
+    } else {
+        body_font.size_pt * 1.35
+    }
+
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+        for li in 0..wrapped_lines.len() {
+            let line = wrapped_lines[li].clone()
+            if line.is_empty() {
+                v.rect("ln_${li}", ui.Box {
+                    w: .Fixed { pt: 1.0 }
+                    h: .Fixed { pt: blank_line_h }
+                })
+                continue
+            }
+            v.row("ln_${li}", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: 0.0
+                align: .Start
+            }) { mut v =>
+                for si in 0..line.len() {
+                    match line[si].clone() {
+                        TextSegment.Plain(s) => {
+                            if !s.is_empty() {
+                                v.text("p_${si}", s, plain_st)
+                            }
+                        }
+                        TextSegment.Link { text: piece, url } => {
+                            if !piece.is_empty() {
+                                v.col("link_${li}_${si}", ui.Box {
+                                    style: link_wrap_st
+                                    w: .Hug
+                                    h: .Hug
+                                    gap: 0.0
+                                }) { mut v =>
+                                    v.on_click(on_open_url(url.clone()))
+                                    v.describe_click_label("Open ${url}")
+                                    v.text("txt", piece, link_text_st)
+                                    v.rect("ul", ui.Box {
+                                        style: underline_st
+                                        w: .Fill
+                                        h: .Fixed { pt: 1.0 }
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv struct WrapToken {
+    text: str
+    is_link: bool
+    url: str
+    is_space: bool
+}
+
+priv fn WrapToken.to_segment(tok: WrapToken) -> TextSegment {
+    if tok.is_link {
+        TextSegment.Link { text: tok.text.clone(), url: tok.url.clone() }
+    } else {
+        TextSegment.Plain(tok.text.clone())
+    }
+}
+
+priv fn fit_chunk_end(text: str, start: u64, avail_w: f32, measure: |str| -> f32) -> u64 {
+    let n = text.len()
+    let best = next_utf8_char_end(text, start)
+    let preferred_break: u64 = 0u64
+    let i = best
+    while i <= n {
+        let w = measure(text[start..i].clone())
+        if w <= avail_w {
+            best = i
+            if i > start && is_url_break_after_byte(text.byte(i - 1)) {
+                preferred_break = i
+            }
+            if i == n {
+                break
+            }
+            i = next_utf8_char_end(text, i)
+        } else {
+            break
+        }
+    }
+    if best < n && preferred_break > start {
+        let span_len = best - start
+        let pref_len = preferred_break - start
+        if pref_len * 3 >= span_len * 2 {
+            return preferred_break
+        }
+    }
+    best
+}
+
+priv fn is_url_break_after_byte(b: u8) -> bool {
+    b == 47u8 || b == 63u8 || b == 38u8 || b == 61u8 || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn split_segments_by_newline(segments: Vec<TextSegment>) -> Vec<Vec<TextSegment>> {
+    let paragraphs: Vec<Vec<TextSegment>> = []
+    let cur: Vec<TextSegment> = []
+
+    for i in 0..segments.len() {
+        let seg = segments[i].clone()
+        let (is_link, raw_text, url) = match seg {
+            TextSegment.Plain(s) => (false, s, "")
+            TextSegment.Link { text: s, url: u } => (true, s, u)
+        }
+        let cleaned = raw_text.replace("\r", "")
+        let start: u64 = 0u64
+        let n = cleaned.len()
+        for pos in 0..n {
+            if cleaned.byte(pos) == 10u8 {
+                if pos > start {
+                    let piece = cleaned[start..pos].clone()
+                    let part = if is_link {
+                        TextSegment.Link { text: piece, url: url.clone() }
+                    } else {
+                        TextSegment.Plain(piece)
+                    }
+                    cur.push(move part)
+                }
+                paragraphs.push(move cur)
+                cur = []
+                start = pos + 1
+            }
+        }
+        if start < n {
+            let piece = cleaned[start..n].clone()
+            let part = if is_link {
+                TextSegment.Link { text: piece, url: url.clone() }
+            } else {
+                TextSegment.Plain(piece)
+            }
+            cur.push(move part)
+        }
+    }
+
+    paragraphs.push(move cur)
+    paragraphs
+}
+
+priv fn tokenize_paragraph_segments(para: Vec<TextSegment>) -> Vec<WrapToken> {
+    let tokens: Vec<WrapToken> = []
+    for i in 0..para.len() {
+        let (is_link, text, url) = match para[i].clone() {
+            TextSegment.Plain(s) => (false, s, "")
+            TextSegment.Link { text: s, url: u } => (true, s, u)
+        }
+        let n = text.len()
+        let pos: u64 = 0u64
+        while pos < n {
+            let start = pos
+            let is_sp = text.byte(pos) == 32u8 || text.byte(pos) == 9u8
+            while pos < n && (text.byte(pos) == 32u8 || text.byte(pos) == 9u8) == is_sp {
+                pos += 1
+            }
+            tokens.push(WrapToken {
+                text: text[start..pos].clone(),
+                is_link,
+                url: url.clone(),
+                is_space: is_sp,
+            })
+        }
+    }
+    tokens
+}
+
+priv fn push_coalesced_segment(mut line: Vec<TextSegment>, move seg: TextSegment) {
+    if line.is_empty() {
+        line.push(move seg)
+        return
+    }
+    let last_ix = line.len() - 1
+    match (line[last_ix].clone(), seg.clone()) {
+        (TextSegment.Plain(a), TextSegment.Plain(b)) => {
+            line[last_ix] = TextSegment.Plain("$a$b")
+        }
+        (TextSegment.Link { text: a, url: ua }, TextSegment.Link { text: b, url: ub }) => {
+            if ua == ub {
+                line[last_ix] = TextSegment.Link { text: "$a$b", url: ua }
+            } else {
+                line.push(move seg)
+            }
+        }
+        _ => line.push(move seg)
+    }
+}
+
+priv fn trim_trailing_plain_space(mut line: Vec<TextSegment>) {
+    if line.is_empty() {
+        return
+    }
+    let last_ix = line.len() - 1
+    match line[last_ix].clone() {
+        TextSegment.Plain(s) => {
+            let end = s.len()
+            while end > 0 && (s.byte(end - 1) == 32u8 || s.byte(end - 1) == 9u8) {
+                end -= 1
+            }
+            if end == 0 {
+                let _removed = try {
+                    let _ = line.pop()?
+                    true
+                } catch {
+                    std.NotFound { .. } => false
+                }
+            } else if end < s.len() {
+                line[last_ix] = TextSegment.Plain(s[0..end].clone())
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn segments_contain_link(segments: Vec<TextSegment>) -> bool {
+    for i in 0..segments.len() {
+        if segments[i] is TextSegment.Link { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn link_span_overlaps(links: Vec<MessageLink>, start_byte: u64, end_byte: u64) -> bool {
+    for i in 0..links.len() {
+        let lk = links[i]
+        if start_byte < lk.end_byte && end_byte > lk.start_byte {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_resolved_links(mut links: Vec<MessageLink>) {
+    let n = links.len()
+    let i: u64 = 1
+    while i < n {
+        let key = links[i].clone()
+        let j = i
+        while j > 0 && links[j - 1].start_byte > key.start_byte {
+            links[j] = links[j - 1].clone()
+            j -= 1
+        }
+        links[j] = move key
+        i += 1
+    }
+}
+
+priv fn is_utf8_boundary(text: str, idx: u64) -> bool {
+    if idx == 0 || idx == text.len() {
+        return true
+    }
+    if idx > text.len() {
+        return false
+    }
+    (text.byte(idx) & 0xC0u8) != 0x80u8
+}
+
+priv fn next_utf8_char_end(text: str, start: u64) -> u64 {
+    let n = text.len()
+    if start >= n {
+        return n
+    }
+    let b = text.byte(start)
+    let step: u64 = if b < 0x80u8 {
+        1
+    } else if (b & 0xE0u8) == 0xC0u8 {
+        2
+    } else if (b & 0xF0u8) == 0xE0u8 {
+        3
+    } else {
+        4
+    }
+    if start + step <= n { start + step } else { n }
+}
+
+priv fn find_substring_from(haystack: str, needle: str, start: u64) -> Option<u64> {
+    let n = haystack.len()
+    let m = needle.len()
+    if m == 0 || start + m > n {
+        return .None
+    }
+    let limit = n - m
+    let i = start
+    while i <= limit {
+        let matched = for j in 0..m {
+            if haystack.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn url_host_label(url: str) -> str {
+    let start: u64 = if url.starts_with("https://") {
+        8
+    } else if url.starts_with("http://") {
+        7
+    } else {
+        0
+    }
+    let end = start
+    while end < url.len() {
+        let b = url.byte(end)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            break
+        }
+        end += 1
+    }
+    if end > start {
+        url[start..end].clone()
+    } else {
+        url.clone()
+    }
+}
+
+priv fn truncate_preview_text(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let cut = max_bytes
+    while cut > 0 && (text.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1
+    }
+    "${text[0..cut]}..."
 }
 
 priv fn min_u64(a: u64, b: u64) -> u64 {

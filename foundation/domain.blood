@@ -18,6 +18,27 @@ pub enum AuthState {
     Error(str)
 }
 
+@derive(Copy, Eq)
+pub enum ChatKind {
+    Private
+    BasicGroup
+    Supergroup
+    Channel
+}
+
+@derive(Eq)
+pub struct UserAdminTitle {
+    user_id: i64 = 0
+    title: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum SendingState {
+    Sent
+    Pending
+    Failed
+}
+
 @derive(Eq)
 pub struct Chat {
     id: i64
@@ -31,10 +52,13 @@ pub struct Chat {
     last_message_id: i64 = 0
     last_message_is_outgoing: bool = false
     last_message_sender_id: i64 = 0
+    last_message_sending_state: SendingState = SendingState.Sent
     last_read_outbox_id: i64 = 0
     is_muted: bool = false
     is_pinned: bool = false
     is_archived: bool = false
+    chat_kind: ChatKind = ChatKind.Private
+    group_id: i64 = 0
 }
 
 @derive(Eq)
@@ -52,6 +76,10 @@ pub struct Message {
     text: str
     date: i64
     sender_user_id: i64 = 0
+    edit_date: i64 = 0
+    sender_tag: str = ""
+    author_signature: str = ""
+    sending_state: SendingState = SendingState.Sent
 }
 
 @derive(Eq)
@@ -70,8 +98,16 @@ pub enum TdEvent {
         unread_count: Option<i64>
         order: Option<i64>
         last_date: Option<i64>
+        last_message_id: Option<i64>
+        last_message_is_outgoing: Option<bool>
+        last_message_sender_id: Option<i64>
+        last_message_sending_state: Option<SendingState>
     }
     HistoryLoaded {
+        chat_id: i64
+        messages: Vec<Message>
+    }
+    HistoryLocalLoaded {
         chat_id: i64
         messages: Vec<Message>
     }
@@ -84,12 +120,28 @@ pub enum TdEvent {
         local_path: str
         downloaded: bool
     }
+    FileDownloadStopped {
+        file_id: i64
+    }
     ChatPhotoUpdated {
         chat_id: i64
         photo_file_id: i64
         local_path: str
     }
     NewMessage(Message)
+    MessageSendSucceeded {
+        old_message_id: i64
+        message: Message
+    }
+    MessageSendFailed {
+        old_message_id: i64
+        message: Message
+        error_message: str
+    }
+    MyUserIdLoaded(i64)
+    ChatsBatchLoaded {
+        archived: bool
+    }
     ErrorEvent {
         code: i64
         message: str
@@ -131,6 +183,26 @@ pub struct MediaAttachment {
 }
 
 @derive(Eq)
+pub struct MessageLink {
+    label: str = ""
+    url: str = ""
+    start_byte: u64 = 0u64
+    end_byte: u64 = 0u64
+}
+
+@derive(Eq)
+pub struct LinkPreviewData {
+    url: str = ""
+    site_name: str = ""
+    title: str = ""
+    description: str = ""
+    thumb_file_id: i64 = 0
+    thumb_local_path: str = ""
+    thumb_w: i64 = 0
+    thumb_h: i64 = 0
+}
+
+@derive(Eq)
 pub enum RichTdEvent {
     UserStatusUpdated {
         user_id: i64
@@ -166,6 +238,12 @@ pub enum RichTdEvent {
         chat_id: i64
         media: MediaAttachment
         reply_to_message_id: i64
+    }
+    MessageLinksParsed {
+        message_id: i64
+        chat_id: i64
+        links: Vec<MessageLink>
+        preview: Option<LinkPreviewData>
     }
     MessageEdited {
         chat_id: i64
@@ -203,6 +281,34 @@ pub enum RichTdEvent {
         message_id: i64
         text: str
     }
+    MessagePinChanged {
+        chat_id: i64
+        message_id: i64
+        is_pinned: bool
+    }
+    ChatMemberCountUpdated {
+        is_supergroup: bool
+        group_id: i64
+        member_count: i64
+    }
+    ChatOnlineCountUpdated {
+        chat_id: i64
+        online_count: i64
+    }
+    ChatAdminsLoaded {
+        chat_id: i64
+        titles: Vec<UserAdminTitle>
+        member_count: i64
+    }
+    UserBotFlagUpdated {
+        user_id: i64
+        is_bot: bool
+    }
+    MessageEditDateUpdated {
+        chat_id: i64
+        message_id: i64
+        edit_date: i64
+    }
     None
 }
 
@@ -235,6 +341,140 @@ priv fn format_hh_mm(unix_ts: i64) -> str {
     let hh = pad_two(norm / 3600)
     let mm = pad_two((norm % 3600) / 60)
     "$hh:$mm"
+}
+
+pub fn is_safe_http_url(url: str) -> bool {
+    let prefix_len: u64 = if url.starts_with("https://") {
+        8
+    } else if url.starts_with("http://") {
+        7
+    } else {
+        return false
+    }
+    if url.len() <= prefix_len {
+        return false
+    }
+    let first = url.byte(prefix_len)
+    if first <= 32u8 || first == 127u8 || first == 47u8 {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Fast pre-check for whether plain message text may contain an inline HTTP(S) or `www.` URL.
+pub fn text_may_contain_url(text: str) -> bool {
+    text.contains("https://") || text.contains("http://") || text.contains("www.")
+}
+
+/// Scans `text` for inline `https://`, `http://`, and `www.` URLs, returning exact UTF-8 byte spans.
+pub fn scan_http_links(text: str) -> Vec<MessageLink> {
+    let out: Vec<MessageLink> = []
+    if !text_may_contain_url(text) {
+        return out
+    }
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let is_https = has_ascii_prefix_at(text, i, "https://") && i + 8 < n
+        let is_http = !is_https && has_ascii_prefix_at(text, i, "http://") && i + 7 < n
+        let is_www = !is_https
+            && !is_http
+            && has_ascii_prefix_at(text, i, "www.")
+            && i + 4 < n
+            && is_www_boundary(text, i)
+        if is_https || is_http || is_www {
+            let start = i
+            let prefix_len: u64 = if is_https { 8 } else if is_http { 7 } else { 4 }
+            let end = i + prefix_len
+            while end < n && is_inline_url_byte(text.byte(end)) {
+                end += 1
+            }
+            let raw = strip_url_trailing_punct(text[start..end])
+            let url = if is_www {
+                if raw.len() > 4 && raw[4..raw.len()].contains(".") {
+                    "https://$raw"
+                } else {
+                    ""
+                }
+            } else {
+                raw.clone()
+            }
+            if is_safe_http_url(url) {
+                let end_byte = start + raw.len()
+                out.push(MessageLink {
+                    label: raw,
+                    url,
+                    start_byte: start,
+                    end_byte,
+                })
+                i = end_byte
+            } else {
+                i = end
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn has_ascii_prefix_at(text: str, offset: u64, needle: str) -> bool {
+    let m = needle.len()
+    if offset + m > text.len() {
+        return false
+    }
+    for j in 0..m {
+        if text.byte(offset + j) != needle.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_www_boundary(text: str, offset: u64) -> bool {
+    if offset == 0 {
+        return true
+    }
+    let prev = text.byte(offset - 1)
+    prev <= 32u8 || prev == 40u8 || prev == 91u8 || prev == 60u8 || prev == 34u8 || prev == 39u8
+}
+
+priv fn is_inline_url_byte(b: u8) -> bool {
+    if b <= 32u8 || b == 127u8 {
+        return false
+    }
+    b != 34u8 && b != 39u8 && b != 60u8 && b != 62u8
+}
+
+priv fn strip_url_trailing_punct(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 {
+        let b = raw.byte(end - 1)
+        if b == 46u8
+            || b == 44u8
+            || b == 59u8
+            || b == 58u8
+            || b == 33u8
+            || b == 63u8
+            || b == 41u8
+            || b == 93u8
+            || b == 125u8
+        {
+            if b == 41u8 && raw[0..end].contains("(") {
+                break
+            }
+            end -= 1
+        } else {
+            break
+        }
+    }
+    raw[0..end].clone()
 }
 
 priv fn pad_two(n: i64) -> str {

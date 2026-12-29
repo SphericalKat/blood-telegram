@@ -246,3 +246,162 @@ test "parity request builders and events: folder details, archived chats, user p
     let pinned_empty = "{\"@type\":\"foundChatMessages\",\"@extra\":\"pinned:42\",\"total_count\":0,\"messages\":[]}"
     assert parse_rich_td_event(pinned_empty) == RichTdEvent.PinnedMessageLoaded { chat_id: 42, message_id: 0, text: "" }
 }
+
+test "req_send_photo_message emits TDLib inputMessagePhoto with inputPhoto wrapper" {
+    let plain = req_send_photo_message(101, "/tmp/paste_1.png", "", 800, 600, 0)
+    assert plain == "{\"@type\":\"sendMessage\",\"chat_id\":101,\"input_message_content\":{\"@type\":\"inputMessagePhoto\",\"photo\":{\"@type\":\"inputPhoto\",\"photo\":{\"@type\":\"inputFileLocal\",\"path\":\"/tmp/paste_1.png\"},\"width\":800,\"height\":600},\"caption\":{\"@type\":\"formattedText\",\"text\":\"\"},\"show_caption_above_media\":false,\"has_spoiler\":false}}"
+
+    let with_reply = req_send_photo_message(101, "/tmp/a \"b\".png", "look\nhere", 0, 0, 55)
+    assert with_reply.contains("\"reply_to\":{\"@type\":\"inputMessageReplyToMessage\",\"message_id\":55}")
+    assert with_reply.contains("\"path\":\"/tmp/a \\\"b\\\".png\"")
+    assert with_reply.contains("\"width\":0,\"height\":0")
+    assert with_reply.contains("\"text\":\"look\\nhere\"")
+}
+
+test "parse_message_media_and_reply isolates malformed messages inside a batch" {
+    let mixed = "{\"@type\":\"messages\",\"messages\":[{\"id\":1,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":\"not-an-array\"}}},{\"id\":2,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"m\",\"width\":320,\"height\":240,\"photo\":{\"id\":99,\"local\":{\"path\":\"/tmp/ok.jpg\",\"is_downloading_completed\":true}}}]}}}]}"
+    let evs = parse_message_media_and_reply(mixed)
+    assert evs.len() == 1
+    match evs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, media, .. } => {
+            assert message_id == 2
+            assert media.file_id == 99
+            assert media.local_path == "/tmp/ok.jpg"
+        }
+        _ => assert false
+    }
+}
+
+test "parse_message_media_and_reply extracts url entities, text_url entities, fallback urls, and link preview" {
+    let json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":701,\"chat_id\":42,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"Check https://example.com/a and Docs and plain http://blood-lang.org/guide.\",\"entities\":[{\"offset\":6,\"length\":21,\"type\":{\"@type\":\"textEntityTypeUrl\"}},{\"offset\":32,\"length\":4,\"type\":{\"@type\":\"textEntityTypeTextUrl\",\"url\":\"https://docs.example.org/start\"}},{\"offset\":0,\"length\":5,\"type\":{\"@type\":\"textEntityTypeTextUrl\",\"url\":\"javascript:alert(1)\"}}]},\"link_preview\":{\"url\":\"https://example.com/a\",\"display_url\":\"example.com/a\",\"site_name\":\"Example\",\"title\":\"Example Article\",\"description\":{\"text\":\"Short summary for preview card.\"},\"type\":{\"@type\":\"linkPreviewTypeArticle\",\"photo\":{\"sizes\":[{\"type\":\"m\",\"width\":320,\"height\":180,\"photo\":{\"id\":888,\"local\":{\"path\":\"/tmp/lp.jpg\",\"is_downloading_completed\":true}}},{\"type\":\"x\",\"width\":1280,\"height\":720,\"photo\":{\"id\":889,\"local\":{\"path\":\"/tmp/lp_big.jpg\",\"is_downloading_completed\":true}}}]}}}}}}"
+    let evs = parse_message_media_and_reply(json)
+    assert evs.len() == 1
+    match evs[0] {
+        RichTdEvent.MessageLinksParsed { message_id, chat_id, links, preview } => {
+            assert message_id == 701
+            assert chat_id == 42
+            assert links.len() == 3
+            assert links[0] == MessageLink { label: "https://example.com/a", url: "https://example.com/a", start_byte: 6u64, end_byte: 27u64 }
+            assert links[1] == MessageLink { label: "Docs", url: "https://docs.example.org/start", start_byte: 32u64, end_byte: 36u64 }
+            assert links[2] == MessageLink { label: "http://blood-lang.org/guide", url: "http://blood-lang.org/guide", start_byte: 47u64, end_byte: 74u64 }
+            match preview {
+                .Some(lp) => {
+                    assert lp.url == "https://example.com/a"
+                    assert lp.site_name == "Example"
+                    assert lp.title == "Example Article"
+                    assert lp.description == "Short summary for preview card."
+                    assert lp.thumb_file_id == 888
+                    assert lp.thumb_local_path == "/tmp/lp.jpg"
+                    assert lp.thumb_w == 320
+                    assert lp.thumb_h == 180
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "parse_message_media_and_reply handles UTF-16 entity offsets and video cover previews" {
+    // Leading emoji "🔥" takes 2 UTF-16 code units (4 UTF-8 bytes), so " " is at 2 and URL starts at 3.
+    let json = "{\"@type\":\"messages\",\"messages\":[{\"id\":702,\"chat_id\":42,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"🔥 https://video.example/watch\",\"entities\":[{\"offset\":3,\"length\":27,\"type\":{\"@type\":\"textEntityTypeUrl\"}}]},\"link_preview\":{\"url\":\"https://video.example/watch\",\"site_name\":\"VideoHost\",\"title\":\"Demo Clip\",\"description\":{\"text\":\"Watch now\"},\"type\":{\"@type\":\"linkPreviewTypeVideo\",\"cover\":{\"sizes\":[{\"type\":\"s\",\"width\":160,\"height\":90,\"photo\":{\"id\":901,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}}]}}}}}]}"
+    let evs = parse_message_media_and_reply(json)
+    assert evs.len() == 1
+    match evs[0] {
+        RichTdEvent.MessageLinksParsed { message_id, links, preview, .. } => {
+            assert message_id == 702
+            assert links.len() == 1
+            assert links[0].url == "https://video.example/watch"
+            match preview {
+                .Some(lp) => {
+                    assert lp.thumb_file_id == 901
+                    assert lp.thumb_local_path == ""
+                    assert lp.thumb_w == 160
+                    assert lp.thumb_h == 90
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "parse_message_media_and_reply extracts links from photo captions and rejects unsafe schemes" {
+    let json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":703,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"m\",\"width\":200,\"height\":200,\"photo\":{\"id\":55,\"local\":{\"path\":\"/tmp/p.jpg\",\"is_downloading_completed\":true}}}]},\"caption\":{\"text\":\"See https://safe.example/info and file:///etc/passwd\",\"entities\":[{\"offset\":34,\"length\":18,\"type\":{\"@type\":\"textEntityTypeUrl\"}}]}}}}"
+    let evs = parse_message_media_and_reply(json)
+    assert evs.len() == 2
+    match evs[1] {
+        RichTdEvent.MessageLinksParsed { message_id, links, preview, .. } => {
+            assert message_id == 703
+            assert links.len() == 1
+            assert links[0].url == "https://safe.example/info"
+            assert preview is .None
+        }
+        _ => assert false
+    }
+}
+
+test "parse_rich_td_event parses updateMessageIsPinned" {
+    let raw = "{\"@type\":\"updateMessageIsPinned\",\"chat_id\":42,\"message_id\":88,\"is_pinned\":false}"
+    assert parse_rich_td_event(raw) == RichTdEvent.MessagePinChanged { chat_id: 42, message_id: 88, is_pinned: false }
+}
+
+test "updateDeleteMessages ignores cache evictions and non-permanent deletes" {
+    let from_cache = "{\"@type\":\"updateDeleteMessages\",\"chat_id\":42,\"message_ids\":[10,20],\"is_permanent\":true,\"from_cache\":true}"
+    assert parse_rich_td_event(from_cache) is RichTdEvent.None
+
+    let non_perm = "{\"@type\":\"updateDeleteMessages\",\"chat_id\":42,\"message_ids\":[10,20],\"is_permanent\":false,\"from_cache\":false}"
+    assert parse_rich_td_event(non_perm) is RichTdEvent.None
+
+    let both_evict = "{\"@type\":\"updateDeleteMessages\",\"chat_id\":42,\"message_ids\":[10,20],\"is_permanent\":false,\"from_cache\":true}"
+    assert parse_rich_td_event(both_evict) is RichTdEvent.None
+
+    let missing_flags = "{\"@type\":\"updateDeleteMessages\",\"chat_id\":42,\"message_ids\":[10,20]}"
+    assert parse_rich_td_event(missing_flags) is RichTdEvent.None
+
+    let real_del = "{\"@type\":\"updateDeleteMessages\",\"chat_id\":42,\"message_ids\":[10,20],\"is_permanent\":true,\"from_cache\":false}"
+    match parse_rich_td_event(real_del) {
+        RichTdEvent.MessagesDeleted { chat_id, message_ids } => {
+            assert chat_id == 42
+            assert message_ids.len() == 2
+            assert message_ids[0] == 10
+            assert message_ids[1] == 20
+        }
+        _ => assert false
+    }
+}
+
+test "parse_message_media_and_reply handles updateMessageSendSucceeded and Failed" {
+    let succeeded = "{\"@type\":\"updateMessageSendSucceeded\",\"old_message_id\":100,\"message\":{\"id\":200,\"chat_id\":42,\"reply_to\":{\"@type\":\"messageReplyToMessage\",\"message_id\":50},\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"m\",\"width\":320,\"height\":240,\"photo\":{\"id\":77,\"local\":{\"path\":\"/tmp/sent.jpg\",\"is_downloading_completed\":true}}}]}}}}"
+    let evs = parse_message_media_and_reply(succeeded)
+    assert evs.len() == 1
+    match evs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, chat_id, media, reply_to_message_id } => {
+            assert message_id == 200
+            assert chat_id == 42
+            assert reply_to_message_id == 50
+            assert media.file_id == 77
+        }
+        _ => assert false
+    }
+
+    let failed = "{\"@type\":\"updateMessageSendFailed\",\"old_message_id\":101,\"message\":{\"id\":102,\"chat_id\":42,\"reply_to\":{\"@type\":\"messageReplyToMessage\",\"message_id\":51},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"fail\"}}}}"
+    let fevs = parse_message_media_and_reply(failed)
+    assert fevs.len() == 1
+    match fevs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, reply_to_message_id, .. } => {
+            assert message_id == 102
+            assert reply_to_message_id == 51
+        }
+        _ => assert false
+    }
+}
+
+test "parse_rich_td_event parses direct user responses for profile photo and bot flag" {
+    let direct_user = "{\"@type\":\"user\",\"id\":55,\"type\":{\"@type\":\"userTypeBot\"},\"profile_photo\":{\"small\":{\"id\":702,\"local\":{\"path\":\"/tmp/u55b.jpg\",\"is_downloading_completed\":true}}}}"
+    assert parse_rich_td_event(direct_user) == RichTdEvent.UserPhotoUpdated { user_id: 55, photo_file_id: 702, local_path: "/tmp/u55b.jpg" }
+
+    let bot_evs = parse_message_media_and_reply(direct_user)
+    assert bot_evs.len() == 1
+    assert bot_evs[0] == RichTdEvent.UserBotFlagUpdated { user_id: 55, is_bot: true }
+}

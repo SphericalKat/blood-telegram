@@ -1,0 +1,173 @@
+namespace blood_telegram
+
+priv fn solid_bytes(count: u64, fill: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        out.push(fill)
+    }
+    out
+}
+
+test "decoded image LRU cache promotes hits, evicts oldest, and handles overwrites" {
+    let cache = new_decoded_image_cache(20)
+
+    decoded_cache_put(mut cache, 1, CachedRgbaImage { w: 2, h: 1, pixels: solid_bytes(8, 1u8) })
+    decoded_cache_put(mut cache, 2, CachedRgbaImage { w: 2, h: 1, pixels: solid_bytes(8, 2u8) })
+    assert cache.entries.len() == 2
+    assert cache.total_bytes == 16
+
+    // Touch key 1 so key 2 becomes the least-recently-used entry.
+    match decoded_cache_get(mut cache, 1) {
+        .Some(img) => {
+            assert img.w == 2
+            assert img.pixels[0] == 1u8
+        }
+        .None => assert false
+    }
+
+    // Inserting key 3 (8 bytes) must evict key 2, keeping keys 1 and 3.
+    decoded_cache_put(mut cache, 3, CachedRgbaImage { w: 2, h: 1, pixels: solid_bytes(8, 3u8) })
+    assert cache.entries.len() == 2
+    assert cache.total_bytes == 16
+    assert decoded_cache_get(mut cache, 2) is .None
+    assert decoded_cache_get(mut cache, 1) is .Some(_)
+    assert decoded_cache_get(mut cache, 3) is .Some(_)
+
+    // Overwriting an existing key updates total bytes cleanly without double-counting.
+    decoded_cache_put(mut cache, 3, CachedRgbaImage { w: 1, h: 1, pixels: solid_bytes(4, 9u8) })
+    assert cache.entries.len() == 2
+    assert cache.total_bytes == 12
+
+    // Oversized entry or invalid file_id is ignored.
+    decoded_cache_put(mut cache, 4, CachedRgbaImage { w: 8, h: 1, pixels: solid_bytes(32, 4u8) })
+    decoded_cache_put(mut cache, 0, CachedRgbaImage { w: 1, h: 1, pixels: solid_bytes(4, 5u8) })
+    assert cache.entries.len() == 2
+    assert cache.total_bytes == 12
+}
+
+test "fit_within_bounds preserves aspect ratio and never upscales" {
+    assert fit_within_bounds(64, 64, 96, 96) == (64, 64)
+    assert fit_within_bounds(256, 256, 96, 96) == (96, 96)
+    assert fit_within_bounds(1120, 700, 560, 480) == (560, 350)
+    assert fit_within_bounds(400, 960, 560, 480) == (200, 480)
+    assert fit_within_bounds(0, 100, 96, 96) == (0, 100)
+}
+
+test "ui_cache encodes, decodes, snapshots, and restores cleanly" {
+    let original = UiCache {
+        dark_mode: false,
+        active_folder_id: 7,
+        selected_chat_id: .Some(-1001234567890),
+        info_drawer_open: true,
+    }
+    let encoded = encode_ui_cache(original)
+    assert decode_ui_cache(encoded) == original
+
+    let none_chat = UiCache {
+        dark_mode: true,
+        active_folder_id: -1,
+        selected_chat_id: .None,
+        info_drawer_open: false,
+    }
+    assert decode_ui_cache(encode_ui_cache(none_chat)) == none_chat
+
+    // Malformed JSON falls back to defaults.
+    assert decode_ui_cache("{broken") == UiCache {}
+
+    let s = new_app_state()
+    apply_ui_cache(mut s, original)
+    assert !s.dark_mode
+    assert s.rich.active_folder_id == 7
+    assert s.selected_chat_id == .Some(-1001234567890)
+    assert s.restored_chat_pending_open == .Some(-1001234567890)
+    assert s.rich.info_drawer_open
+    assert snapshot_ui_cache(s) == original
+}
+
+test "HistoryLocalLoaded preserves remote in-flight and exhaustion state" {
+    let s = new_app_state()
+    mark_history_requested_from(mut s, 77, oldest_message_id(s, 77), true)
+    assert is_history_loading(s, 77)
+    assert !is_history_exhausted(s, 77)
+
+    // Empty local cache must not mark history exhausted or clear remote in-flight.
+    apply_event(mut s, TdEvent.HistoryLocalLoaded { chat_id: 77, messages: [] })
+    assert is_history_loading(s, 77)
+    assert !is_history_exhausted(s, 77)
+
+    let cached_msgs: Vec<Message> = [
+        Message { id: 5, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "cached", date: 50 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLocalLoaded { chat_id: 77, messages: move cached_msgs })
+    assert has_cached_messages(s, 77)
+    assert is_history_loading(s, 77)
+    assert !is_history_exhausted(s, 77)
+}
+
+test "MessagePinChanged invalidates pin cache and viewMessages deduplicates monotonically" {
+    let s = new_app_state()
+    let _ = s.rich.pinned_requested.insert(42)
+    set_pinned_message(mut s.rich, 42, 100, "Old pin")
+
+    apply_rich_event(mut s, RichTdEvent.MessagePinChanged { chat_id: 42, message_id: 100, is_pinned: false })
+    assert !s.rich.pinned_requested.contains(42)
+    assert pinned_message_for(s.rich, 42) is .None
+
+    assert should_send_view_messages(mut s, 42, 10)
+    assert !should_send_view_messages(mut s, 42, 10)
+    assert !should_send_view_messages(mut s, 42, 5)
+    assert should_send_view_messages(mut s, 42, 12)
+}
+
+test "next_avatar_downloads throttles in-flight count without lifetime cap" {
+    let s = new_app_state()
+    for i in 1..21 {
+        let id_i64 = i.to_i64()
+        apply_event(mut s, TdEvent.ChatLoaded(Chat {
+            id: id_i64,
+            title: "C$id_i64",
+            last_message: "",
+            unread_count: 0,
+            order: id_i64,
+            photo_file_id: id_i64,
+            photo_local_path: "",
+        }))
+    }
+    let first_batch = next_avatar_downloads(mut s)
+    assert first_batch.len() == MAX_AVATAR_DOWNLOADS_IN_FLIGHT
+    assert next_avatar_downloads(mut s).is_empty()
+
+    // Completing two in-flight downloads frees two slots for the remaining chats.
+    apply_event(mut s, TdEvent.FileUpdated { file_id: first_batch[0], local_path: "/tmp/a.jpg", downloaded: true })
+    apply_event(mut s, TdEvent.FileUpdated { file_id: first_batch[1], local_path: "/tmp/b.jpg", downloaded: true })
+    let next_batch = next_avatar_downloads(mut s)
+    assert next_batch.len() == 2
+}
+
+test "messages_cache round-trips user photo ids and paths without suppressing getUser" {
+    assert MAX_AVATAR_GPU_SLOTS == 120
+    assert MAX_MEDIA_GPU_SLOTS == 120
+
+    let live = new_app_state()
+    apply_event(mut live, TdEvent.ChatLoaded(Chat {
+        id: 500, title: "Team", last_message: "hi", unread_count: 0, order: 100
+    }))
+    let msgs: Vec<Message> = [
+        Message { id: 1, chat_id: 500, sender_name: "Ada", is_outgoing: false, text: "hi", date: 100, sender_user_id: 77 },
+    ]
+    apply_event(mut live, TdEvent.HistoryLoaded { chat_id: 500, messages: move msgs })
+    apply_event(mut live, TdEvent.UserLoaded { id: 77, display_name: "Ada Lovelace" })
+    apply_rich_event(mut live, RichTdEvent.UserPhotoUpdated { user_id: 77, photo_file_id: 777, local_path: "/tmp/u77.jpg" })
+
+    let json = encode_messages_cache(snapshot_messages_cache(live))
+    let restored = new_app_state()
+    apply_messages_cache(mut restored, decode_messages_cache(json))
+    select_chat(mut restored, 500)
+
+    assert restored.user_photo_file_ids.lookup(77) == .Some(777)
+    assert restored.file_paths.lookup(777) == .Some("/tmp/u77.jpg")
+    assert !restored.users_fetched_from_td.contains(77)
+    let reqs = next_user_profile_requests(mut restored, 16)
+    assert reqs.len() == 1
+    assert reqs[0] == 77
+}

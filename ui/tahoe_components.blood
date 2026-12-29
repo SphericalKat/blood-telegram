@@ -11,7 +11,7 @@ priv const TAHOE_HEADER_H: f32 = 44.0
 priv const TAHOE_HEADER_RIGHT_W: f32 = 84.0
 priv const TAHOE_PINNED_H: f32 = 40.0
 priv const TAHOE_COMPOSER_H: f32 = 38.0
-priv const TAHOE_ROW_H: f32 = 70.0
+pub const TAHOE_ROW_H: f32 = 70.0
 priv const TAHOE_ROW_AVATAR: f32 = 48.0
 priv const TAHOE_HEADER_AVATAR: f32 = 32.0
 priv const TAHOE_MSG_AVATAR_COL_W: f32 = 34.0
@@ -28,8 +28,11 @@ pub struct TahoeChatRowMeta {
     is_muted: bool = false
     is_outgoing_last: bool = false
     is_read_last: bool = false
+    receipt: ReceiptKind = ReceiptKind.None
     sender_prefix: str = ""
     typing_label: str = ""
+    anim_tick: u64 = 0u64
+    reduced_motion: bool = false
 }
 
 /// Optional display metadata for a macOS Tahoe message bubble (`tahoe_message_bubble`).
@@ -38,8 +41,13 @@ pub struct TahoeBubbleMeta {
     is_last_in_group: bool = true
     show_avatar_column: bool = false
     sender_avatar_raw_id: u32 = 0u32
+    sender_badge: str = ""
+    is_edited: bool = false
     is_read: bool = false
+    show_receipt: bool = true
+    receipt: ReceiptKind = ReceiptKind.None
     time_label: str = ""
+    reply_to_msg_id: i64 = 0
     reply_sender: str = ""
     reply_snippet: str = ""
     quote_accent: ui.Color = ui.Color.from_rgb(0x3898ffu32, 1.0)
@@ -50,6 +58,10 @@ pub struct TahoeBubbleMeta {
     media_h: i64 = 0
     media_kind: str = ""
     media_file_name: str = ""
+    media_status: str = ""
+    links: Vec<MessageLink> = []
+    link_preview: Option<LinkPreviewData> = .None
+    link_preview_thumb_raw_id: u32 = 0u32
 }
 
 /// Far-left `82pt` floating Liquid Glass folder rail matching Telegram macOS Tahoe.
@@ -292,6 +304,14 @@ pub fn tahoe_bottom_nav_pill<Msg>(
     }
 }
 
+/// Live typing indicator state for `tahoe_floating_header`.
+@derive(Copy)
+pub struct TahoeHeaderTyping {
+    active: bool = false
+    anim_tick: u64 = 0u64
+    reduced_motion: bool = false
+}
+
 /// Floating top chat bar matching Telegram macOS Tahoe:
 /// - Left Liquid Glass pill (`44pt` tall, `w: .Fill`): `32pt` circular avatar + title + live subtitle.
 /// - Right separate Liquid Glass pill (`84pt × 44pt`): `magnifyingglass` and `ellipsis` buttons.
@@ -300,7 +320,7 @@ pub fn tahoe_floating_header<Msg>(
     chat_id: i64,
     title: str,
     subtitle: str,
-    is_typing: bool,
+    typing: TahoeHeaderTyping,
     avatar_raw_id: u32,
     t: DesignTokens,
     move on_search: Msg,
@@ -374,18 +394,25 @@ pub fn tahoe_floating_header<Msg>(
 
                     let trimmed_sub = subtitle.trim()
                     if !trimmed_sub.is_empty() {
-                        let shown_sub = if is_typing {
-                            format_typing_line(trimmed_sub)
+                        if typing.active {
+                            let sub_color = tahoe_typing_blue(t)
+                            let sub_st = v.style(ui.Style {
+                                color: .Some(sub_color)
+                                font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+                                text_trim: .Cap
+                            })
+                            v.row("hdr_typing_row", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, gap: 5.0, align: .Center }) { mut v =>
+                                typing_dots(mut v, "hdr_typing_dots", sub_color, typing.anim_tick, typing.reduced_motion)
+                                v.text_box("hdr_subtitle", strip_typing_dots_prefix(trimmed_sub), .Fill, .Fixed { pt: 14.0 }, sub_st)
+                            }
                         } else {
-                            trimmed_sub
+                            let sub_st = v.style(ui.Style {
+                                color: .Some(p.text_secondary)
+                                font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+                                text_trim: .Cap
+                            })
+                            v.text_box("hdr_subtitle", trimmed_sub, .Fill, .Fixed { pt: 14.0 }, sub_st)
                         }
-                        let sub_color = if is_typing { tahoe_typing_blue(t) } else { p.text_secondary }
-                        let sub_st = v.style(ui.Style {
-                            color: .Some(sub_color)
-                            font: ui.Font.sized(11.5, if is_typing { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
-                            text_trim: .Cap
-                        })
-                        v.text_box("hdr_subtitle", shown_sub, .Fill, .Fixed { pt: 14.0 }, sub_st)
                     }
                 }
             }
@@ -471,7 +498,15 @@ pub fn tahoe_pinned_banner<Msg>(
                 h: .Fixed { pt: 24.0 }
             })
 
-            v.col("pin_copy", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            let pin_copy_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(tahoe_hover_fill(t))
+                pressed_bg: .Some(tahoe_pressed_fill(t))
+                corners: ui.CornerShape.Rounded
+                radius: 8.0
+                pad: ui.Insets.xy(4.0, 2.0)
+            })
+            v.col("pin_copy", ui.Box { style: pin_copy_st, w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
                 v.on_click(move on_jump)
                 let heading_st = v.style(ui.Style {
                     color: .Some(p.text_primary)
@@ -494,6 +529,13 @@ pub fn tahoe_pinned_banner<Msg>(
     }
 }
 
+/// Flags for the floating macOS Tahoe composer (`tahoe_floating_composer`).
+@derive(Copy, Eq)
+pub struct TahoeComposerFlags {
+    has_attachment: bool = false
+    picker_open: bool = false
+}
+
 /// Floating bottom Liquid Glass composer matching Telegram macOS Tahoe:
 /// - Left `38pt` circular Attach button (`paperclip`)
 /// - Center `38pt` full-capsule input pill (`"Write a message..."` + right `face.smiling`)
@@ -501,6 +543,7 @@ pub fn tahoe_pinned_banner<Msg>(
 pub fn tahoe_floating_composer<Msg>(
     mut v: ui.View<Msg>,
     draft: str,
+    flags: TahoeComposerFlags,
     t: DesignTokens,
     on_change: |move str| -> Msg,
     move on_attach: Msg,
@@ -509,7 +552,7 @@ pub fn tahoe_floating_composer<Msg>(
     move on_mic: Msg,
 ) {
     let p = t.colors
-    let has_text = !draft.trim().is_empty()
+    let has_text = flags.has_attachment || !draft.trim().is_empty()
     let rim = tahoe_pill_rim()
     let glass_bg = tahoe_glass_pill_fill(t)
     let glass_border = tahoe_glass_border(t)
@@ -608,11 +651,14 @@ pub fn tahoe_floating_composer<Msg>(
                     on_change(move next)
                 }
 
-                tahoe_circle_icon_button(mut v, "emoji_btn", "face.smiling", "Emoji", 18.0, 28.0, tahoe_muted_icon(t), t, move on_emoji)
+                let emoji_ink = if flags.picker_open { tahoe_accent_blue(t) } else { tahoe_muted_icon(t) }
+                tahoe_circle_icon_button(mut v, "emoji_btn", "face.smiling", "Emoji", 18.0, 28.0, emoji_ink, t, move on_emoji)
             }
         }
 
         // Right circular Send / Mic button
+        let send_scale = v.spring("send_scale", if has_text { 1.0 } else { 0.90 }, motion.SWIFT)
+        let mic_scale = v.spring("mic_scale", if has_text { 0.90 } else { 1.0 }, motion.SWIFT)
         v.row("send_shadow", ui.Box {
             style: shadow_st
             w: .Fixed { pt: TAHOE_COMPOSER_H }
@@ -626,8 +672,10 @@ pub fn tahoe_floating_composer<Msg>(
                     hover_bg: .Some(p.accent_hover)
                     pressed_bg: .Some(p.accent_pressed)
                     corners: ui.CornerShape.Circle
-                    animate: true
-                    transition: ui.Transition.Curve(motion.POP.enter)
+                    scale: send_scale
+                    fade_enter: true
+                    fade_exit: true
+                    transition: ui.Transition.Curve(motion.SWIFT.enter)
                 })
                 v.row("send_btn", ui.Box {
                     style: send_st
@@ -636,6 +684,7 @@ pub fn tahoe_floating_composer<Msg>(
                     justify: .Center
                     align: .Center
                 }) { mut v =>
+                    v.shared("composer_primary_btn")
                     v.on_click(move on_send)
                     v.describe_click_label("Send message")
                     let ico_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)) })
@@ -647,13 +696,29 @@ pub fn tahoe_floating_composer<Msg>(
                     }, ico_st)
                 }
             } else {
+                let mic_st = v.style(ui.Style {
+                    bg: .Some(glass_bg)
+                    hover_bg: .Some(tahoe_hover_fill(t))
+                    pressed_bg: .Some(tahoe_pressed_fill(t))
+                    border_w: 0.5
+                    border: .Some(glass_border)
+                    corners: ui.CornerShape.Circle
+                    glass: ui.Glass.Pill
+                    glass_rim: .Some(rim)
+                    clip_children: true
+                    scale: mic_scale
+                    fade_enter: true
+                    fade_exit: true
+                    transition: ui.Transition.Curve(motion.SWIFT.enter)
+                })
                 v.row("mic_btn", ui.Box {
-                    style: circle_glass_st
+                    style: mic_st
                     w: .Fixed { pt: TAHOE_COMPOSER_H }
                     h: .Fixed { pt: TAHOE_COMPOSER_H }
                     justify: .Center
                     align: .Center
                 }) { mut v =>
+                    v.shared("composer_primary_btn")
                     v.on_click(move on_mic)
                     v.describe_click_label("Voice message")
                     let ico_st = v.style(ui.Style { color: .Some(tahoe_primary_icon(t)) })
@@ -698,8 +763,6 @@ pub fn tahoe_chat_row<Msg>(
         corners: ui.CornerShape.Squircle
         radius: 12.0
         pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 }
-        animate: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
     })
 
     v.row("tahoe_chat_${chat.id}", ui.Box {
@@ -734,13 +797,9 @@ pub fn tahoe_chat_row<Msg>(
                     }
                 }
 
-                if meta.is_outgoing_last {
-                    let receipt = read_receipt_label(meta.is_read_last)
-                    let chk_st = v.style(ui.Style {
-                        color: .Some(check_color)
-                        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
-                    })
-                    v.text("checks", receipt, chk_st)
+                let receipt_kind = resolve_receipt(meta.is_outgoing_last, meta.receipt, meta.is_read_last)
+                if !(receipt_kind is .None) {
+                    draw_receipt_icon(mut v, "checks", receipt_kind, check_color, 11.0, t)
                 }
 
                 let ts = if !meta.time_label.trim().is_empty() {
@@ -768,14 +827,16 @@ pub fn tahoe_chat_row<Msg>(
                 v.col("preview_col", ui.Box { w: .Fill, h: .Hug, gap: 1.5 }) { mut v =>
                     let has_typing = !meta.typing_label.trim().is_empty()
                     if has_typing {
-                        let typing_line = format_typing_line(meta.typing_label)
                         let typing_c = if selected { p.selected_text } else { tahoe_typing_blue(t) }
                         let typing_st = v.style(ui.Style {
                             color: .Some(typing_c)
                             font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
                             text_trim: .Cap
                         })
-                        v.text_box("typing", typing_line, .Fill, .Fixed { pt: 17.0 }, typing_st)
+                        v.row("typing_row", ui.Box { w: .Fill, h: .Fixed { pt: 17.0 }, gap: 5.0, align: .Center }) { mut v =>
+                            typing_dots(mut v, "typing_dots", typing_c, meta.anim_tick, meta.reduced_motion)
+                            v.text_box("typing", strip_typing_dots_prefix(meta.typing_label), .Fill, .Fixed { pt: 17.0 }, typing_st)
+                        }
                     } else {
                         let sender = meta.sender_prefix.trim()
                         if !sender.is_empty() {
@@ -813,8 +874,6 @@ pub fn tahoe_chat_row<Msg>(
                         bg: .Some(badge_bg)
                         corners: ui.CornerShape.Capsule
                         pad: ui.Insets.xy(7.0, 2.0)
-                        animate: true
-                        transition: ui.Transition.Curve(motion.POP.enter)
                     })
                     v.row("unread_badge", ui.Box {
                         style: badge_st
@@ -864,18 +923,24 @@ pub fn tahoe_message_bubble<Msg>(
     meta: TahoeBubbleMeta,
     t: DesignTokens,
     move on_click: Msg,
+    move on_jump_reply: Option<Msg>,
+    on_open_url: |str| -> Msg,
 ) {
     let p = t.colors
     let top_pad: f32 = if meta.grouped_with_prev { 3.0 } else { 10.0 }
     let justify: ui.Justify = if msg.is_outgoing { .End } else { .Start }
-    let show_sender_header = !msg.is_outgoing && !meta.grouped_with_prev && !msg.sender_name.trim().is_empty()
+    let has_sender_badge = !meta.sender_badge.trim().is_empty()
+    let show_sender_header = !msg.is_outgoing && !meta.grouped_with_prev && (!msg.sender_name.trim().is_empty() || has_sender_badge)
     let has_reply = !meta.reply_snippet.trim().is_empty()
+    let is_sticker = meta.has_media && is_sticker_media(meta.media_kind)
+    let has_links = !meta.links.is_empty() || meta.link_preview is .Some(_) || text_may_contain_url(msg.text)
     let has_newlines = msg.text.contains("\n") || msg.text.contains("\r")
     let use_inline_pill = !msg.text.is_empty()
         && msg.text.len() <= TAHOE_SHORT_INLINE_MAX
         && !has_newlines
         && !has_reply
         && !meta.has_media
+        && !has_links
         && !show_sender_header
 
     let bubble_bg = if msg.is_outgoing { p.bubble_out_bg } else { p.bubble_in_bg }
@@ -904,18 +969,19 @@ pub fn tahoe_message_bubble<Msg>(
         }
     }
 
-    let ts = if !meta.time_label.trim().is_empty() {
+    let raw_ts = if !meta.time_label.trim().is_empty() {
         meta.time_label.trim()
     } else {
         tahoe_format_time(msg.date)
     }
+    let ts = if meta.is_edited {
+        if !raw_ts.is_empty() { "edited $raw_ts" } else { "edited" }
+    } else {
+        raw_ts
+    }
 
     let row_st = v.style(ui.Style {
         pad: ui.Insets { left: 14.0, top: top_pad, right: 14.0, bottom: 0.0 }
-        animate: true
-        fade_enter: true
-        enter_dy: 6.0
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
     })
 
     v.row("tahoe_msg_${msg.id}", ui.Box {
@@ -941,7 +1007,42 @@ pub fn tahoe_message_bubble<Msg>(
             }
         }
 
-        if use_inline_pill {
+        if is_sticker {
+            let sticker_align: ui.Align = if msg.is_outgoing { .End } else { .Start }
+            v.col("sticker_col", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: 4.0
+                align: sticker_align
+            }) { mut v =>
+                if show_sender_header {
+                    let av_seed = if msg.sender_user_id != 0 { msg.sender_user_id } else { msg.id }
+                    let sender_color = avatar_color(av_seed, t.dark)
+                    sticker_sender_pill(mut v, "sticker_sender", msg.sender_name, sender_color, meta.sender_badge, t)
+                }
+
+                if has_reply {
+                    sticker_reply_pill(mut v, "sticker_reply", meta.reply_sender, meta.reply_snippet, meta.quote_accent, t, move on_jump_reply)
+                }
+
+                sticker_media_box(
+                    mut v,
+                    "sticker",
+                    StickerBoxSpec {
+                        img_raw_id: meta.media_raw_id
+                        w_px: meta.media_w
+                        h_px: meta.media_h
+                        fallback_text: msg.text.clone()
+                        ts
+                        is_outgoing: meta.show_receipt && msg.is_outgoing
+                        is_read: meta.is_read
+                        receipt: meta.receipt
+                    },
+                    t,
+                    move on_click,
+                )
+            }
+        } else if use_inline_pill {
             let pill_st = v.style(ui.Style {
                 bg: .Some(bubble_bg)
                 border_w
@@ -964,7 +1065,8 @@ pub fn tahoe_message_bubble<Msg>(
                     font: ui.Font.sized(13.5, ui.FACE_REGULAR)
                 })
                 v.text("body", msg.text, body_st)
-                tahoe_bubble_meta_stamp(mut v, ts, msg.is_outgoing, meta.is_read, meta_color)
+                let receipt_kind = resolve_receipt(meta.show_receipt && msg.is_outgoing, meta.receipt, meta.is_read)
+                tahoe_bubble_meta_stamp(mut v, ts, receipt_kind, meta_color, t)
             }
         } else {
             let bubble_st = v.style(ui.Style {
@@ -991,7 +1093,22 @@ pub fn tahoe_message_bubble<Msg>(
                         font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
                         text_trim: .Cap
                     })
-                    v.text("sender", msg.sender_name, sender_st)
+                    if has_sender_badge {
+                        v.row("sender_row", ui.Box {
+                            w: .Fill
+                            h: .Hug
+                            gap: 8.0
+                            justify: .SpaceBetween
+                            align: .Center
+                        }) { mut v =>
+                            if !msg.sender_name.trim().is_empty() {
+                                v.text("sender", msg.sender_name, sender_st)
+                            }
+                            sender_badge_pill(mut v, "sender_badge", meta.sender_badge, t)
+                        }
+                    } else {
+                        v.text("sender", msg.sender_name, sender_st)
+                    }
                 }
 
                 if has_reply {
@@ -1004,6 +1121,7 @@ pub fn tahoe_message_bubble<Msg>(
                         meta.quote_bg,
                         text_color,
                         meta_color,
+                        move on_jump_reply,
                     )
                 }
 
@@ -1016,6 +1134,7 @@ pub fn tahoe_message_bubble<Msg>(
                         meta.media_h,
                         meta.media_kind,
                         meta.media_file_name,
+                        meta.media_status,
                         t,
                     )
                 }
@@ -1027,21 +1146,45 @@ pub fn tahoe_message_bubble<Msg>(
                         face: ui.FACE_REGULAR
                         line_height: 18.5
                     }
-                    let body_st = v.style(ui.Style {
-                        color: .Some(text_color)
-                        font: body_font
-                    })
-                    v.text("body", msg.text, body_st)
+                    inline_linked_message_text(
+                        mut v,
+                        "body",
+                        msg.text,
+                        meta.links,
+                        body_font,
+                        text_color,
+                        msg.is_outgoing,
+                        452.0,
+                        t,
+                        on_open_url,
+                    )
                 }
 
-                if !ts.is_empty() || msg.is_outgoing {
+                match meta.link_preview {
+                    .Some(lp) => {
+                        let lp_url = lp.url.clone()
+                        link_preview_card(
+                            mut v,
+                            "link_preview",
+                            lp,
+                            meta.link_preview_thumb_raw_id,
+                            msg.is_outgoing,
+                            t,
+                            on_open_url(lp_url),
+                        )
+                    }
+                    .None => {}
+                }
+
+                let receipt_kind = resolve_receipt(meta.show_receipt && msg.is_outgoing, meta.receipt, meta.is_read)
+                if !ts.is_empty() || !(receipt_kind is .None) {
                     v.row("time_row", ui.Box {
                         w: .Fill
                         h: .Hug
                         justify: .End
                         align: .Center
                     }) { mut v =>
-                        tahoe_bubble_meta_stamp(mut v, ts, msg.is_outgoing, meta.is_read, meta_color)
+                        tahoe_bubble_meta_stamp(mut v, ts, receipt_kind, meta_color, t)
                     }
                 }
             }
@@ -1124,6 +1267,8 @@ priv fn tahoe_folder_button<Msg>(
                         corners: ui.CornerShape.Capsule
                         pad: ui.Insets.xy(5.5, 1.5)
                         animate: true
+                        fade_enter: true
+                        fade_exit: true
                         transition: ui.Transition.Curve(motion.POP.enter)
                     })
                     v.row("unread_badge", ui.Box {
@@ -1170,42 +1315,120 @@ priv fn tahoe_nav_tab<Msg>(
     t: DesignTokens,
     move on_select: Msg,
 ) {
-    let bg = if active {
-        if t.dark {
-            ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
-        } else {
-            ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
-        }
+    let pill_bg = if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
     } else {
-        ui.Color.clear()
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
     }
     let ink = if active { tahoe_accent_blue(t) } else { tahoe_primary_icon(t) }
     let w_pt: f32 = if active { 54.0 } else { 46.0 }
     let tab_st = v.style(ui.Style {
-        bg: .Some(bg)
-        hover_bg: .Some(if active { bg } else { tahoe_hover_fill(t) })
-        pressed_bg: .Some(tahoe_pressed_fill(t))
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(if active { ui.Color.clear() } else { tahoe_hover_fill(t) })
+        pressed_bg: .Some(if active { ui.Color.clear() } else { tahoe_pressed_fill(t) })
         corners: ui.CornerShape.Capsule
         animate: true
         transition: ui.Transition.Curve(motion.SWIFT.enter)
     })
+    let active_pill_st = v.style(ui.Style {
+        bg: .Some(pill_bg)
+        corners: ui.CornerShape.Capsule
+        transition: ui.Transition.Curve(motion.SWIFT.enter)
+    })
 
-    v.row("nav_tab_${tab_id}", ui.Box {
+    v.stack("nav_tab_${tab_id}", ui.Box {
         style: tab_st
         w: .Fixed { pt: w_pt }
         h: .Fixed { pt: 36.0 }
-        justify: .Center
-        align: .Center
     }) { mut v =>
         v.on_click(move on_select)
         v.describe_click_label(a11y_label)
-        let ico_st = v.style(ui.Style { color: .Some(ink) })
-        v.icon_styled("ico", symbol, ui.Size { w: 20.0, h: 19.0 }, ui.IconSpec {
-            kind: ui.IconKind.Symbol
-            weight: 1u8
-            pt_size: 17.5
-            tint: ui.IconTint.StyleInk
-        }, ico_st)
+        if active {
+            v.rect("active_pill", ui.Box { style: active_pill_st, w: .Fill, h: .Fill })
+            v.shared("nav_active_pill")
+            v.decorative()
+        }
+        v.row("icon_wrap", ui.Box {
+            w: .Fill
+            h: .Fill
+            justify: .Center
+            align: .Center
+        }) { mut v =>
+            let ico_st = v.style(ui.Style { color: .Some(ink) })
+            v.icon_styled("ico", symbol, ui.Size { w: 20.0, h: 19.0 }, ui.IconSpec {
+                kind: ui.IconKind.Symbol
+                weight: 1u8
+                pt_size: 17.5
+                tint: ui.IconTint.StyleInk
+            }, ico_st)
+        }
+    }
+}
+
+/// Floating `36pt` circular scroll-to-bottom button shown when scrolled away from the latest message.
+pub fn scroll_to_bottom_fab<Msg>(
+    mut v: ui.View<Msg>,
+    t: DesignTokens,
+    move on_click: Msg,
+) {
+    let p = t.colors
+    let shadow_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        corners: ui.CornerShape.Circle
+        shadow_blur: 10.0
+        shadow_dy: 3.0
+        shadow_alpha: if t.dark { 0.36 } else { 0.16 }
+        fade_enter: true
+        fade_exit: true
+        enter_dy: 8.0
+        transition: ui.Transition.Curve(motion.SNAP.enter)
+    })
+    let fab_bg = if t.platform is .MacOs { tahoe_glass_pill_fill(t) } else { p.surface_elevated }
+    let fab_border = if t.platform is .MacOs { tahoe_glass_border(t) } else { p.border_strong }
+    let fab_st = v.style(ui.Style {
+        bg: .Some(fab_bg)
+        hover_bg: .Some(if t.platform is .MacOs { tahoe_hover_fill(t) } else { p.surface_hover })
+        pressed_bg: .Some(if t.platform is .MacOs { tahoe_pressed_fill(t) } else { p.surface_pressed })
+        pressed_opacity: .Some(0.72)
+        border_w: 0.5
+        border: .Some(fab_border)
+        corners: ui.CornerShape.Circle
+        glass: if t.platform is .MacOs { ui.Glass.Pill } else { ui.Glass.Flat }
+        glass_rim: if t.platform is .MacOs { .Some(tahoe_pill_rim()) } else { .None }
+        clip_children: true
+        transition: ui.Transition.Curve(motion.SNAP.enter)
+    })
+    v.row("scroll_bottom_shadow", ui.Box {
+        style: shadow_st
+        w: .Fixed { pt: 36.0 }
+        h: .Fixed { pt: 36.0 }
+        align: .Center
+    }) { mut v =>
+        v.row("scroll_bottom_fab", ui.Box {
+            style: fab_st
+            w: .Fixed { pt: 36.0 }
+            h: .Fixed { pt: 36.0 }
+            justify: .Center
+            align: .Center
+        }) { mut v =>
+            v.on_click(move on_click)
+            v.describe_click_label("Scroll to bottom")
+            let ink = if t.platform is .MacOs { tahoe_primary_icon(t) } else { p.text_primary }
+            let ico_st = v.style(ui.Style {
+                color: .Some(ink)
+                font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center)
+            })
+            if t.platform is .MacOs {
+                v.icon_styled("ico", "arrow.down", ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {
+                    kind: ui.IconKind.Symbol
+                    weight: 1u8
+                    pt_size: 15.0
+                    tint: ui.IconTint.StyleInk
+                }, ico_st)
+            } else {
+                v.text("ico_txt", "↓", ico_st)
+            }
+        }
     }
 }
 
@@ -1256,9 +1479,23 @@ priv fn tahoe_colored_reply_quote<Msg>(
     bg: ui.Color,
     fallback_text: ui.Color,
     meta_color: ui.Color,
+    move on_jump: Option<Msg>,
 ) {
+    let is_clickable = on_jump is .Some(_)
+    let hover_bg: Option<ui.Color> = if is_clickable {
+        .Some(accent.with_alpha(if bg.a > 0.2 { 0.30 } else { 0.22 }))
+    } else {
+        .None
+    }
+    let pressed_bg: Option<ui.Color> = if is_clickable {
+        .Some(accent.with_alpha(if bg.a > 0.2 { 0.38 } else { 0.30 }))
+    } else {
+        .None
+    }
     let box_st = v.style(ui.Style {
         bg: .Some(bg)
+        hover_bg
+        pressed_bg
         corners: ui.CornerShape.Rounded
         radius: 6.0
         pad: ui.Insets { left: 6.0, top: 4.0, right: 8.0, bottom: 4.0 }
@@ -1271,6 +1508,10 @@ priv fn tahoe_colored_reply_quote<Msg>(
         gap: 6.0
         align: .Center
     }) { mut v =>
+        match move on_jump {
+            .Some(jump_msg) => v.on_click(move jump_msg)
+            .None => {}
+        }
         let bar_st = v.style(ui.Style {
             bg: .Some(accent)
             corners: ui.CornerShape.Capsule
@@ -1303,11 +1544,11 @@ priv fn tahoe_colored_reply_quote<Msg>(
 priv fn tahoe_bubble_meta_stamp<Msg>(
     mut v: ui.View<Msg>,
     ts: str,
-    is_outgoing: bool,
-    is_read: bool,
+    receipt_kind: ReceiptKind,
     meta_color: ui.Color,
+    t: DesignTokens,
 ) {
-    if ts.is_empty() && !is_outgoing {
+    if ts.is_empty() && (receipt_kind is .None) {
         return
     }
     v.row("stamp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
@@ -1324,13 +1565,8 @@ priv fn tahoe_bubble_meta_stamp<Msg>(
             })
             v.text("time", ts, ts_st)
         }
-        if is_outgoing {
-            let receipt = read_receipt_label(is_read)
-            let chk_st = v.style(ui.Style {
-                color: .Some(meta_color)
-                font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
-            })
-            v.text("receipt", receipt, chk_st)
+        if !(receipt_kind is .None) {
+            draw_receipt_icon(mut v, "receipt", receipt_kind, meta_color, 10.5, t)
         }
     }
 }
@@ -1428,18 +1664,6 @@ priv fn tahoe_muted_badge_bg(t: DesignTokens) -> ui.Color {
         ui.Color.srgb(110u8, 118u8, 128u8, 0.90)
     } else {
         ui.Color.srgb(164u8, 170u8, 178u8, 0.95)
-    }
-}
-
-priv fn format_typing_line(raw: str) -> str {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
-        return ""
-    }
-    if trimmed.starts_with("•••") {
-        trimmed
-    } else {
-        "••• $trimmed"
     }
 }
 

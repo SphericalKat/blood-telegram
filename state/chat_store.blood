@@ -64,9 +64,13 @@ pub enum ContextMenuState {
     MessageMenu {
         chat_id: i64
         message_id: i64
+        anchor_x: f32
+        anchor_y: f32
     }
     ChatMenu {
         chat_id: i64
+        anchor_x: f32
+        anchor_y: f32
     }
 }
 
@@ -88,10 +92,13 @@ pub struct RichChatStore {
     composer_mode: ComposerMode = ComposerMode.Normal
     reactions_by_msg: Map<i64, Vec<ReactionBadge>> = Map.new()
     reply_target_by_msg: Map<i64, i64> = Map.new()
+    links_by_msg: Map<i64, Vec<MessageLink>> = Map.new()
+    link_preview_by_msg: Map<i64, LinkPreviewData> = Map.new()
     media_by_msg: Map<i64, InlineMedia> = Map.new()
     media_file_paths: Map<i64, str> = Map.new()
     media_downloads_requested: Set<i64> = Set.new()
     media_images: Map<i64, u32> = Map.new()
+    media_image_order: Vec<i64> = []
     failed_media_files: Set<i64> = Set.new()
     chat_search_open: bool = false
     chat_search_query: str = ""
@@ -99,6 +106,12 @@ pub struct RichChatStore {
     info_drawer_open: bool = false
     hovered_or_active_msg_id: i64 = 0
     context_menu: ContextMenuState = ContextMenuState.None
+    admin_titles: Map<str, str> = Map.new()
+    admin_titles_requested: Set<i64> = Set.new()
+    bot_user_ids: Set<i64> = Set.new()
+    supergroup_member_counts: Map<i64, i64> = Map.new()
+    basic_group_member_counts: Map<i64, i64> = Map.new()
+    chat_online_counts: Map<i64, i64> = Map.new()
 }
 
 pub fn new_rich_store() -> RichChatStore {
@@ -235,19 +248,30 @@ pub fn pinned_message_for(store: RichChatStore, chat_id: i64) -> Option<PinnedMe
     store.pinned_by_chat.lookup(chat_id)
 }
 
-pub fn open_message_menu(mut store: RichChatStore, chat_id: i64, message_id: i64) {
+pub fn open_message_menu(
+    mut store: RichChatStore,
+    chat_id: i64,
+    message_id: i64,
+    anchor_x: f32,
+    anchor_y: f32,
+) {
     if (chat_id == 0 || message_id <= 0) {
         store.context_menu = ContextMenuState.None
     } else {
-        store.context_menu = ContextMenuState.MessageMenu { chat_id, message_id }
+        store.context_menu = ContextMenuState.MessageMenu {
+            chat_id,
+            message_id,
+            anchor_x,
+            anchor_y,
+        }
     }
 }
 
-pub fn open_chat_menu(mut store: RichChatStore, chat_id: i64) {
+pub fn open_chat_menu(mut store: RichChatStore, chat_id: i64, anchor_x: f32, anchor_y: f32) {
     if (chat_id == 0) {
         store.context_menu = ContextMenuState.None
     } else {
-        store.context_menu = ContextMenuState.ChatMenu { chat_id }
+        store.context_menu = ContextMenuState.ChatMenu { chat_id, anchor_x, anchor_y }
     }
 }
 
@@ -272,26 +296,34 @@ pub fn folder_tabs(store: RichChatStore) -> Vec<FolderTab> {
 
 /// Filters chats for the active folder (or archive view) and places pinned chats first while preserving order.
 pub fn filter_chats_by_folder(chats: Vec<Chat>, store: RichChatStore) -> Vec<Chat> {
-    let pinned: Vec<Chat> = []
-    let unpinned: Vec<Chat> = []
+    let out: Vec<Chat> = []
     for i in 0..chats.len() {
+        let c = chats[i]
         if (store.viewing_archive) {
-            if (!chats[i].is_archived) {
+            if (!c.is_archived) {
                 continue
             }
-        } else if (!chat_matches_folder(chats[i], store, store.active_folder_id)) {
+        } else if (!chat_matches_folder(c, store, store.active_folder_id)) {
             continue
         }
-        if (chats[i].is_pinned || store.pinned_chats.contains(chats[i].id)) {
-            pinned.push(chats[i].clone())
-        } else {
-            unpinned.push(chats[i].clone())
+        if (c.is_pinned || store.pinned_chats.contains(c.id)) {
+            out.push(c.clone())
         }
     }
-    for i in 0..unpinned.len() {
-        pinned.push(unpinned[i].clone())
+    for i in 0..chats.len() {
+        let c = chats[i]
+        if (store.viewing_archive) {
+            if (!c.is_archived) {
+                continue
+            }
+        } else if (!chat_matches_folder(c, store, store.active_folder_id)) {
+            continue
+        }
+        if (!(c.is_pinned || store.pinned_chats.contains(c.id))) {
+            out.push(c.clone())
+        }
     }
-    pinned
+    out
 }
 
 pub fn set_chat_muted(mut store: RichChatStore, chat_id: i64, muted: bool) {
@@ -348,6 +380,89 @@ pub fn is_outgoing_message_read(store: RichChatStore, chat_id: i64, msg_id: i64)
     }
 }
 
+pub fn is_chat_read_outbox_reached(store: RichChatStore, chat: Chat, msg_id: i64) -> bool {
+    msg_id > 0 && (chat.last_read_outbox_id >= msg_id || is_outgoing_message_read(store, chat.id, msg_id))
+}
+
+/// Migrates per-message rich metadata from a temporary TDLib local ID to its final message ID.
+pub fn migrate_message_rich_data(mut store: RichChatStore, chat_id: i64, old_msg_id: i64, new_msg_id: i64) {
+    if (old_msg_id == 0 || new_msg_id == 0 || old_msg_id == new_msg_id) {
+        return
+    }
+    if (store.reactions_by_msg.remove(old_msg_id) is .Some(rx)) {
+        if (!store.reactions_by_msg.contains(new_msg_id)) {
+            store.reactions_by_msg.insert(new_msg_id, move rx)
+        }
+    }
+    if (store.reply_target_by_msg.remove(old_msg_id) is .Some(rt)) {
+        if (!store.reply_target_by_msg.contains(new_msg_id)) {
+            store.reply_target_by_msg.insert(new_msg_id, rt)
+        }
+    }
+    let reply_keys = store.reply_target_by_msg.keys_view().to_vec()
+    for i in 0..reply_keys.len() {
+        let mid = reply_keys[i]
+        if (store.reply_target_by_msg.lookup(mid) == .Some(old_msg_id)) {
+            store.reply_target_by_msg.insert(mid, new_msg_id)
+        }
+    }
+    if (store.links_by_msg.remove(old_msg_id) is .Some(links)) {
+        if (!store.links_by_msg.contains(new_msg_id)) {
+            store.links_by_msg.insert(new_msg_id, move links)
+        }
+    }
+    if (store.link_preview_by_msg.remove(old_msg_id) is .Some(lp)) {
+        if (!store.link_preview_by_msg.contains(new_msg_id)) {
+            store.link_preview_by_msg.insert(new_msg_id, move lp)
+        }
+    }
+    if (store.media_by_msg.remove(old_msg_id) is .Some(media)) {
+        if (!store.media_by_msg.contains(new_msg_id)) {
+            store.media_by_msg.insert(new_msg_id, move media)
+        }
+    }
+    if (chat_id != 0) {
+        if (store.pinned_by_chat.lookup(chat_id) is .Some(pin)) {
+            if (pin.message_id == old_msg_id) {
+                store.pinned_by_chat.insert(chat_id, PinnedMessageInfo {
+                    message_id: new_msg_id,
+                    text: pin.text,
+                })
+            }
+        }
+    }
+    if (store.hovered_or_active_msg_id == old_msg_id) {
+        store.hovered_or_active_msg_id = new_msg_id
+    }
+    let next_composer: Option<ComposerMode> = match store.composer_mode {
+        ComposerMode.Replying { message_id, sender, snippet } => {
+            if (message_id == old_msg_id) {
+                .Some(ComposerMode.Replying {
+                    message_id: new_msg_id,
+                    sender: sender.clone(),
+                    snippet: snippet.clone(),
+                })
+            } else {
+                .None
+            }
+        }
+        ComposerMode.Editing { message_id, original_text } => {
+            if (message_id == old_msg_id) {
+                .Some(ComposerMode.Editing {
+                    message_id: new_msg_id,
+                    original_text: original_text.clone(),
+                })
+            } else {
+                .None
+            }
+        }
+        ComposerMode.Normal => .None
+    }
+    if (next_composer is .Some(mode)) {
+        store.composer_mode = move mode
+    }
+}
+
 pub fn set_typing(mut store: RichChatStore, chat_id: i64, label: str) {
     if (chat_id == 0) {
         return
@@ -376,7 +491,7 @@ pub fn set_user_status(mut store: RichChatStore, user_id: i64, status: str) {
     }
 }
 
-/// Priority: typing indicator -> user online status -> "Saved Messages" -> loading/count.
+/// Priority: typing indicator -> user online status -> group/channel counts -> "Saved Messages" -> loading/count.
 pub fn chat_subtitle(store: RichChatStore, chat: Chat, msg_count: u64, loading_history: bool) -> str {
     match store.typing_by_chat.lookup(chat.id) {
         .Some(label) => {
@@ -394,6 +509,10 @@ pub fn chat_subtitle(store: RichChatStore, chat: Chat, msg_count: u64, loading_h
         }
         .None => {}
     }
+    let group_sub = format_group_subtitle(chat, store)
+    if (!group_sub.is_empty()) {
+        return group_sub
+    }
     if (chat.title == "Saved Messages") {
         return "Saved Messages"
     }
@@ -407,6 +526,106 @@ pub fn chat_subtitle(store: RichChatStore, chat: Chat, msg_count: u64, loading_h
         return "1 message"
     }
     "$msg_count messages"
+}
+
+pub fn set_chat_admin_titles(mut store: RichChatStore, chat_id: i64, titles: Vec<UserAdminTitle>) {
+    if (chat_id == 0) {
+        return
+    }
+    for i in 0..titles.len() {
+        let uid = titles[i].user_id
+        let title = titles[i].title.trim()
+        if (uid != 0 && !title.is_empty()) {
+            store.admin_titles.insert("${chat_id}:${uid}", title)
+        }
+    }
+}
+
+pub fn set_user_is_bot(mut store: RichChatStore, user_id: i64, is_bot: bool) {
+    if (user_id == 0) {
+        return
+    }
+    if (is_bot) {
+        let _ = store.bot_user_ids.insert(user_id)
+    } else {
+        let _ = store.bot_user_ids.remove(user_id)
+    }
+}
+
+pub fn set_group_member_count(mut store: RichChatStore, is_supergroup: bool, group_id: i64, member_count: i64) {
+    if (group_id <= 0 || member_count <= 0) {
+        return
+    }
+    if (is_supergroup) {
+        store.supergroup_member_counts.insert(group_id, member_count)
+    } else {
+        store.basic_group_member_counts.insert(group_id, member_count)
+    }
+}
+
+pub fn set_chat_online_count(mut store: RichChatStore, chat_id: i64, online_count: i64) {
+    if (chat_id == 0) {
+        return
+    }
+    if (online_count > 0) {
+        store.chat_online_counts.insert(chat_id, online_count)
+    } else {
+        let _ = store.chat_online_counts.remove(chat_id)
+    }
+}
+
+pub fn format_group_subtitle(chat: Chat, store: RichChatStore) -> str {
+    if (chat.chat_kind is ChatKind.Private || chat.group_id <= 0) {
+        return ""
+    }
+    let count: i64 = match chat.chat_kind {
+        ChatKind.BasicGroup => store.basic_group_member_counts.lookup(chat.group_id) ?? 0
+        ChatKind.Supergroup => store.supergroup_member_counts.lookup(chat.group_id) ?? 0
+        ChatKind.Channel => store.supergroup_member_counts.lookup(chat.group_id) ?? 0
+        ChatKind.Private => 0
+    }
+    if (count <= 0) {
+        return ""
+    }
+    if (chat.chat_kind is ChatKind.Channel) {
+        return if (count == 1) { "1 subscriber" } else { "$count subscribers" }
+    }
+    let base = if (count == 1) { "1 member" } else { "$count members" }
+    let online: i64 = store.chat_online_counts.lookup(chat.id) ?? 0
+    if (online > 0) {
+        "$base, $online online"
+    } else {
+        base
+    }
+}
+
+pub fn resolve_sender_badge(store: RichChatStore, chat: Chat, msg: Message) -> str {
+    if (msg.is_outgoing) {
+        return ""
+    }
+    let msg_tag = msg.sender_tag.trim()
+    if (!msg_tag.is_empty()) {
+        return msg_tag
+    }
+    if (msg.sender_user_id != 0) {
+        match store.admin_titles.lookup("${chat.id}:${msg.sender_user_id}") {
+            .Some(title) => {
+                let trimmed = title.trim()
+                if (!trimmed.is_empty()) {
+                    return trimmed
+                }
+            }
+            .None => {}
+        }
+    }
+    let sig = msg.author_signature.trim()
+    if (!sig.is_empty()) {
+        return sig
+    }
+    if (msg.sender_user_id != 0 && store.bot_user_ids.contains(msg.sender_user_id)) {
+        return "bot"
+    }
+    ""
 }
 
 pub fn start_reply(mut store: RichChatStore, msg_id: i64, sender: str, snippet: str) {
@@ -463,29 +682,128 @@ pub fn set_message_reply_target(mut store: RichChatStore, msg_id: i64, reply_to_
     }
 }
 
-pub fn find_reply_preview(store: RichChatStore, msgs: Vec<Message>, msg_id: i64) -> Option<str> {
-    let target_id = match store.reply_target_by_msg.lookup(msg_id) {
-        .Some(id) => id
-        .None => return .None
-    }
-    if (target_id <= 0) {
-        return .None
+pub fn build_message_index_if_replies(store: RichChatStore, msgs: Vec<Message>) -> Map<i64, u64> {
+    let idx: Map<i64, u64> = Map.new()
+    if store.reply_target_by_msg.is_empty() {
+        return idx
     }
     for i in 0..msgs.len() {
-        if (msgs[i].id == target_id) {
-            let trimmed = msgs[i].text.trim()
-            if (!trimmed.is_empty()) {
-                return .Some(trimmed)
-            }
-            match store.media_by_msg.get_view(target_id) {
-                .Some(media) => {
-                    return .Some(media_fallback_label(media))
+        idx.insert(msgs[i].id, i)
+    }
+    idx
+}
+
+pub fn find_reply_preview_indexed(
+    store: RichChatStore,
+    msgs: Vec<Message>,
+    msg_idx: Map<i64, u64>,
+    msg_id: i64,
+) -> Option<str> {
+    let target_id = match store.reply_target_by_msg.lookup(msg_id) {
+        .Some(id) if id > 0 => id
+        _ => return .None
+    }
+    match msg_idx.lookup(target_id) {
+        .Some(i) if i < msgs.len() => format_reply_preview_for_target(store, msgs[i], target_id)
+        _ => .None
+    }
+}
+
+priv fn format_reply_preview_for_target(store: RichChatStore, msg: Message, target_id: i64) -> Option<str> {
+    let trimmed = msg.text.trim()
+    if (!trimmed.is_empty()) {
+        return .Some(trimmed)
+    }
+    match store.media_by_msg.get_view(target_id) {
+        .Some(media) => .Some(media_fallback_label(media))
+        .None => .None
+    }
+}
+
+pub fn set_message_links(mut store: RichChatStore, msg_id: i64, move links: Vec<MessageLink>) {
+    if (msg_id == 0) {
+        return
+    }
+    if (links.is_empty()) {
+        let _ = store.links_by_msg.remove(msg_id)
+    } else {
+        store.links_by_msg.insert(msg_id, move links)
+    }
+}
+
+pub fn message_links(store: RichChatStore, msg_id: i64) -> Vec<MessageLink> {
+    match store.links_by_msg.lookup(msg_id) {
+        .Some(list) => list
+        .None => []
+    }
+}
+
+pub fn set_message_link_preview(mut store: RichChatStore, msg_id: i64, move preview: LinkPreviewData) {
+    if (msg_id == 0) {
+        return
+    }
+    let next_path = preview.thumb_local_path.clone()
+    if (preview.thumb_file_id > 0) {
+        if (!next_path.is_empty()) {
+            store.media_file_paths.insert(preview.thumb_file_id, next_path.clone())
+        } else {
+            match store.media_file_paths.lookup(preview.thumb_file_id) {
+                .Some(known) => {
+                    if (!known.is_empty()) {
+                        next_path = move known
+                    }
                 }
-                .None => {
-                    return .None
-                }
+                .None => {}
             }
         }
+    }
+    store.link_preview_by_msg.insert(msg_id, LinkPreviewData {
+        url: preview.url,
+        site_name: preview.site_name,
+        title: preview.title,
+        description: preview.description,
+        thumb_file_id: preview.thumb_file_id,
+        thumb_local_path: move next_path,
+        thumb_w: preview.thumb_w,
+        thumb_h: preview.thumb_h,
+    })
+}
+
+pub fn message_link_preview(store: RichChatStore, msg_id: i64) -> Option<LinkPreviewData> {
+    store.link_preview_by_msg.lookup(msg_id)
+}
+
+pub fn message_link_preview_thumb_raw_id(store: RichChatStore, msg_id: i64) -> u32 {
+    match store.link_preview_by_msg.get_view(msg_id) {
+        .Some(lp) => {
+            if (lp.thumb_file_id <= 0) {
+                return 0u32
+            }
+            match store.media_images.lookup(lp.thumb_file_id) {
+                .Some(raw) => raw
+                .None => 0u32
+            }
+        }
+        .None => 0u32
+    }
+}
+
+pub fn first_message_link_url(store: RichChatStore, msg_id: i64) -> Option<str> {
+    match store.links_by_msg.get_view(msg_id) {
+        .Some(list) => {
+            if (!list.is_empty() && !list[0].url.is_empty()) {
+                return .Some(list[0].url.clone())
+            }
+        }
+        .None => {}
+    }
+    match store.link_preview_by_msg.get_view(msg_id) {
+        .Some(lp) => {
+            if (!lp.url.is_empty()) {
+                return .Some(lp.url.clone())
+            }
+        }
+        .None => {}
     }
     .None
 }
@@ -554,6 +872,37 @@ pub fn mark_media_file_ready(mut store: RichChatStore, file_id: i64, local_path:
             .None => {}
         }
     }
+    let lp_ids: Vec<i64> = []
+    let lp_keys = store.link_preview_by_msg.keys_view()
+    for i in 0..lp_keys.len() {
+        let mid = lp_keys[i]
+        match store.link_preview_by_msg.get_view(mid) {
+            .Some(lp) => {
+                if (lp.thumb_file_id == file_id && lp.thumb_local_path != local_path) {
+                    lp_ids.push(mid)
+                }
+            }
+            .None => {}
+        }
+    }
+    for i in 0..lp_ids.len() {
+        let mid = lp_ids[i]
+        match store.link_preview_by_msg.lookup(mid) {
+            .Some(cur) => {
+                store.link_preview_by_msg.insert(mid, LinkPreviewData {
+                    url: cur.url,
+                    site_name: cur.site_name,
+                    title: cur.title,
+                    description: cur.description,
+                    thumb_file_id: cur.thumb_file_id,
+                    thumb_local_path: local_path.clone(),
+                    thumb_w: cur.thumb_w,
+                    thumb_h: cur.thumb_h,
+                })
+            }
+            .None => {}
+        }
+    }
 }
 
 pub fn next_media_downloads(mut store: RichChatStore, visible_msgs: Vec<Message>) -> Vec<i64> {
@@ -563,6 +912,15 @@ pub fn next_media_downloads(mut store: RichChatStore, visible_msgs: Vec<Message>
         match store.media_by_msg.get_view(mid) {
             .Some(m) => {
                 let fid = m.file_id
+                if (fid > 0 && !store.media_file_paths.contains(fid) && store.media_downloads_requested.insert(fid)) {
+                    out.push(fid)
+                }
+            }
+            .None => {}
+        }
+        match store.link_preview_by_msg.get_view(mid) {
+            .Some(lp) => {
+                let fid = lp.thumb_file_id
                 if (fid > 0 && !store.media_file_paths.contains(fid) && store.media_downloads_requested.insert(fid)) {
                     out.push(fid)
                 }
@@ -614,6 +972,60 @@ pub fn message_media_raw_id(store: RichChatStore, msg_id: i64) -> u32 {
             }
         }
         .None => 0u32
+    }
+}
+
+pub fn register_uploaded_media(mut store: RichChatStore, file_id: i64, raw_id: u32) {
+    if (file_id <= 0 || raw_id == 0u32) {
+        return
+    }
+    if (!store.media_images.contains(file_id)) {
+        store.media_image_order.push(file_id)
+    }
+    store.media_images.insert(file_id, raw_id)
+}
+
+pub fn evict_oldest_media_image(mut store: RichChatStore) -> Option<u32> {
+    let found: Option<u32> = .None
+    let keep_from: u64 = 0
+    for i in 0..store.media_image_order.len() {
+        let fid = store.media_image_order[i]
+        keep_from = i + 1
+        match store.media_images.remove(fid) {
+            .Some(raw) => {
+                if (raw != 0u32) {
+                    found = .Some(raw)
+                    break
+                }
+            }
+            .None => {}
+        }
+    }
+    if (keep_from > 0) {
+        let remaining: Vec<i64> = []
+        for i in keep_from..store.media_image_order.len() {
+            remaining.push(store.media_image_order[i])
+        }
+        store.media_image_order = move remaining
+    }
+    found
+}
+
+pub fn media_status_hint(store: RichChatStore, msg_id: i64) -> str {
+    match store.media_by_msg.get_view(msg_id) {
+        .Some(m) => {
+            if (m.file_id <= 0) {
+                return ""
+            }
+            if (store.failed_media_files.contains(m.file_id)) {
+                return "Preview unavailable"
+            }
+            if (store.media_file_paths.contains(m.file_id)) {
+                return "Loading preview..."
+            }
+            ""
+        }
+        .None => ""
     }
 }
 
