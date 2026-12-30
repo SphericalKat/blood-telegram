@@ -35,6 +35,14 @@ pub struct InlineMedia {
     height: i64 = 0
     kind: str = ""
     file_name: str = ""
+    mime_type: str = ""
+    size_bytes: i64 = 0
+    duration_secs: i32 = 0
+    thumb_file_id: i64 = 0
+    thumb_local_path: str = ""
+    waveform: Vec<u8> = []
+    performer: str = ""
+    title: str = ""
 }
 
 @derive(Eq)
@@ -93,6 +101,7 @@ pub struct RichChatStore {
     reactions_by_msg: Map<i64, Vec<ReactionBadge>> = Map.new()
     reply_target_by_msg: Map<i64, i64> = Map.new()
     links_by_msg: Map<i64, Vec<MessageLink>> = Map.new()
+    entities_by_msg: Map<i64, Vec<MessageEntity>> = Map.new()
     link_preview_by_msg: Map<i64, LinkPreviewData> = Map.new()
     media_by_msg: Map<i64, InlineMedia> = Map.new()
     media_file_paths: Map<i64, str> = Map.new()
@@ -106,6 +115,10 @@ pub struct RichChatStore {
     info_drawer_open: bool = false
     hovered_or_active_msg_id: i64 = 0
     context_menu: ContextMenuState = ContextMenuState.None
+    menu_highlight: i64 = 0
+    viewers_by_msg: Map<i64, Vec<MessageViewer>> = Map.new()
+    viewers_loading_msg: Option<i64> = .None
+    viewers_submenu_open: bool = false
     admin_titles: Map<str, str> = Map.new()
     admin_titles_requested: Set<i64> = Set.new()
     bot_user_ids: Set<i64> = Set.new()
@@ -255,6 +268,7 @@ pub fn open_message_menu(
     anchor_x: f32,
     anchor_y: f32,
 ) {
+    reset_menu_navigation(mut store)
     if (chat_id == 0 || message_id <= 0) {
         store.context_menu = ContextMenuState.None
     } else {
@@ -268,6 +282,7 @@ pub fn open_message_menu(
 }
 
 pub fn open_chat_menu(mut store: RichChatStore, chat_id: i64, anchor_x: f32, anchor_y: f32) {
+    reset_menu_navigation(mut store)
     if (chat_id == 0) {
         store.context_menu = ContextMenuState.None
     } else {
@@ -276,7 +291,67 @@ pub fn open_chat_menu(mut store: RichChatStore, chat_id: i64, anchor_x: f32, anc
 }
 
 pub fn close_context_menu(mut store: RichChatStore) {
+    reset_menu_navigation(mut store)
     store.context_menu = ContextMenuState.None
+}
+
+/// Clears the transient submenu and keyboard highlight whenever the menu opens, changes, or closes.
+pub fn reset_menu_navigation(mut store: RichChatStore) {
+    store.menu_highlight = 0
+    store.viewers_submenu_open = false
+}
+
+/// Index of the row the keyboard highlights, clamped to `0` when no row exists.
+pub fn menu_highlight_index(store: RichChatStore) -> i64 {
+    if (store.menu_highlight < 0) { 0 } else { store.menu_highlight }
+}
+
+/// Moves the highlighted row by `delta`, wrapping around `item_count` rows (`0` when empty).
+pub fn menu_move_highlight(mut store: RichChatStore, delta: i64, item_count: i64) {
+    if (item_count <= 0) {
+        store.menu_highlight = 0
+        return
+    }
+    let next = menu_highlight_index(store) + delta
+    let wrapped = ((next % item_count) + item_count) % item_count
+    store.menu_highlight = wrapped
+}
+
+pub fn set_message_viewers(mut store: RichChatStore, msg_id: i64, move viewers: Vec<MessageViewer>) {
+    if (msg_id == 0) {
+        return
+    }
+    if (store.viewers_loading_msg == .Some(msg_id)) {
+        store.viewers_loading_msg = .None
+    }
+    if (viewers.is_empty()) {
+        let _ = store.viewers_by_msg.remove(msg_id)
+    } else {
+        store.viewers_by_msg.insert(msg_id, move viewers)
+    }
+}
+
+pub fn viewers_for(store: RichChatStore, msg_id: i64) -> Vec<MessageViewer> {
+    match store.viewers_by_msg.lookup(msg_id) {
+        .Some(list) => list
+        .None => []
+    }
+}
+
+pub fn begin_viewers_load(mut store: RichChatStore, msg_id: i64) {
+    store.viewers_loading_msg = .Some(msg_id)
+}
+
+pub fn viewers_loading(store: RichChatStore, msg_id: i64) -> bool {
+    store.viewers_loading_msg == .Some(msg_id)
+}
+
+pub fn toggle_viewers_submenu(mut store: RichChatStore) {
+    store.viewers_submenu_open = !store.viewers_submenu_open
+}
+
+pub fn set_viewers_submenu_open(mut store: RichChatStore, open: bool) {
+    store.viewers_submenu_open = open
 }
 
 /// Returns sidebar folder tabs with built-in "All" (0) and "Unread" (-1) always prepended.
@@ -738,6 +813,24 @@ pub fn message_links(store: RichChatStore, msg_id: i64) -> Vec<MessageLink> {
     }
 }
 
+pub fn set_message_entities(mut store: RichChatStore, msg_id: i64, move entities: Vec<MessageEntity>) {
+    if (msg_id == 0) {
+        return
+    }
+    if (entities.is_empty()) {
+        let _ = store.entities_by_msg.remove(msg_id)
+    } else {
+        store.entities_by_msg.insert(msg_id, move entities)
+    }
+}
+
+pub fn message_entities(store: RichChatStore, msg_id: i64) -> Vec<MessageEntity> {
+    match store.entities_by_msg.lookup(msg_id) {
+        .Some(list) => list
+        .None => []
+    }
+}
+
 pub fn set_message_link_preview(mut store: RichChatStore, msg_id: i64, move preview: LinkPreviewData) {
     if (msg_id == 0) {
         return
@@ -827,6 +920,21 @@ pub fn register_message_media(mut store: RichChatStore, msg_id: i64, move media:
             }
         }
     }
+    let next_thumb_path = media.thumb_local_path.clone()
+    if (media.thumb_file_id > 0) {
+        if (!next_thumb_path.is_empty()) {
+            store.media_file_paths.insert(media.thumb_file_id, next_thumb_path.clone())
+        } else {
+            match store.media_file_paths.lookup(media.thumb_file_id) {
+                .Some(known) => {
+                    if (!known.is_empty()) {
+                        next_thumb_path = move known
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
     let stored = InlineMedia {
         file_id: media.file_id,
         local_path: move next_path,
@@ -834,6 +942,14 @@ pub fn register_message_media(mut store: RichChatStore, msg_id: i64, move media:
         height: media.height,
         kind: media.kind,
         file_name: media.file_name,
+        mime_type: media.mime_type,
+        size_bytes: media.size_bytes,
+        duration_secs: media.duration_secs,
+        thumb_file_id: media.thumb_file_id,
+        thumb_local_path: move next_thumb_path,
+        waveform: move media.waveform,
+        performer: media.performer,
+        title: media.title,
     }
     store.media_by_msg.insert(msg_id, move stored)
 }
@@ -849,7 +965,9 @@ pub fn mark_media_file_ready(mut store: RichChatStore, file_id: i64, local_path:
         let mid = keys[i]
         match store.media_by_msg.get_view(mid) {
             .Some(m) => {
-                if (m.file_id == file_id && m.local_path != local_path) {
+                let main_hit = m.file_id == file_id && m.local_path != local_path
+                let thumb_hit = m.thumb_file_id == file_id && m.thumb_local_path != local_path
+                if (main_hit || thumb_hit) {
                     pending_ids.push(mid)
                 }
             }
@@ -860,13 +978,23 @@ pub fn mark_media_file_ready(mut store: RichChatStore, file_id: i64, local_path:
         let mid = pending_ids[i]
         match store.media_by_msg.lookup(mid) {
             .Some(cur) => {
+                let next_main = if (cur.file_id == file_id) { local_path.clone() } else { cur.local_path }
+                let next_thumb = if (cur.thumb_file_id == file_id) { local_path.clone() } else { cur.thumb_local_path }
                 store.media_by_msg.insert(mid, InlineMedia {
                     file_id: cur.file_id,
-                    local_path: local_path.clone(),
+                    local_path: move next_main,
                     width: cur.width,
                     height: cur.height,
                     kind: cur.kind,
                     file_name: cur.file_name,
+                    mime_type: cur.mime_type,
+                    size_bytes: cur.size_bytes,
+                    duration_secs: cur.duration_secs,
+                    thumb_file_id: cur.thumb_file_id,
+                    thumb_local_path: move next_thumb,
+                    waveform: move cur.waveform,
+                    performer: cur.performer,
+                    title: cur.title,
                 })
             }
             .None => {}
@@ -911,9 +1039,18 @@ pub fn next_media_downloads(mut store: RichChatStore, visible_msgs: Vec<Message>
         let mid = visible_msgs[i].id
         match store.media_by_msg.get_view(mid) {
             .Some(m) => {
-                let fid = m.file_id
-                if (fid > 0 && !store.media_file_paths.contains(fid) && store.media_downloads_requested.insert(fid)) {
-                    out.push(fid)
+                if (is_on_demand_media_kind(m.kind)) {
+                    // Never auto-download large videos, documents, voice notes, or audio;
+                    // only auto-download their small preview thumbnails.
+                    let tfid = m.thumb_file_id
+                    if (tfid > 0 && !store.media_file_paths.contains(tfid) && store.media_downloads_requested.insert(tfid)) {
+                        out.push(tfid)
+                    }
+                } else {
+                    let fid = m.file_id
+                    if (fid > 0 && !store.media_file_paths.contains(fid) && store.media_downloads_requested.insert(fid)) {
+                        out.push(fid)
+                    }
                 }
             }
             .None => {}
@@ -945,7 +1082,7 @@ pub fn pending_media_uploads(store: RichChatStore, limit: u64) -> Vec<AvatarUplo
         if (fid <= 0 || store.media_images.contains(fid) || store.failed_media_files.contains(fid)) {
             continue
         }
-        if (is_document_only_file(store, fid)) {
+        if (is_non_image_only_file(store, fid)) {
             continue
         }
         match store.media_file_paths.lookup(fid) {
@@ -963,6 +1100,15 @@ pub fn pending_media_uploads(store: RichChatStore, limit: u64) -> Vec<AvatarUplo
 pub fn message_media_raw_id(store: RichChatStore, msg_id: i64) -> u32 {
     match store.media_by_msg.get_view(msg_id) {
         .Some(m) => {
+            if (is_on_demand_media_kind(m.kind)) {
+                if (m.thumb_file_id <= 0) {
+                    return 0u32
+                }
+                return match store.media_images.lookup(m.thumb_file_id) {
+                    .Some(raw) => raw
+                    .None => 0u32
+                }
+            }
             if (m.file_id <= 0) {
                 return 0u32
             }
@@ -1067,6 +1213,24 @@ priv fn media_fallback_label(media: view InlineMedia) -> str {
     if (media.kind == "sticker") {
         return "[Sticker]"
     }
+    if (media.kind == "video") {
+        return "[Video]"
+    }
+    if (media.kind == "video_note") {
+        return "[Video message]"
+    }
+    if (media.kind == "voice_note") {
+        return "[Voice message]"
+    }
+    if (media.kind == "audio") {
+        if (!media.title.is_empty()) {
+            return media.title.clone()
+        }
+        if (!media.file_name.is_empty()) {
+            return media.file_name.clone()
+        }
+        return "[Audio]"
+    }
     if (media.kind == "document") {
         if (!media.file_name.is_empty()) {
             return media.file_name.clone()
@@ -1079,21 +1243,38 @@ priv fn media_fallback_label(media: view InlineMedia) -> str {
     "[Media]"
 }
 
-priv fn is_document_only_file(store: RichChatStore, file_id: i64) -> bool {
-    let saw_any = false
+priv fn is_non_image_only_file(store: RichChatStore, file_id: i64) -> bool {
+    let saw_non_image = false
     let keys = store.media_by_msg.keys_view()
     for i in 0..keys.len() {
         match store.media_by_msg.get_view(keys[i]) {
             .Some(m) => {
+                if (m.thumb_file_id == file_id) {
+                    return false
+                }
                 if (m.file_id == file_id) {
-                    if (m.kind != "document") {
+                    if (!is_on_demand_media_kind(m.kind)) {
                         return false
                     }
-                    saw_any = true
+                    saw_non_image = true
                 }
             }
             .None => {}
         }
     }
-    saw_any
+    if (!saw_non_image) {
+        return false
+    }
+    let lp_keys = store.link_preview_by_msg.keys_view()
+    for i in 0..lp_keys.len() {
+        match store.link_preview_by_msg.get_view(lp_keys[i]) {
+            .Some(lp) => {
+                if (lp.thumb_file_id == file_id) {
+                    return false
+                }
+            }
+            .None => {}
+        }
+    }
+    true
 }

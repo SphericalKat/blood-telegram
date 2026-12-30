@@ -103,6 +103,188 @@ pub struct SoundPlayback {
     base_dir: str = ""
 }
 
+/// Dedicated single-active player handle for explicit user-initiated voice note and audio playback.
+/// Completely independent of notification `SoundPlayer.enabled`.
+pub struct VoicePlayback {
+    children: Vec<std.sys.IoChild> = []
+    msg_id: i64 = 0
+}
+
+pub fn new_voice_playback() -> VoicePlayback {
+    VoicePlayback {}
+}
+
+pub fn start_voice_playback(
+    mut vp: VoicePlayback,
+    msg_id: i64,
+    path: str,
+) -> bool needs { std.sys.Process } {
+    stop_voice_playback(mut vp)
+    if path.is_empty() {
+        return false
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: false
+        reset_sigpipe: true
+        detached: false
+    }
+    match std.os.target() {
+        .MacOs => {
+            let cmd = std.sys.command("/usr/bin/afplay")
+            std.sys.arg(mut cmd, path)
+            let spawned: Option<std.sys.IoChild> = try {
+                .Some(std.sys.spawn_io(cmd, opts)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            match move spawned {
+                .Some(child) => {
+                    vp.children.push(move child)
+                    vp.msg_id = msg_id
+                    true
+                }
+                .None => false
+            }
+        }
+        .Windows => {
+            if !is_safe_win_sound_path(path) {
+                return false
+            }
+            let cmd = std.sys.command("powershell.exe")
+            std.sys.arg(mut cmd, "-NoProfile")
+            std.sys.arg(mut cmd, "-NonInteractive")
+            std.sys.arg(mut cmd, "-Command")
+            std.sys.arg(mut cmd, "(New-Object System.Media.SoundPlayer '${path}').PlaySync()")
+            let spawned: Option<std.sys.IoChild> = try {
+                .Some(std.sys.spawn_io(cmd, opts)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            match move spawned {
+                .Some(child) => {
+                    vp.children.push(move child)
+                    vp.msg_id = msg_id
+                    true
+                }
+                .None => false
+            }
+        }
+        _ => {
+            let candidates: Vec<str> = ["pw-play", "paplay", "aplay"]
+            for i in 0..candidates.len() {
+                let cmd = std.sys.command(candidates[i])
+                std.sys.arg(mut cmd, path)
+                let attempt: Option<std.sys.IoChild> = try {
+                    .Some(std.sys.spawn_io(cmd, opts)?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None
+                }
+                match move attempt {
+                    .Some(child) => {
+                        vp.children.push(move child)
+                        vp.msg_id = msg_id
+                        return true
+                    }
+                    .None => {}
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn stop_voice_playback(mut vp: VoicePlayback) needs { std.sys.Process } {
+    vp.msg_id = 0
+    let active = std.mem.take(mut vp.children)
+    active.drain_with(|move child| {
+        child.abort()
+    })
+}
+
+/// Reaps an active voice player child if playback ended; returns `true` when playback finished.
+pub fn reap_finished_voice(mut vp: VoicePlayback) -> bool needs { std.sys.Process } {
+    if vp.children.is_empty() {
+        return false
+    }
+    let finished = false
+    let i: u64 = vp.children.len()
+    while i > 0 {
+        i -= 1
+        let status: Option<std.sys.Exit> = try {
+            vp.children[i].try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown)
+        }
+        if status is .Some(_) {
+            let maybe_child: Option<std.sys.IoChild> = try {
+                .Some(vp.children.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => Option.None
+            }
+            match move maybe_child {
+                .Some(child) => {
+                    let _ = try {
+                        child.close_exit()?
+                    } catch {
+                        std.sys.IoError { .. } => std.sys.Exit.Unknown
+                    }
+                }
+                .None => {}
+            }
+            finished = true
+        }
+    }
+    if finished && vp.children.is_empty() {
+        vp.msg_id = 0
+        return true
+    }
+    false
+}
+
+pub fn shutdown_voice_playback(move vp: VoicePlayback) needs { std.sys.Process } {
+    vp.children.drain_with(|move child| {
+        child.abort()
+    })
+}
+
+/// Opens a downloaded local media/document file with the OS default handler using direct argv
+/// (no shell interpolation).
+pub fn open_local_file_native(path: str) -> bool needs { std.sys.Process } {
+    if path.is_empty() {
+        return false
+    }
+    let cmd = match std.os.target() {
+        .MacOs => {
+            let c = std.sys.command("open")
+            std.sys.arg(mut c, path)
+            c
+        }
+        .Windows => {
+            let c = std.sys.command("cmd")
+            std.sys.arg(mut c, "/c")
+            std.sys.arg(mut c, "start")
+            std.sys.arg(mut c, "")
+            std.sys.arg(mut c, path)
+            c
+        }
+        _ => {
+            let c = std.sys.command("xdg-open")
+            std.sys.arg(mut c, path)
+            c
+        }
+    }
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => Option.None
+    }
+    out_opt is .Some(_)
+}
+
 pub fn new_sound_player() -> SoundPlayer {
     SoundPlayer {}
 }

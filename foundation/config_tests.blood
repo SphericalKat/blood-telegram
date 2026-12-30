@@ -32,6 +32,12 @@ test "build_app_config parses api id and hash safely" {
     assert bad.api_hash == ""
 }
 
+test "dotenv_fallback_path resolves the data dir dotenv" {
+    assert dotenv_fallback_path("/home/u/.local/share/blood-telegram") == "/home/u/.local/share/blood-telegram/.env"
+    assert dotenv_fallback_path("") == ".env"
+    assert dotenv_fallback_path("blood-telegram-data") == "blood-telegram-data/.env"
+}
+
 test "parse_dotenv parses comments, quotes, export, and whitespace" {
     let raw = "# comment\n\nTELEGRAM_API_ID = 288216 \nexport TELEGRAM_API_HASH=\"abc123def\"\nSINGLE='quoted_val'\nIGNORED_LINE\n"
     let env = parse_dotenv(raw)

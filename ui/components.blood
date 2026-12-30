@@ -33,8 +33,8 @@ pub struct ChatRowMeta {
     reduced_motion: bool = false
 }
 
-/// Three small circular typing dots (`4pt`, `2.5pt` gap) pulsing in staggered phase
-/// (`0.35..1.0`) when `reduced_motion` is false, or static dots when true.
+/// Three small circular typing dots pulsing in a six-beat wave (`660ms` cycle at `110ms` per beat)
+/// with high-contrast opacity and a subtle `3.5..4.5pt` size pulse centered in fixed `5pt` slots.
 pub fn typing_dots<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -42,9 +42,10 @@ pub fn typing_dots<Msg>(
     anim_tick: u64,
     reduced_motion: bool,
 ) {
-    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 2.5, align: .Center }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
         for i in 0..3 {
             let dot_op = typing_dot_opacity(anim_tick, i, reduced_motion)
+            let dot_size = typing_dot_size(anim_tick, i, reduced_motion)
             let dot_st = v.style(ui.Style {
                 bg: .Some(color)
                 corners: ui.CornerShape.Circle
@@ -53,16 +54,27 @@ pub fn typing_dots<Msg>(
                 transition: if reduced_motion {
                     ui.Transition.Snap
                 } else {
-                    ui.Transition.Curve(motion.SETTLE.enter)
+                    ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
                 }
             })
-            v.rect("dot_${i}", ui.Box {
-                style: dot_st
-                w: .Fixed { pt: 4.0 }
-                h: .Fixed { pt: 4.0 }
-            })
+            v.row("dot_slot_${i}", ui.Box {
+                w: .Fixed { pt: 5.0 }
+                h: .Fixed { pt: 5.0 }
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                v.rect("dot_${i}", ui.Box {
+                    style: dot_st
+                    w: .Fixed { pt: dot_size }
+                    h: .Fixed { pt: dot_size }
+                })
+            }
         }
     }
+}
+
+priv fn typing_dot_phase(anim_tick: u64, dot_ix: u64) -> u64 {
+    (anim_tick + dot_ix * 2u64) % 6u64
 }
 
 priv fn typing_dot_opacity(anim_tick: u64, dot_ix: u64, reduced_motion: bool) -> f32 {
@@ -73,21 +85,27 @@ priv fn typing_dot_opacity(anim_tick: u64, dot_ix: u64, reduced_motion: bool) ->
             _ => 0.45
         }
     }
-    let phase = (anim_tick + dot_ix * 5u64) % 16u64
-    match phase {
-        0u64 => 0.35
-        1u64 => 0.42
-        2u64 => 0.54
-        3u64 => 0.70
-        4u64 => 0.85
-        5u64 => 0.96
-        6u64 => 1.00
-        7u64 => 0.96
-        8u64 => 0.85
-        9u64 => 0.70
-        10u64 => 0.54
-        11u64 => 0.42
-        _ => 0.35
+    match typing_dot_phase(anim_tick, dot_ix) {
+        0u64 => 1.00
+        1u64 => 0.82
+        2u64 => 0.62
+        3u64 => 0.45
+        4u64 => 0.28
+        _ => 0.45
+    }
+}
+
+priv fn typing_dot_size(anim_tick: u64, dot_ix: u64, reduced_motion: bool) -> f32 {
+    if reduced_motion {
+        return 3.5
+    }
+    match typing_dot_phase(anim_tick, dot_ix) {
+        0u64 => 4.5
+        1u64 => 4.1
+        2u64 => 3.8
+        3u64 => 3.5
+        4u64 => 3.5
+        _ => 3.7
     }
 }
 
@@ -121,7 +139,9 @@ pub struct BubbleMeta {
     media_kind: str = ""
     media_file_name: str = ""
     media_status: str = ""
+    media_card: Option<MediaCardSpec> = .None
     links: Vec<MessageLink> = []
+    entities: Vec<MessageEntity> = []
     link_preview: Option<LinkPreviewData> = .None
     link_preview_thumb_raw_id: u32 = 0u32
 }
@@ -146,8 +166,9 @@ pub fn sender_badge_pill<Msg>(
     let bg_alpha: f32 = if t.dark { 0.16 } else { 0.12 }
     let pill_st = v.style(ui.Style {
         bg: .Some(tint.with_alpha(bg_alpha))
-        corners: ui.CornerShape.Capsule
-        pad: ui.Insets.xy(6.5, 1.5)
+        corners: ui.CornerShape.Rounded
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 1.5)
     })
     v.row(key, ui.Box {
         style: pill_st
@@ -157,7 +178,7 @@ pub fn sender_badge_pill<Msg>(
     }) { mut v =>
         let lbl_st = v.style(ui.Style {
             color: .Some(tint)
-            font: ui.Font.sized(10.5, ui.FACE_MEDIUM)
+            font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
             text_trim: .Cap
         })
         v.text("badge_txt", trimmed, lbl_st)
@@ -197,7 +218,7 @@ pub fn chat_row<Msg>(
             bottom: SPACE_SM
         }
         animate: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
 
     let key = "chat_${chat.id}"
@@ -361,7 +382,10 @@ pub fn message_bubble<Msg>(
     t: DesignTokens,
     move on_click: Msg,
     move on_jump_reply: Option<Msg>,
+    move on_open_photo: Option<Msg>,
+    move on_open_media: Option<Msg>,
     on_open_url: |str| -> Msg,
+    on_copy_code: |str| -> Msg,
 ) {
     let p = t.colors
     let grouped_with_prev = meta.grouped_with_prev
@@ -404,6 +428,15 @@ pub fn message_bubble<Msg>(
     }
     let has_badge = !meta.sender_badge.trim().is_empty()
     let show_sender = !msg.is_outgoing && !grouped_with_prev && (!msg.sender_name.is_empty() || has_badge)
+    let has_newlines = msg.text.contains("\n") || msg.text.contains("\r")
+    let has_links = !meta.links.is_empty() || !meta.entities.is_empty() || meta.link_preview is .Some(_) || text_may_contain_url(msg.text)
+    let use_inline_pill = !msg.text.is_empty()
+        && msg.text.len() <= 28
+        && !has_newlines
+        && meta.reply_snippet.trim().is_empty()
+        && !meta.has_media
+        && !has_links
+        && !show_sender
 
     v.row(key, ui.Box {
         style: row_st
@@ -446,6 +479,56 @@ pub fn message_bubble<Msg>(
                     t,
                     move on_click,
                 )
+            }
+            return
+        }
+
+        if use_inline_pill {
+            let pill_st = v.style(ui.Style {
+                bg: .Some(bubble_bg)
+                border_w
+                border: .Some(border_color)
+                radii: .Some(radii)
+                pad: ui.Insets { left: 12.0, top: 7.0, right: 10.0, bottom: 7.0 }
+            })
+            v.row("bubble_inline", ui.Box {
+                style: pill_st
+                w: .Hug
+                h: .Hug
+                min_h: 34.0
+                max_w: 480.0
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(move on_click)
+                let body_st = v.style(ui.Style {
+                    color: .Some(text_color)
+                    font: ui.Font.sized(t.font_body, ui.FACE_REGULAR)
+                    text_trim: .Cap
+                })
+                v.text("body", msg.text, body_st)
+                let receipt_kind = resolve_receipt(meta.show_receipt && msg.is_outgoing, meta.receipt, meta.is_read)
+                if !ts.is_empty() || !(receipt_kind is .None) {
+                    let ts_font = ui.Font {
+                        size_pt: t.font_meta
+                        face: ui.FACE_REGULAR
+                        align: .Right
+                        tabular_digits: true
+                    }
+                    let ts_st = v.style(ui.Style {
+                        color: .Some(meta_color)
+                        font: ts_font
+                        text_trim: .Cap
+                    })
+                    v.row("stamp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                        if !ts.is_empty() {
+                            v.text("time", ts, ts_st)
+                        }
+                        if !(receipt_kind is .None) {
+                            draw_receipt_icon(mut v, "receipt", receipt_kind, meta_color, t.font_meta, t)
+                        }
+                    }
+                }
             }
             return
         }
@@ -496,17 +579,30 @@ pub fn message_bubble<Msg>(
             }
 
             if meta.has_media {
-                inline_photo_box(
-                    mut v,
-                    "media",
-                    meta.media_raw_id,
-                    meta.media_w,
-                    meta.media_h,
-                    meta.media_kind,
-                    meta.media_file_name,
-                    meta.media_status,
-                    t,
-                )
+                match meta.media_card {
+                    .Some(card) => {
+                        media_content_card(mut v, "media", card, t, move on_open_media)
+                    }
+                    .None => {
+                        let photo_click: Option<Msg> = if is_photo_media_kind(meta.media_kind) {
+                            move on_open_photo
+                        } else {
+                            .None
+                        }
+                        inline_photo_box(
+                            mut v,
+                            "media",
+                            meta.media_raw_id,
+                            meta.media_w,
+                            meta.media_h,
+                            meta.media_kind,
+                            meta.media_file_name,
+                            meta.media_status,
+                            t,
+                            move photo_click,
+                        )
+                    }
+                }
             }
 
             if !msg.text.is_empty() {
@@ -515,10 +611,11 @@ pub fn message_bubble<Msg>(
                     face: ui.FACE_REGULAR
                     line_height: t.font_body * 1.38
                 }
-                inline_linked_message_text(
+                inline_rich_message_text(
                     mut v,
                     "body",
                     msg.text,
+                    meta.entities,
                     meta.links,
                     body_font,
                     text_color,
@@ -526,6 +623,7 @@ pub fn message_bubble<Msg>(
                     452.0,
                     t,
                     on_open_url,
+                    on_copy_code,
                 )
             }
 
@@ -556,6 +654,7 @@ pub fn message_bubble<Msg>(
                 let ts_st = v.style(ui.Style {
                     color: .Some(meta_color)
                     font: ts_font
+                    text_trim: .Cap
                 })
                 v.row("time_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, justify: .End, align: .Center }) { mut v =>
                     if !ts.is_empty() {
@@ -593,7 +692,7 @@ pub fn alert_banner<Msg>(
         fade_enter: true
         fade_exit: true
         enter_dy: -6.0
-        transition: ui.Transition.Curve(motion.SNAP.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
 
     v.row("status_banner", ui.Box {
@@ -634,7 +733,7 @@ pub fn primary_button<Msg>(
         radius: t.control_radius
         pad: ui.Insets.xy(SPACE_LG, SPACE_SM)
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.button_box(key, label, w, .Fixed { pt: t.button_h + 4.0 }, st, move msg)
 }
@@ -659,7 +758,7 @@ pub fn ghost_button<Msg>(
         radius: t.control_radius
         pad: ui.Insets.xy(SPACE_SM, 6.0)
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.button_box(key, label, .Hug, .Fixed { pt: 30.0 }, st, move msg)
 }
@@ -692,7 +791,7 @@ pub fn icon_toggle_button<Msg>(
         radius: t.control_radius
         pad: ui.Insets.xy(SPACE_SM, 6.0)
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.button_box(key, label, .Hug, .Fixed { pt: 30.0 }, st, move msg)
 }
@@ -715,7 +814,7 @@ pub fn sf_symbol_button<Msg>(
         corners: t.corner_shape
         radius: t.control_radius
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.row(key, ui.Box {
         style: st
@@ -752,7 +851,7 @@ pub fn sf_send_button<Msg>(
         pressed_bg: .Some(p.accent_pressed)
         corners: ui.CornerShape.Circle
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.row(key, ui.Box {
         style: st
@@ -774,32 +873,45 @@ pub fn sf_send_button<Msg>(
     }
 }
 
-/// Centered subtle translucent date separator capsule between messages from different days.
+/// Centered translucent date separator capsule between messages from different local calendar days.
+/// Intentionally has no enter/exit animation so scroll offsets stay deterministic.
 pub fn date_separator_pill<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     unix_secs: i64,
+    now_unix: i64,
+    tz_offset_secs: i64,
     t: DesignTokens,
 ) {
-    let label = format_date_label(unix_secs)
+    let label = format_date_pill_label(unix_secs, now_unix, tz_offset_secs)
     if label.is_empty() {
         return
     }
     let p = t.colors
     let outer_st = v.style(ui.Style {
-        pad: ui.Insets { left: 0.0, top: SPACE_MD, right: 0.0, bottom: SPACE_SM }
-        fade_enter: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 10.0 }
     })
     let pill_bg = if t.dark {
+        ui.Color.srgb(30u8, 34u8, 42u8, 0.76)
+    } else {
+        ui.Color.srgb(245u8, 247u8, 250u8, 0.84)
+    }
+    let pill_border = if t.dark {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
     } else {
-        ui.Color.srgb(0u8, 0u8, 0u8, 0.07)
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
+    }
+    let pill_ink = if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.92)
+    } else {
+        p.text_primary.with_alpha(0.86)
     }
     let pill_st = v.style(ui.Style {
         bg: .Some(pill_bg)
+        border: .Some(pill_border)
+        border_w: 0.5
         corners: ui.CornerShape.Capsule
-        pad: ui.Insets.xy(SPACE_MD, 4.0)
+        pad: ui.Insets.xy(10.0, 4.0)
     })
     v.row(key, ui.Box {
         style: outer_st
@@ -810,8 +922,12 @@ pub fn date_separator_pill<Msg>(
     }) { mut v =>
         v.row("pill", ui.Box { style: pill_st, w: .Hug, h: .Hug }) { mut v =>
             let lbl_st = v.style(ui.Style {
-                color: .Some(p.text_secondary)
-                font: ui.Font.sized(t.font_meta, ui.FACE_SEMIBOLD)
+                color: .Some(pill_ink)
+                font: ui.Font {
+                    size_pt: 12.0
+                    face: ui.FACE_SEMIBOLD
+                    tabular_digits: true
+                }
             })
             v.text("date", label, lbl_st)
         }
@@ -820,37 +936,6 @@ pub fn date_separator_pill<Msg>(
 
 priv fn collapse_newlines(text: str) -> str {
     text.trim().replace("\n", " ").replace("\r", " ")
-}
-
-priv fn format_date_label(unix_secs: i64) -> str {
-    if unix_secs <= 0 {
-        return ""
-    }
-    let z = (unix_secs / 86400) + 719468
-    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
-    let doe = z - era * 146097
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-    let y_base = yoe + era * 400
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-    let mp = (5 * doy + 2) / 153
-    let d = doy - (153 * mp + 2) / 5 + 1
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }
-    let year = if m <= 2 { y_base + 1 } else { y_base }
-    let mon = match m {
-        1 => "Jan"
-        2 => "Feb"
-        3 => "Mar"
-        4 => "Apr"
-        5 => "May"
-        6 => "Jun"
-        7 => "Jul"
-        8 => "Aug"
-        9 => "Sep"
-        10 => "Oct"
-        11 => "Nov"
-        _ => "Dec"
-    }
-    "$mon $d, $year"
 }
 
 priv fn format_timestamp(unix_secs: i64) -> str {

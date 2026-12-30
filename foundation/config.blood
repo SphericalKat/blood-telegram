@@ -99,6 +99,14 @@ pub fn ui_cache_file_path(data_dir: str) -> str {
     }
 }
 
+pub fn dotenv_fallback_path(data_dir: str) -> str {
+    if data_dir.is_empty() {
+        ".env"
+    } else {
+        std.path.join(data_dir, ".env")
+    }
+}
+
 pub fn parse_dotenv(content: str) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     let lines = content.lines()
@@ -140,7 +148,13 @@ priv fn strip_matching_quotes(s: str) -> str {
 }
 
 pub fn resolve_app_config() -> AppConfig needs { std.sys.Env, std.sys.Fs } {
-    let dotenv = load_dotenv(".env")
+    let base = default_data_dir(
+        std.sys.Env.var("XDG_DATA_HOME"),
+        std.sys.Env.var("LOCALAPPDATA"),
+        std.sys.Env.var("HOME"),
+        std.sys.Env.var("USERPROFILE"),
+    )
+    let dotenv = load_app_dotenv(base)
     let api_id_raw: Option<str> = match std.sys.Env.var("TELEGRAM_API_ID") {
         .Some(v) if !v.trim().is_empty() => .Some(v)
         _ => dotenv.lookup("TELEGRAM_API_ID")
@@ -161,6 +175,20 @@ pub fn resolve_app_config() -> AppConfig needs { std.sys.Env, std.sys.Fs } {
         platform: parse_platform_override(std.sys.Env.var("BLOOD_TELEGRAM_PLATFORM")),
         ..cfg
     }
+}
+
+priv fn load_app_dotenv(data_dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let merged = load_dotenv(".env")
+    let fallback = load_dotenv(dotenv_fallback_path(data_dir))
+    let keys = fallback.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if (!merged.contains(key)) {
+            let val = fallback.lookup(key) ?? ""
+            merged.insert(key, val)
+        }
+    }
+    merged
 }
 
 priv fn load_dotenv(path: str) -> Map<str, str> needs { std.sys.Fs } {

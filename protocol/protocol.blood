@@ -140,6 +140,20 @@ pub fn req_get_user(user_id: i64) -> str {
     finish_json(b)
 }
 
+pub fn req_get_message_viewers(chat_id: i64, message_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getMessageViewers\",\"@extra\":\"viewers:")
+    b.push_i64(chat_id)
+    b.push_str(":")
+    b.push_i64(message_id)
+    b.push_str("\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"message_id\":")
+    b.push_i64(message_id)
+    b.push_str("}")
+    finish_json(b)
+}
+
 pub fn req_send_text_message(chat_id: i64, text: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"@type\":\"sendMessage\",\"chat_id\":")
@@ -191,6 +205,17 @@ pub fn req_get_me() -> str {
     "{\"@type\":\"getMe\",\"@extra\":\"get_me\"}"
 }
 
+/// Loads a single chat into TDLib session memory, emitting a direct `chat` response so the
+/// chat list entry and its local SQLite history become available even when `loadChats` has
+/// not reached it yet.
+pub fn req_get_chat(chat_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getChat\",\"@extra\":\"get_chat\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str("}")
+    finish_json(b)
+}
+
 pub fn req_set_log_verbosity(level: i64) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"@type\":\"setLogVerbosityLevel\",\"new_verbosity_level\":")
@@ -221,6 +246,9 @@ priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
     } else if (kind == "updateNewChat") {
         let chat_cur = cur.field("chat")?
         TdEvent.ChatLoaded(parse_chat(chat_cur)?)
+    } else if (kind == "chat") {
+        // Direct `getChat` response carries the chat object at the top level.
+        TdEvent.ChatLoaded(parse_chat(cur)?)
     } else if (kind == "updateChatLastMessage") {
         let chat_id = cur.i64_or("chat_id", 0)?
         let order = parse_first_order(cur)?
@@ -365,6 +393,7 @@ priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
             sender_tag: parsed.sender_tag,
             author_signature: parsed.author_signature,
             sending_state: SendingState.Failed,
+            media_kind: parsed.media_kind,
         }
         let error_message = match cur.opt_field("error")? {
             .Some(err_cur) => {
@@ -464,6 +493,10 @@ priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
             }
             return TdEvent.Ignored
         }
+        // Optional background metadata lookups must never surface a user-facing error banner.
+        if (is_background_metadata_extra(extra)) {
+            return TdEvent.Ignored
+        }
         let message = cur.str_or("message", "Unknown TDLib error")?
         TdEvent.ErrorEvent { code, message }
     } else {
@@ -494,6 +527,7 @@ priv fn parse_chat(c: std.json.Cursor) -> Chat fails { std.json.Bad } {
     let title = c.str_or("title", "")?
     let unread_count = c.i64_or("unread_count", 0)?
     let last_read_outbox_id = c.i64_or("last_read_outbox_message_id", 0)?
+    let last_read_inbox_id = c.i64_or("last_read_inbox_message_id", 0)?
     let is_muted = parse_chat_is_muted(c)?
     let meta = parse_last_message_meta(c)?
     let (order_opt, is_pinned, is_archived) = parse_chat_positions(c)?
@@ -517,6 +551,7 @@ priv fn parse_chat(c: std.json.Cursor) -> Chat fails { std.json.Bad } {
         last_message_sender_id: meta.sender_id,
         last_message_sending_state: meta.sending_state,
         last_read_outbox_id,
+        last_read_inbox_id,
         is_muted,
         is_pinned,
         is_archived,
@@ -783,6 +818,21 @@ priv fn parse_dl_extra_file_id(extra: str) -> i64 {
     }
 }
 
+/// Background metadata lookups (admin lists, pinned messages, folders, user/sticker profiles,
+/// local history, message viewers) are optional. Their failures must not reach the user as a
+/// top banner, so `parse_td_event` drops the corresponding `error` responses.
+priv fn is_background_metadata_extra(extra: str) -> bool {
+    extra.starts_with("admins:")
+        || extra.starts_with("basic_admins:")
+        || extra.starts_with("bgroup:")
+        || extra.starts_with("pinned:")
+        || extra.starts_with("folder:")
+        || extra.starts_with("get_user:")
+        || extra.starts_with("sticker_set:")
+        || extra.starts_with("hist_local:")
+        || extra.starts_with("viewers:")
+}
+
 priv fn parse_user_loaded(c: std.json.Cursor) -> TdEvent fails { std.json.Bad } {
     let id = c.i64_or("id", 0)?
     if (id == 0) {
@@ -829,6 +879,7 @@ priv fn parse_message(c: std.json.Cursor) -> Message fails { std.json.Bad } {
     let author_signature = c.str_or("author_signature", "")?.trim()
     let sending_state = parse_sending_state(c)?
     let text = parse_message_text(c)?
+    let media_kind = parse_content_media_kind(c)?
     let sender_user_id = parse_sender_user_id(c)?
     let sender_name = parse_sender_name(c, is_outgoing)?
     Message {
@@ -843,6 +894,7 @@ priv fn parse_message(c: std.json.Cursor) -> Message fails { std.json.Bad } {
         sender_tag,
         author_signature,
         sending_state,
+        media_kind,
     }
 }
 

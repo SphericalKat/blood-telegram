@@ -110,6 +110,27 @@ test "parse_td_event handles chat and message events" {
     }
 }
 
+test "req_get_chat builds a getChat request and parse_td_event maps the direct chat response" {
+    let req = req_get_chat(-1001234567890)
+    assert req.contains("\"@type\":\"getChat\"")
+    assert req.contains("\"@extra\":\"get_chat\"")
+    assert req.contains("\"chat_id\":-1001234567890")
+
+    // Direct `getChat` response has the chat object at the top level, exactly like updateNewChat's payload.
+    let chat_json = "{\"@type\":\"chat\",\"id\":-1001234567890,\"title\":\"Restored\",\"unread_count\":2,\"positions\":[{\"order\":900}],\"last_message\":{\"date\":1700009999,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"cold launch\"}}}}"
+    match parse_td_event(chat_json) {
+        TdEvent.ChatLoaded(c) => {
+            assert c.id == -1001234567890
+            assert c.title == "Restored"
+            assert c.unread_count == 2
+            assert c.order == 900
+            assert c.last_message == "cold launch"
+            assert c.last_date == 1700009999
+        }
+        _ => assert false
+    }
+}
+
 test "parse_td_event handles updateUser and media captions" {
     let user_full = "{\"@type\":\"updateUser\",\"user\":{\"id\":42,\"first_name\":\"Ada\",\"last_name\":\"Lovelace\"}}"
     match parse_td_event(user_full) {
@@ -523,6 +544,39 @@ test "history around request builder and hist_around parser" {
             assert chat_id == 42
             assert messages.len() == 1
             assert messages[0].id == 500
+        }
+        _ => assert false
+    }
+}
+
+test "req_get_message_viewers encodes chat, message, and @extra routing" {
+    assert req_get_message_viewers(42, 7)
+        == "{\"@type\":\"getMessageViewers\",\"@extra\":\"viewers:42:7\",\"chat_id\":42,\"message_id\":7}"
+
+    let big = req_get_message_viewers(9_000_000_000, 123_456_789)
+    assert big.contains("\"@extra\":\"viewers:9000000000:123456789\"")
+    assert big.contains("\"message_id\":123456789")
+}
+
+test "parse_td_event drops background metadata errors but keeps real ones" {
+    // Optional background lookups must never surface a top error banner.
+    assert parse_td_event("{\"@type\":\"error\",\"@extra\":\"admins:-100123\",\"code\":400,\"message\":\"Supergroup not found\"}") is TdEvent.Ignored
+    assert parse_td_event("{\"@type\":\"error\",\"@extra\":\"viewers:-100123:99\",\"code\":400,\"message\":\"Message viewers unavailable\"}") is TdEvent.Ignored
+    assert parse_td_event("{\"@type\":\"error\",\"@extra\":\"bgroup:-100123\",\"code\":400,\"message\":\"Group not found\"}") is TdEvent.Ignored
+    assert parse_td_event("{\"@type\":\"error\",\"@extra\":\"pinned:-100123\",\"code\":400,\"message\":\"Not found\"}") is TdEvent.Ignored
+
+    // Real auth and user-action errors still reach the banner.
+    match parse_td_event("{\"@type\":\"error\",\"code\":400,\"message\":\"PHONE_NUMBER_INVALID\"}") {
+        TdEvent.ErrorEvent { code, message } => {
+            assert code == 400
+            assert message == "PHONE_NUMBER_INVALID"
+        }
+        _ => assert false
+    }
+    match parse_td_event("{\"@type\":\"error\",\"code\":403,\"message\":\"CHAT_WRITE_FORBIDDEN\"}") {
+        TdEvent.ErrorEvent { code, message } => {
+            assert code == 403
+            assert message == "CHAT_WRITE_FORBIDDEN"
         }
         _ => assert false
     }

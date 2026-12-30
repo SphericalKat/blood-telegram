@@ -55,6 +55,10 @@ pub fn draw_picker_popover<Msg>(
     let scrim_wrap_st = v.style(ui.Style {
         overlay: true
         blocks_input: false
+        fade_enter: true
+        fade_exit: true
+        enter_dy: 6.0
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     let scrim_st = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.01))
@@ -69,33 +73,46 @@ pub fn draw_picker_popover<Msg>(
         bg: .Some(ui.Color.clear())
         corners: ui.CornerShape.Squircle
         radius: PICKER_RADIUS
-        shadow_blur: 24.0
-        shadow_dy: 10.0
+        shadow_blur: 28.0
+        shadow_dy: 12.0
         shadow_alpha: if t.dark { 0.44 } else { 0.20 }
         animate: true
         fade_enter: true
         fade_exit: true
-        enter_dy: 8.0
-        transition: ui.Transition.Curve(motion.POP.enter)
+        enter_dy: 6.0
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
-    let card_bg = if t.dark {
+    let is_mac = t.platform is .MacOs
+    let card_bg = if is_mac {
+        if t.dark {
+            ui.Color.srgb(27u8, 35u8, 44u8, 0.58)
+        } else {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.66)
+        }
+    } else if t.dark {
         ui.Color.from_rgb(0x1b232cu32, 1.0)
     } else {
         ui.Color.from_rgb(0xffffffu32, 1.0)
     }
-    let card_border = if t.dark {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+    let card_border = if is_mac {
+        tahoe_glass_border(t)
+    } else if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
     } else {
-        ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.12)
     }
     let card_st = v.style(ui.Style {
         bg: .Some(card_bg)
-        border_w: HAIRLINE
+        border_w: 0.5
         border: .Some(card_border)
         corners: ui.CornerShape.Squircle
         radius: PICKER_RADIUS
-        clip_children: true
+        glass: if is_mac { ui.Glass.Surface } else { ui.Glass.Flat }
+        glass_rim: if is_mac { .Some(tahoe_surface_rim(t)) } else { .None }
+        overlay: is_mac
         blocks_input: true
+        frost: if is_mac { 0.86 } else { 0.0 }
+        clip_children: true
     })
     let bottom_offset: f32 = if t.platform is .MacOs { 58.0 } else { 62.0 }
 
@@ -177,25 +194,26 @@ priv fn draw_picker_segmented_pill<Msg>(
     t: DesignTokens,
     on_action: |move PickerAction| -> Msg,
 ) {
-    let pill_bg = if t.dark {
+    let is_mac = t.platform is .MacOs
+    let pill_bg = if is_mac {
+        if t.dark {
+            ui.Color.srgb(35u8, 45u8, 56u8, 0.55)
+        } else {
+            ui.Color.srgb(242u8, 244u8, 248u8, 0.65)
+        }
+    } else if t.dark {
         ui.Color.from_rgb(0x232d38u32, 0.94)
     } else {
         ui.Color.from_rgb(0xf2f4f8u32, 0.96)
     }
-    let pill_border = if t.dark {
+    let pill_border = if is_mac {
+        tahoe_glass_border(t)
+    } else if t.dark {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
     } else {
         ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
     }
-    let rim = ui.GlassRim {
-        width: 0.65
-        glow_spread: 2.5
-        glow: 0.0
-        prism: 0.0
-        sheen: 0.50
-        corner: 0.45
-        wash: 0.0
-    }
+    let rim = tahoe_pill_rim(t)
     let shadow_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         corners: ui.CornerShape.Capsule
@@ -262,10 +280,11 @@ priv fn draw_picker_tab_segment<Msg>(
     let seg_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(if active { ui.Color.clear() } else { hover_fill })
-        pressed_opacity: .Some(0.75)
+        pressed_bg: .Some(if active { ui.Color.clear() } else { hover_fill })
+        pressed_opacity: .Some(0.78)
         corners: ui.CornerShape.Capsule
         animate: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
 
     v.stack(key, ui.Box {
@@ -280,7 +299,7 @@ priv fn draw_picker_tab_segment<Msg>(
                 bg: .Some(active_fill)
                 corners: ui.CornerShape.Capsule
                 animate: true
-                transition: ui.Transition.Curve(motion.SWIFT.enter)
+                transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
             })
             v.row("active_pill", ui.Box {
                 style: pill_bg_st
@@ -466,16 +485,6 @@ priv fn draw_emoji_grid<Msg>(
 ) {
     let hover_bg = picker_cell_hover(t)
     let pressed_bg = picker_cell_pressed(t)
-    let cell_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(hover_bg)
-        pressed_bg: .Some(pressed_bg)
-        pressed_opacity: .Some(0.72)
-        corners: ui.CornerShape.Rounded
-        radius: 8.0
-        animate: true
-        transition: ui.Transition.Curve(motion.INSTANT.enter)
-    })
     let glyph_st = v.style(ui.Style {
         color: .Some(t.colors.text_primary)
         font: ui.Font.aligned(23.0, ui.FACE_REGULAR, .Center)
@@ -494,7 +503,18 @@ priv fn draw_emoji_grid<Msg>(
         }) { mut v =>
             for i in start..end {
                 let em = emojis[i].clone()
-                v.row("${prefix}_ecell_${i}", ui.Box {
+                let cell_key = "${prefix}_ecell_${i}"
+                let cell_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(hover_bg)
+                    pressed_bg: .Some(pressed_bg)
+                    pressed_opacity: .Some(0.72)
+                    corners: ui.CornerShape.Rounded
+                    radius: 8.0
+                    animate: true
+                    transition: ui.Transition.Curve(motion.INSTANT.enter)
+                })
+                v.row(cell_key, ui.Box {
                     style: cell_st
                     w: .Fixed { pt: PICKER_EMOJI_CELL_W }
                     h: .Fixed { pt: PICKER_EMOJI_CELL_H }
@@ -657,16 +677,6 @@ priv fn draw_sticker_grid<Msg>(
 ) {
     let hover_bg = picker_cell_hover(t)
     let pressed_bg = picker_cell_pressed(t)
-    let cell_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear())
-        hover_bg: .Some(hover_bg)
-        pressed_bg: .Some(pressed_bg)
-        pressed_opacity: .Some(0.76)
-        corners: ui.CornerShape.Rounded
-        radius: 10.0
-        animate: true
-        transition: ui.Transition.Curve(motion.INSTANT.enter)
-    })
     let fallback_st = v.style(ui.Style {
         color: .Some(t.colors.text_primary)
         font: ui.Font.aligned(32.0, ui.FACE_REGULAR, .Center)
@@ -687,7 +697,18 @@ priv fn draw_sticker_grid<Msg>(
                 let st = stickers[i].clone()
                 let raw_id = lookup_thumb_raw(thumb_images, st.thumb_file_id)
                 let fallback_em = if !st.emoji.is_empty() { st.emoji.clone() } else { "✨" }
-                v.row("${prefix}_scell_${i}", ui.Box {
+                let cell_key = "${prefix}_scell_${i}"
+                let cell_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(hover_bg)
+                    pressed_bg: .Some(pressed_bg)
+                    pressed_opacity: .Some(0.76)
+                    corners: ui.CornerShape.Rounded
+                    radius: 10.0
+                    animate: true
+                    transition: ui.Transition.Curve(motion.INSTANT.enter)
+                })
+                v.row(cell_key, ui.Box {
                     style: cell_st
                     w: .Fixed { pt: PICKER_STICKER_CELL }
                     h: .Fixed { pt: PICKER_STICKER_CELL }
@@ -802,16 +823,6 @@ priv fn draw_gif_grid<Msg>(
     } else {
         ui.Color.from_rgb(0xe8ecf1u32, 1.0)
     }
-    let tile_st = v.style(ui.Style {
-        bg: .Some(tile_bg)
-        hover_opacity: .Some(0.90)
-        pressed_opacity: .Some(0.75)
-        corners: ui.CornerShape.Rounded
-        radius: 4.0
-        clip_children: true
-        animate: true
-        transition: ui.Transition.Curve(motion.INSTANT.enter)
-    })
     let badge_bg = if t.dark {
         ui.Color.srgb(0u8, 0u8, 0u8, 0.42)
     } else {
@@ -841,7 +852,18 @@ priv fn draw_gif_grid<Msg>(
             for i in start..end {
                 let gif = gifs[i].clone()
                 let raw_id = lookup_thumb_raw(thumb_images, gif.thumb_file_id)
-                v.row("gif_tile_${i}", ui.Box {
+                let tile_key = "gif_tile_${i}"
+                let tile_st = v.style(ui.Style {
+                    bg: .Some(tile_bg)
+                    hover_opacity: .Some(0.92)
+                    pressed_opacity: .Some(0.75)
+                    corners: ui.CornerShape.Rounded
+                    radius: 8.0
+                    clip_children: true
+                    animate: true
+                    transition: ui.Transition.Curve(motion.INSTANT.enter)
+                })
+                v.row(tile_key, ui.Box {
                     style: tile_st
                     w: .Fixed { pt: PICKER_GIF_TILE_W }
                     h: .Fixed { pt: PICKER_GIF_TILE_H }
@@ -947,7 +969,7 @@ priv fn draw_picker_circle_icon<Msg>(
         pressed_bg: .Some(picker_cell_pressed(t))
         corners: ui.CornerShape.Circle
         animate: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     let ink = if active { t.colors.text_primary } else { t.colors.text_secondary }
     v.row(key, ui.Box {
@@ -1036,7 +1058,7 @@ priv fn draw_picker_mood_emoji_btn<Msg>(
         pressed_opacity: .Some(0.72)
         corners: ui.CornerShape.Circle
         animate: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     let em_st = v.style(ui.Style {
         color: .Some(t.colors.text_primary)
@@ -1071,7 +1093,7 @@ priv fn draw_picker_pack_icon<Msg>(
         corners: ui.CornerShape.Rounded
         radius: 8.0
         animate: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     let ink = if active { t.colors.text_primary } else { t.colors.text_secondary }
     v.row(key, ui.Box {
@@ -1120,7 +1142,7 @@ priv fn draw_picker_pack_thumb<Msg>(
         radius: 8.0
         clip_children: true
         animate: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.row(key, ui.Box {
         style: btn_st

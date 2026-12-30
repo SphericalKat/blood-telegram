@@ -268,6 +268,11 @@ priv fn parse_rich_event_inner(raw_json: str) -> RichTdEvent fails { std.json.Ba
         let chat_id = cur.i64_or("chat_id", 0)?
         let last_read_outbox_message_id = cur.i64_or("last_read_outbox_message_id", 0)?
         RichTdEvent.ChatReadOutbox { chat_id, last_read_outbox_message_id }
+    } else if (kind == "updateChatReadInbox") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let last_read_inbox_message_id = cur.i64_or("last_read_inbox_message_id", 0)?
+        let unread_count = cur.i64_or("unread_count", 0)?
+        RichTdEvent.ChatReadInbox { chat_id, last_read_inbox_message_id, unread_count }
     } else if (kind == "updateChatFolders") {
         let folders = parse_chat_folders(cur)?
         RichTdEvent.ChatFoldersUpdated { folders }
@@ -480,6 +485,24 @@ priv fn parse_rich_event_inner(raw_json: str) -> RichTdEvent fails { std.json.Ba
             exclude_read,
             exclude_archived,
         }
+    } else if (kind == "messageViewers") {
+        let extra = cur.str_or("@extra", "")?
+        let (chat_id, message_id) = parse_prefixed_i64_pair(extra, "viewers:")
+        RichTdEvent.MessageViewersLoaded {
+            chat_id,
+            message_id,
+            viewers: parse_message_viewers(cur)?,
+        }
+    } else if (kind == "error") {
+        // TDLib reports unavailable viewers (old or large group messages) as an error carrying a
+        // `viewers:` extra. Emit an empty viewer list so the loading state clears instead of spinning.
+        let extra = cur.str_or("@extra", "")?
+        if (extra.starts_with("viewers:")) {
+            let (chat_id, message_id) = parse_prefixed_i64_pair(extra, "viewers:")
+            RichTdEvent.MessageViewersLoaded { chat_id, message_id, viewers: [] }
+        } else {
+            RichTdEvent.None
+        }
     } else {
         RichTdEvent.None
     }
@@ -589,6 +612,10 @@ priv fn collect_message_rich_events(msg_cur: std.json.Cursor, mut out: Vec<RichT
     let (links, preview) = parse_message_links_and_preview(msg_cur)?
     if (!links.is_empty() || preview is .Some(_)) {
         out.push(RichTdEvent.MessageLinksParsed { message_id, chat_id, links, preview })
+    }
+    let entities = parse_message_entities(msg_cur)?
+    if (!entities.is_empty()) {
+        out.push(RichTdEvent.MessageEntitiesParsed { message_id, chat_id, entities })
     }
     let reactions = parse_interaction_reactions(msg_cur)?
     if (!reactions.is_empty()) {
@@ -739,6 +766,14 @@ priv fn parse_media_attachment(msg_cur: std.json.Cursor) -> MediaAttachment fail
                 parse_sticker_attachment(content_cur)?
             } else if (ct == "messageDocument") {
                 parse_document_attachment(content_cur)?
+            } else if (ct == "messageVideo") {
+                parse_video_attachment(content_cur)?
+            } else if (ct == "messageVideoNote") {
+                parse_video_note_attachment(content_cur)?
+            } else if (ct == "messageVoiceNote") {
+                parse_voice_note_attachment(content_cur)?
+            } else if (ct == "messageAudio") {
+                parse_audio_attachment(content_cur)?
             } else {
                 MediaAttachment {}
             }
@@ -808,6 +843,144 @@ priv fn select_best_photo_size(photo_cur: std.json.Cursor, kind: str) -> MediaAt
         best_any
     } else {
         MediaAttachment {}
+    }
+}
+
+priv fn parse_message_entities(msg_cur: std.json.Cursor) -> Vec<MessageEntity> fails { std.json.Bad } {
+    match msg_cur.opt_field("content")? {
+        .Some(content_cur) => {
+            if (content_cur.kind()? != .Object) {
+                return []
+            }
+            let ct = content_cur.str_or("@type", "")?
+            if (ct == "messageText") {
+                parse_formatted_text_entities(content_cur, "text")?
+            } else if (
+                ct == "messagePhoto"
+                || ct == "messageVideo"
+                || ct == "messageDocument"
+                || ct == "messageAnimation"
+                || ct == "messageAudio"
+            ) {
+                parse_formatted_text_entities(content_cur, "caption")?
+            } else {
+                []
+            }
+        }
+        .None => []
+    }
+}
+
+priv fn parse_formatted_text_entities(content_cur: std.json.Cursor, field: str) -> Vec<MessageEntity> fails { std.json.Bad } {
+    let out: Vec<MessageEntity> = []
+    let ft_cur = match content_cur.opt_field(field)? {
+        .Some(ft) => {
+            if (ft.kind()? == .Object) {
+                ft
+            } else {
+                return out
+            }
+        }
+        .None => return out
+    }
+    let body = ft_cur.str_or("text", "")?
+    match ft_cur.opt_field("entities")? {
+        .Some(arr_cur) => {
+            if (arr_cur.kind()? == .Array) {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(ent_cur) => {
+                            if (ent_cur.kind()? != .Object) {
+                                continue
+                            }
+                            let offset = ent_cur.i64_or("offset", 0)?
+                            let length = ent_cur.i64_or("length", 0)?
+                            match ent_cur.opt_field("type")? {
+                                .Some(type_cur) => {
+                                    if (type_cur.kind()? != .Object) {
+                                        continue
+                                    }
+                                    let et = type_cur.str_or("@type", "")?
+                                    let (raw_start, raw_end) = utf16_range_to_bytes(body, offset, length)
+                                    if (raw_end <= raw_start) {
+                                        continue
+                                    }
+                                    if (et == "textEntityTypePre") {
+                                        out.push(MessageEntity {
+                                            start_byte: raw_start,
+                                            end_byte: raw_end,
+                                            kind: TextEntityKind.Pre(""),
+                                        })
+                                        continue
+                                    }
+                                    if (et == "textEntityTypePreCode") {
+                                        let lang = type_cur.str_or("language", "")?.trim()
+                                        out.push(MessageEntity {
+                                            start_byte: raw_start,
+                                            end_byte: raw_end,
+                                            kind: TextEntityKind.Pre(lang),
+                                        })
+                                        continue
+                                    }
+                                    let (start_byte, end_byte) = trim_byte_span(body, raw_start, raw_end)
+                                    if (end_byte <= start_byte) {
+                                        continue
+                                    }
+                                    if (et == "textEntityTypeBold") {
+                                        out.push(MessageEntity { start_byte, end_byte, kind: TextEntityKind.Bold })
+                                    } else if (et == "textEntityTypeItalic") {
+                                        out.push(MessageEntity { start_byte, end_byte, kind: TextEntityKind.Italic })
+                                    } else if (et == "textEntityTypeCode") {
+                                        out.push(MessageEntity { start_byte, end_byte, kind: TextEntityKind.Code })
+                                    } else if (et == "textEntityTypeStrikethrough") {
+                                        out.push(MessageEntity { start_byte, end_byte, kind: TextEntityKind.Strikethrough })
+                                    } else if (et == "textEntityTypeMention") {
+                                        out.push(MessageEntity { start_byte, end_byte, kind: TextEntityKind.Mention })
+                                    } else if (et == "textEntityTypeHashtag") {
+                                        out.push(MessageEntity { start_byte, end_byte, kind: TextEntityKind.Hashtag })
+                                    } else if (et == "textEntityTypeUrl") {
+                                        let raw_slice = body[start_byte..end_byte].clone()
+                                        let url = normalize_link_url(raw_slice)
+                                        if (is_safe_http_url(url)) {
+                                            out.push(MessageEntity { start_byte, end_byte, kind: TextEntityKind.Url(url) })
+                                        }
+                                    } else if (et == "textEntityTypeTextUrl") {
+                                        let raw_url = type_cur.str_or("url", "")?.trim()
+                                        let url = normalize_link_url(raw_url)
+                                        if (is_safe_http_url(url)) {
+                                            out.push(MessageEntity { start_byte, end_byte, kind: TextEntityKind.Url(url) })
+                                        }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    sort_entities_by_start(mut out)
+    out
+}
+
+priv fn sort_entities_by_start(mut ents: Vec<MessageEntity>) {
+    let n = ents.len()
+    let i: u64 = 1
+    while i < n {
+        let key = ents[i].clone()
+        let j = i
+        while j > 0 && (ents[j - 1].start_byte > key.start_byte
+            || (ents[j - 1].start_byte == key.start_byte && ents[j - 1].end_byte < key.end_byte))
+        {
+            ents[j] = ents[j - 1].clone()
+            j -= 1
+        }
+        ents[j] = move key
+        i += 1
     }
 }
 
@@ -1167,17 +1340,176 @@ priv fn parse_document_attachment(content_cur: std.json.Cursor) -> MediaAttachme
         .None => return MediaAttachment {}
     }
     let file_name = d_cur.str_or("file_name", "")?
-    let (file_id, local_path) = parse_rich_file_field(d_cur, "document")?
-    let (_thumb_id, _thumb_path, width, height) = parse_rich_thumbnail(d_cur)?
+    let mime_type = d_cur.str_or("mime_type", "")?
+    let (file_id, local_path, size_bytes) = parse_rich_file_field_full(d_cur, "document")?
+    let (thumb_file_id, thumb_local_path, width, height) = parse_rich_thumbnail(d_cur)?
     if (file_id > 0 || !file_name.is_empty()) {
-        MediaAttachment { file_id, local_path, width, height, kind: "document", file_name }
+        MediaAttachment {
+            file_id,
+            local_path,
+            width,
+            height,
+            kind: "document",
+            file_name,
+            mime_type,
+            size_bytes,
+            thumb_file_id,
+            thumb_local_path,
+        }
+    } else {
+        MediaAttachment {}
+    }
+}
+
+priv fn parse_video_attachment(content_cur: std.json.Cursor) -> MediaAttachment fails { std.json.Bad } {
+    let v_cur = match content_cur.opt_field("video")? {
+        .Some(v) => {
+            if (v.kind()? == .Object) {
+                v
+            } else {
+                return MediaAttachment {}
+            }
+        }
+        .None => return MediaAttachment {}
+    }
+    let file_name = v_cur.str_or("file_name", "")?
+    let mime_type = v_cur.str_or("mime_type", "")?
+    let duration_secs = v_cur.i64_or("duration", 0)?.to_i32()
+    let v_width = v_cur.i64_or("width", 0)?
+    let v_height = v_cur.i64_or("height", 0)?
+    let (file_id, local_path, size_bytes) = parse_rich_file_field_full(v_cur, "video")?
+    let (thumb_file_id, thumb_local_path, thumb_w, thumb_h) = parse_rich_thumbnail(v_cur)?
+    let width = if (v_width > 0) { v_width } else { thumb_w }
+    let height = if (v_height > 0) { v_height } else { thumb_h }
+    if (file_id > 0 || thumb_file_id > 0 || !file_name.is_empty()) {
+        MediaAttachment {
+            file_id,
+            local_path,
+            width,
+            height,
+            kind: "video",
+            file_name,
+            mime_type,
+            size_bytes,
+            duration_secs,
+            thumb_file_id,
+            thumb_local_path,
+        }
+    } else {
+        MediaAttachment {}
+    }
+}
+
+priv fn parse_video_note_attachment(content_cur: std.json.Cursor) -> MediaAttachment fails { std.json.Bad } {
+    let v_cur = match content_cur.opt_field("video_note")? {
+        .Some(v) => {
+            if (v.kind()? == .Object) {
+                v
+            } else {
+                return MediaAttachment {}
+            }
+        }
+        .None => return MediaAttachment {}
+    }
+    let duration_secs = v_cur.i64_or("duration", 0)?.to_i32()
+    let length = v_cur.i64_or("length", 0)?
+    let (file_id, local_path, size_bytes) = parse_rich_file_field_full(v_cur, "video")?
+    let (thumb_file_id, thumb_local_path, thumb_w, thumb_h) = parse_rich_thumbnail(v_cur)?
+    let width = if (length > 0) { length } else { thumb_w }
+    let height = if (length > 0) { length } else { thumb_h }
+    if (file_id > 0 || thumb_file_id > 0) {
+        MediaAttachment {
+            file_id,
+            local_path,
+            width,
+            height,
+            kind: "video_note",
+            size_bytes,
+            duration_secs,
+            thumb_file_id,
+            thumb_local_path,
+        }
+    } else {
+        MediaAttachment {}
+    }
+}
+
+priv fn parse_voice_note_attachment(content_cur: std.json.Cursor) -> MediaAttachment fails { std.json.Bad } {
+    let vn_cur = match content_cur.opt_field("voice_note")? {
+        .Some(v) => {
+            if (v.kind()? == .Object) {
+                v
+            } else {
+                return MediaAttachment {}
+            }
+        }
+        .None => return MediaAttachment {}
+    }
+    let duration_secs = vn_cur.i64_or("duration", 0)?.to_i32()
+    let mime_type = vn_cur.str_or("mime_type", "")?
+    let waveform_b64 = vn_cur.str_or("waveform", "")?
+    let waveform = decode_tdlib_waveform(waveform_b64)
+    let (file_id, local_path, size_bytes) = parse_rich_file_field_full(vn_cur, "voice")?
+    if (file_id > 0 || duration_secs > 0 || !waveform.is_empty()) {
+        MediaAttachment {
+            file_id,
+            local_path,
+            kind: "voice_note",
+            mime_type,
+            size_bytes,
+            duration_secs,
+            waveform,
+        }
+    } else {
+        MediaAttachment {}
+    }
+}
+
+priv fn parse_audio_attachment(content_cur: std.json.Cursor) -> MediaAttachment fails { std.json.Bad } {
+    let a_cur = match content_cur.opt_field("audio")? {
+        .Some(a) => {
+            if (a.kind()? == .Object) {
+                a
+            } else {
+                return MediaAttachment {}
+            }
+        }
+        .None => return MediaAttachment {}
+    }
+    let duration_secs = a_cur.i64_or("duration", 0)?.to_i32()
+    let title = a_cur.str_or("title", "")?
+    let performer = a_cur.str_or("performer", "")?
+    let file_name = a_cur.str_or("file_name", "")?
+    let mime_type = a_cur.str_or("mime_type", "")?
+    let (file_id, local_path, size_bytes) = parse_rich_file_field_full(a_cur, "audio")?
+    let (thumb_file_id, thumb_local_path, width, height) = parse_rich_thumbnail_field(a_cur, "album_cover_thumbnail")?
+    if (file_id > 0 || !file_name.is_empty() || !title.is_empty()) {
+        MediaAttachment {
+            file_id,
+            local_path,
+            width,
+            height,
+            kind: "audio",
+            file_name,
+            mime_type,
+            size_bytes,
+            duration_secs,
+            thumb_file_id,
+            thumb_local_path,
+            performer,
+            title,
+        }
     } else {
         MediaAttachment {}
     }
 }
 
 priv fn parse_rich_thumbnail(parent_cur: std.json.Cursor) -> (i64, str, i64, i64) fails { std.json.Bad } {
-    match parent_cur.opt_field("thumbnail")? {
+    parse_rich_thumbnail_field(parent_cur, "thumbnail")?
+}
+
+priv fn parse_rich_thumbnail_field(parent_cur: std.json.Cursor, key: str) -> (i64, str, i64, i64) fails { std.json.Bad } {
+    match parent_cur.opt_field(key)? {
         .Some(t_cur) => {
             if (t_cur.kind()? != .Object) {
                 return (0, "", 0, 0)
@@ -1192,20 +1524,33 @@ priv fn parse_rich_thumbnail(parent_cur: std.json.Cursor) -> (i64, str, i64, i64
 }
 
 priv fn parse_rich_file_field(parent_cur: std.json.Cursor, key: str) -> (i64, str) fails { std.json.Bad } {
+    let (file_id, local_path, _size_bytes) = parse_rich_file_field_full(parent_cur, key)?
+    (file_id, local_path)
+}
+
+priv fn parse_rich_file_field_full(parent_cur: std.json.Cursor, key: str) -> (i64, str, i64) fails { std.json.Bad } {
     match parent_cur.opt_field(key)? {
         .Some(f_cur) => {
             if (f_cur.kind()? == .Object) {
-                parse_rich_file_info(f_cur)?
+                parse_rich_file_info_full(f_cur)?
             } else {
-                (0, "")
+                (0, "", 0)
             }
         }
-        .None => (0, "")
+        .None => (0, "", 0)
     }
 }
 
 priv fn parse_rich_file_info(f_cur: std.json.Cursor) -> (i64, str) fails { std.json.Bad } {
+    let (file_id, local_path, _size_bytes) = parse_rich_file_info_full(f_cur)?
+    (file_id, local_path)
+}
+
+priv fn parse_rich_file_info_full(f_cur: std.json.Cursor) -> (i64, str, i64) fails { std.json.Bad } {
     let file_id = f_cur.i64_or("id", 0)?
+    let expected = f_cur.i64_or("expected_size", 0)?
+    let size = f_cur.i64_or("size", 0)?
+    let size_bytes = if (expected > 0) { expected } else if (size > 0) { size } else { 0 }
     let local_path = ""
     match f_cur.opt_field("local")? {
         .Some(loc_cur) => {
@@ -1219,7 +1564,7 @@ priv fn parse_rich_file_info(f_cur: std.json.Cursor) -> (i64, str) fails { std.j
         }
         .None => {}
     }
-    (file_id, local_path)
+    (file_id, local_path, size_bytes)
 }
 
 priv fn parse_reply_to_message_id(msg_cur: std.json.Cursor) -> i64 fails { std.json.Bad } {
@@ -1281,6 +1626,60 @@ priv fn parse_prefixed_i64(extra: str, prefix: str) -> i64 {
         std.Malformed { .. } => 0
         std.Overflow { .. } => 0
     }
+}
+
+/// Splits `<prefix><a>:<b>` extras (such as `viewers:42:7`) into both ids.
+priv fn parse_prefixed_i64_pair(extra: str, prefix: str) -> (i64, i64) {
+    if (!extra.starts_with(prefix)) {
+        return (0, 0)
+    }
+    let rest = extra[prefix.len()..extra.len()]
+    let sep = rest.find(":") ?? rest.len()
+    if sep >= rest.len() {
+        return (parse_prefixed_i64(extra, prefix), 0)
+    }
+    let first = parse_i64_or_zero(rest[0..sep])
+    let second = parse_i64_or_zero(rest[sep + 1..rest.len()])
+    (first, second)
+}
+
+priv fn parse_i64_or_zero(text: str) -> i64 {
+    try {
+        std.num.parse_i64(text)?
+    } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn parse_message_viewers(cur: std.json.Cursor) -> Vec<MessageViewer> fails { std.json.Bad } {
+    let viewers: Vec<MessageViewer> = []
+    match cur.opt_field("viewers")? {
+        .Some(arr_cur) => {
+            if (arr_cur.kind()? == .Array) {
+                let iter = arr_cur
+                loop {
+                    match iter.next_elem()? {
+                        .Some(v_cur) => {
+                            if (v_cur.kind()? != .Object) {
+                                continue
+                            }
+                            let user_id = v_cur.i64_or("user_id", 0)?
+                            if (user_id != 0) {
+                                viewers.push(MessageViewer {
+                                    user_id,
+                                    view_date: v_cur.i64_or("view_date", 0)?,
+                                })
+                            }
+                        }
+                        .None => break
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    viewers
 }
 
 priv fn parse_chat_member_titles(cur: std.json.Cursor, creator_uid: i64) -> (Vec<UserAdminTitle>, i64) fails { std.json.Bad } {
@@ -1363,6 +1762,7 @@ priv fn parse_rich_message(c: std.json.Cursor) -> Message fails { std.json.Bad }
         }
         .None => ""
     }
+    let media_kind = parse_content_media_kind(c)?
     let sender_user_id = parse_rich_sender_user_id(c)?
     let sender_name = parse_rich_sender_name(c, is_outgoing)?
     Message {
@@ -1376,6 +1776,37 @@ priv fn parse_rich_message(c: std.json.Cursor) -> Message fails { std.json.Bad }
         edit_date,
         sender_tag,
         author_signature,
+        media_kind,
+    }
+}
+
+/// Returns the media kind stored on a message for its TDLib content type.
+pub fn parse_content_media_kind(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.opt_field("content")? {
+        .Some(content_cur) => {
+            if (content_cur.kind()? != .Object) {
+                return ""
+            }
+            let ct = content_cur.str_or("@type", "")?
+            if (ct == "messagePhoto") {
+                "photo"
+            } else if (ct == "messageVideo") {
+                "video"
+            } else if (ct == "messageSticker") {
+                "sticker"
+            } else if (ct == "messageDocument") {
+                "document"
+            } else if (ct == "messageVideoNote") {
+                "video_note"
+            } else if (ct == "messageVoiceNote") {
+                "voice_note"
+            } else if (ct == "messageAudio") {
+                "audio"
+            } else {
+                ""
+            }
+        }
+        .None => ""
     }
 }
 

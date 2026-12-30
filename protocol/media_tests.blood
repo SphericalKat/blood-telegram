@@ -275,7 +275,7 @@ test "parse_message_media_and_reply isolates malformed messages inside a batch" 
 test "parse_message_media_and_reply extracts url entities, text_url entities, fallback urls, and link preview" {
     let json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":701,\"chat_id\":42,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"Check https://example.com/a and Docs and plain http://blood-lang.org/guide.\",\"entities\":[{\"offset\":6,\"length\":21,\"type\":{\"@type\":\"textEntityTypeUrl\"}},{\"offset\":32,\"length\":4,\"type\":{\"@type\":\"textEntityTypeTextUrl\",\"url\":\"https://docs.example.org/start\"}},{\"offset\":0,\"length\":5,\"type\":{\"@type\":\"textEntityTypeTextUrl\",\"url\":\"javascript:alert(1)\"}}]},\"link_preview\":{\"url\":\"https://example.com/a\",\"display_url\":\"example.com/a\",\"site_name\":\"Example\",\"title\":\"Example Article\",\"description\":{\"text\":\"Short summary for preview card.\"},\"type\":{\"@type\":\"linkPreviewTypeArticle\",\"photo\":{\"sizes\":[{\"type\":\"m\",\"width\":320,\"height\":180,\"photo\":{\"id\":888,\"local\":{\"path\":\"/tmp/lp.jpg\",\"is_downloading_completed\":true}}},{\"type\":\"x\",\"width\":1280,\"height\":720,\"photo\":{\"id\":889,\"local\":{\"path\":\"/tmp/lp_big.jpg\",\"is_downloading_completed\":true}}}]}}}}}}"
     let evs = parse_message_media_and_reply(json)
-    assert evs.len() == 1
+    assert evs.len() == 2
     match evs[0] {
         RichTdEvent.MessageLinksParsed { message_id, chat_id, links, preview } => {
             assert message_id == 701
@@ -306,7 +306,7 @@ test "parse_message_media_and_reply handles UTF-16 entity offsets and video cove
     // Leading emoji "🔥" takes 2 UTF-16 code units (4 UTF-8 bytes), so " " is at 2 and URL starts at 3.
     let json = "{\"@type\":\"messages\",\"messages\":[{\"id\":702,\"chat_id\":42,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"🔥 https://video.example/watch\",\"entities\":[{\"offset\":3,\"length\":27,\"type\":{\"@type\":\"textEntityTypeUrl\"}}]},\"link_preview\":{\"url\":\"https://video.example/watch\",\"site_name\":\"VideoHost\",\"title\":\"Demo Clip\",\"description\":{\"text\":\"Watch now\"},\"type\":{\"@type\":\"linkPreviewTypeVideo\",\"cover\":{\"sizes\":[{\"type\":\"s\",\"width\":160,\"height\":90,\"photo\":{\"id\":901,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}}]}}}}}]}"
     let evs = parse_message_media_and_reply(json)
-    assert evs.len() == 1
+    assert evs.len() == 2
     match evs[0] {
         RichTdEvent.MessageLinksParsed { message_id, links, preview, .. } => {
             assert message_id == 702
@@ -404,4 +404,231 @@ test "parse_rich_td_event parses direct user responses for profile photo and bot
     let bot_evs = parse_message_media_and_reply(direct_user)
     assert bot_evs.len() == 1
     assert bot_evs[0] == RichTdEvent.UserBotFlagUpdated { user_id: 55, is_bot: true }
+}
+
+
+test "parse_message_media_and_reply parses video, video note, document, voice waveform, and audio metadata" {
+    // 5 bytes = 40 bits = 8 five-bit samples.
+    // Raw bytes [0x21, 0x08, 0xC6, 0x31, 0xFF] -> base64 "IQjGMf8="
+    // Sample 0 (bits 0..4 of 0x21): 0x01 = 1
+    // Sample 1 (bits 5..9): (0x21>>5)|(0x08<<3) = 1 | 64 = 65 -> & 31 = 1
+    let wf_decoded = decode_tdlib_waveform("IQjGMf8=")
+    assert wf_decoded.len() == 8
+    assert wf_decoded[0] == 1u8
+    assert wf_decoded[1] == 1u8
+    assert decode_tdlib_waveform("").is_empty()
+    assert decode_tdlib_waveform("!!!").is_empty()
+
+    let video_json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":801,\"chat_id\":42,\"content\":{\"@type\":\"messageVideo\",\"video\":{\"duration\":42,\"width\":1280,\"height\":720,\"file_name\":\"demo.mp4\",\"mime_type\":\"video/mp4\",\"thumbnail\":{\"width\":320,\"height\":180,\"file\":{\"id\":910,\"local\":{\"path\":\"/tmp/vthumb.jpg\",\"is_downloading_completed\":true}}},\"video\":{\"id\":911,\"expected_size\":8808038,\"size\":0,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}}}}}"
+    let video_evs = parse_message_media_and_reply(video_json)
+    assert video_evs.len() == 1
+    match video_evs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, media, .. } => {
+            assert message_id == 801
+            assert media.kind == "video"
+            assert media.file_id == 911
+            assert media.local_path == ""
+            assert media.file_name == "demo.mp4"
+            assert media.mime_type == "video/mp4"
+            assert media.size_bytes == 8808038
+            assert media.duration_secs == 42
+            assert media.width == 1280
+            assert media.height == 720
+            assert media.thumb_file_id == 910
+            assert media.thumb_local_path == "/tmp/vthumb.jpg"
+        }
+        _ => assert false
+    }
+
+    let doc_json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":802,\"chat_id\":42,\"content\":{\"@type\":\"messageDocument\",\"document\":{\"file_name\":\"report_q4.pdf\",\"mime_type\":\"application/pdf\",\"thumbnail\":{\"width\":90,\"height\":120,\"file\":{\"id\":920,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}},\"document\":{\"id\":921,\"expected_size\":2516582,\"local\":{\"path\":\"/tmp/report_q4.pdf\",\"is_downloading_completed\":true}}}}}}"
+    let doc_evs = parse_message_media_and_reply(doc_json)
+    assert doc_evs.len() == 1
+    match doc_evs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, media, .. } => {
+            assert message_id == 802
+            assert media.kind == "document"
+            assert media.file_id == 921
+            assert media.local_path == "/tmp/report_q4.pdf"
+            assert media.file_name == "report_q4.pdf"
+            assert media.mime_type == "application/pdf"
+            assert media.size_bytes == 2516582
+            assert media.thumb_file_id == 920
+        }
+        _ => assert false
+    }
+
+    let voice_json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":803,\"chat_id\":42,\"content\":{\"@type\":\"messageVoiceNote\",\"voice_note\":{\"duration\":18,\"waveform\":\"IQjGMf8=\",\"mime_type\":\"audio/ogg\",\"voice\":{\"id\":931,\"size\":48120,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}}}}}"
+    let voice_evs = parse_message_media_and_reply(voice_json)
+    assert voice_evs.len() == 1
+    match voice_evs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, media, .. } => {
+            assert message_id == 803
+            assert media.kind == "voice_note"
+            assert media.file_id == 931
+            assert media.duration_secs == 18
+            assert media.size_bytes == 48120
+            assert media.mime_type == "audio/ogg"
+            assert media.waveform.len() == 8
+        }
+        _ => assert false
+    }
+
+    let audio_json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":804,\"chat_id\":42,\"content\":{\"@type\":\"messageAudio\",\"audio\":{\"duration\":222,\"title\":\"Midnight Drive\",\"performer\":\"Synthwave Lab\",\"file_name\":\"midnight.mp3\",\"mime_type\":\"audio/mpeg\",\"album_cover_thumbnail\":{\"width\":160,\"height\":160,\"file\":{\"id\":940,\"local\":{\"path\":\"/tmp/cover.jpg\",\"is_downloading_completed\":true}}},\"audio\":{\"id\":941,\"expected_size\":5242880,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}}}}}"
+    let audio_evs = parse_message_media_and_reply(audio_json)
+    assert audio_evs.len() == 1
+    match audio_evs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, media, .. } => {
+            assert message_id == 804
+            assert media.kind == "audio"
+            assert media.file_id == 941
+            assert media.duration_secs == 222
+            assert media.title == "Midnight Drive"
+            assert media.performer == "Synthwave Lab"
+            assert media.file_name == "midnight.mp3"
+            assert media.size_bytes == 5242880
+            assert media.thumb_file_id == 940
+            assert media.thumb_local_path == "/tmp/cover.jpg"
+        }
+        _ => assert false
+    }
+
+    let vnote_json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":805,\"chat_id\":42,\"content\":{\"@type\":\"messageVideoNote\",\"video_note\":{\"duration\":12,\"length\":384,\"thumbnail\":{\"width\":160,\"height\":160,\"file\":{\"id\":950}},\"video\":{\"id\":951,\"size\":1200000}}}}}"
+    let vnote_evs = parse_message_media_and_reply(vnote_json)
+    assert vnote_evs.len() == 1
+    match vnote_evs[0] {
+        RichTdEvent.MessageMediaParsed { message_id, media, .. } => {
+            assert message_id == 805
+            assert media.kind == "video_note"
+            assert media.file_id == 951
+            assert media.duration_secs == 12
+            assert media.width == 384
+            assert media.height == 384
+            assert media.thumb_file_id == 950
+            assert media.size_bytes == 1200000
+        }
+        _ => assert false
+    }
+}
+
+test "parse_chat and updateChatReadInbox parse last_read_inbox_message_id" {
+    let chat_json = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":501,\"title\":\"Design\",\"unread_count\":4,\"last_read_inbox_message_id\":1200,\"last_read_outbox_message_id\":1150}}"
+    match parse_td_event(chat_json) {
+        TdEvent.ChatLoaded(c) => {
+            assert c.id == 501
+            assert c.unread_count == 4
+            assert c.last_read_inbox_id == 1200
+            assert c.last_read_outbox_id == 1150
+        }
+        _ => assert false
+    }
+
+    let read_inbox = "{\"@type\":\"updateChatReadInbox\",\"chat_id\":501,\"last_read_inbox_message_id\":1250,\"unread_count\":0}"
+    assert parse_rich_td_event(read_inbox) == RichTdEvent.ChatReadInbox {
+        chat_id: 501
+        last_read_inbox_message_id: 1250
+        unread_count: 0
+    }
+}
+
+test "parse_message_media_and_reply parses rich UTF-16 formatting entities including preCode" {
+    // 🔥 is 2 UTF-16 code units (4 UTF-8 bytes), followed by space (1 byte => byte 5).
+    let json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":801,\"chat_id\":42,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"🔥 bold ital code strike @alice #news https://ex.co\\nlet x = 1\",\"entities\":[{\"offset\":3,\"length\":4,\"type\":{\"@type\":\"textEntityTypeBold\"}},{\"offset\":8,\"length\":4,\"type\":{\"@type\":\"textEntityTypeItalic\"}},{\"offset\":13,\"length\":4,\"type\":{\"@type\":\"textEntityTypeCode\"}},{\"offset\":18,\"length\":6,\"type\":{\"@type\":\"textEntityTypeStrikethrough\"}},{\"offset\":25,\"length\":6,\"type\":{\"@type\":\"textEntityTypeMention\"}},{\"offset\":32,\"length\":5,\"type\":{\"@type\":\"textEntityTypeHashtag\"}},{\"offset\":38,\"length\":13,\"type\":{\"@type\":\"textEntityTypeUrl\"}},{\"offset\":52,\"length\":9,\"type\":{\"@type\":\"textEntityTypePreCode\",\"language\":\"rust\"}}]}}}}"
+    let evs = parse_message_media_and_reply(json)
+    let saw_entities = false
+    for i in 0..evs.len() {
+        match evs[i].clone() {
+            RichTdEvent.MessageEntitiesParsed { message_id, chat_id, entities } => {
+                saw_entities = true
+                assert message_id == 801
+                assert chat_id == 42
+                assert entities.len() == 8
+                assert entities[0] == MessageEntity { start_byte: 5u64, end_byte: 9u64, kind: TextEntityKind.Bold }
+                assert entities[1] == MessageEntity { start_byte: 10u64, end_byte: 14u64, kind: TextEntityKind.Italic }
+                assert entities[2] == MessageEntity { start_byte: 15u64, end_byte: 19u64, kind: TextEntityKind.Code }
+                assert entities[3] == MessageEntity { start_byte: 20u64, end_byte: 26u64, kind: TextEntityKind.Strikethrough }
+                assert entities[4] == MessageEntity { start_byte: 27u64, end_byte: 33u64, kind: TextEntityKind.Mention }
+                assert entities[5] == MessageEntity { start_byte: 34u64, end_byte: 39u64, kind: TextEntityKind.Hashtag }
+                assert entities[6] == MessageEntity { start_byte: 40u64, end_byte: 53u64, kind: TextEntityKind.Url("https://ex.co") }
+                assert entities[7] == MessageEntity { start_byte: 54u64, end_byte: 63u64, kind: TextEntityKind.Pre("rust") }
+            }
+            _ => {}
+        }
+    }
+    assert saw_entities
+}
+
+test "parse_message_media_and_reply parses photo caption formatting entities" {
+    let json = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":802,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"m\",\"width\":200,\"height\":200,\"photo\":{\"id\":66,\"local\":{\"path\":\"/tmp/c.jpg\",\"is_downloading_completed\":true}}}]},\"caption\":{\"text\":\"Hello #world\",\"entities\":[{\"offset\":0,\"length\":5,\"type\":{\"@type\":\"textEntityTypeBold\"}},{\"offset\":6,\"length\":6,\"type\":{\"@type\":\"textEntityTypeHashtag\"}}]}}}}"
+    let evs = parse_message_media_and_reply(json)
+    let saw_entities = false
+    for i in 0..evs.len() {
+        match evs[i].clone() {
+            RichTdEvent.MessageEntitiesParsed { message_id, entities, .. } => {
+                saw_entities = true
+                assert message_id == 802
+                assert entities.len() == 2
+                assert entities[0] == MessageEntity { start_byte: 0u64, end_byte: 5u64, kind: TextEntityKind.Bold }
+                assert entities[1] == MessageEntity { start_byte: 6u64, end_byte: 12u64, kind: TextEntityKind.Hashtag }
+            }
+            _ => {}
+        }
+    }
+    assert saw_entities
+}
+
+test "parse_rich_td_event parses messageViewers with @extra routing" {
+    let raw = "{\"@type\":\"messageViewers\",\"@extra\":\"viewers:42:7\",\"viewers\":[{\"@type\":\"messageViewer\",\"user_id\":11,\"view_date\":1700000100},{\"@type\":\"messageViewer\",\"user_id\":22,\"view_date\":1700000200},{\"@type\":\"messageViewer\",\"user_id\":33,\"view_date\":1700000300}]}"
+    assert parse_rich_td_event(raw) == RichTdEvent.MessageViewersLoaded {
+        chat_id: 42
+        message_id: 7
+        viewers: [
+            MessageViewer { user_id: 11, view_date: 1700000100 },
+            MessageViewer { user_id: 22, view_date: 1700000200 },
+            MessageViewer { user_id: 33, view_date: 1700000300 },
+        ]
+    }
+
+    let empty = "{\"@type\":\"messageViewers\",\"@extra\":\"viewers:5:6\",\"viewers\":[]}"
+    assert parse_rich_td_event(empty) == RichTdEvent.MessageViewersLoaded {
+        chat_id: 5
+        message_id: 6
+        viewers: []
+    }
+}
+
+test "messageViewers parsing drops anonymous viewers and tolerates missing routing" {
+    let anon = "{\"@type\":\"messageViewers\",\"@extra\":\"viewers:42:7\",\"viewers\":[{\"@type\":\"messageViewer\",\"user_id\":0,\"view_date\":1},{\"@type\":\"messageViewer\",\"user_id\":44}]}"
+    match parse_rich_td_event(anon) {
+        RichTdEvent.MessageViewersLoaded { chat_id, message_id, viewers } => {
+            assert chat_id == 42
+            assert message_id == 7
+            assert viewers.len() == 1
+            assert viewers[0].user_id == 44
+            assert viewers[0].view_date == 0
+        }
+        _ => assert false
+    }
+
+    let unrouted = "{\"@type\":\"messageViewers\",\"viewers\":[{\"@type\":\"messageViewer\",\"user_id\":9,\"view_date\":3}]}"
+    match parse_rich_td_event(unrouted) {
+        RichTdEvent.MessageViewersLoaded { chat_id, message_id, viewers } => {
+            assert chat_id == 0
+            assert message_id == 0
+            assert viewers.len() == 1
+        }
+        _ => assert false
+    }
+}
+
+test "parse_rich_td_event clears viewers loading on a viewers error" {
+    // TDLib reports unavailable viewers for old or large messages as an error with a `viewers:`
+    // extra; it must clear the loading state with an empty list rather than spin forever.
+    assert parse_rich_td_event("{\"@type\":\"error\",\"@extra\":\"viewers:-100123:99\",\"code\":400,\"message\":\"Message viewers unavailable\"}")
+        == RichTdEvent.MessageViewersLoaded { chat_id: -100123, message_id: 99, viewers: [] }
+
+    // Unrelated errors are not converted into viewer updates.
+    assert parse_rich_td_event("{\"@type\":\"error\",\"@extra\":\"admins:-100123\",\"code\":400,\"message\":\"Supergroup not found\"}")
+        == RichTdEvent.None
+    assert parse_rich_td_event("{\"@type\":\"error\",\"code\":400,\"message\":\"PHONE_NUMBER_INVALID\"}")
+        == RichTdEvent.None
 }

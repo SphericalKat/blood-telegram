@@ -143,31 +143,3 @@ test "next_avatar_downloads throttles in-flight count without lifetime cap" {
     let next_batch = next_avatar_downloads(mut s)
     assert next_batch.len() == 2
 }
-
-test "messages_cache round-trips user photo ids and paths without suppressing getUser" {
-    assert MAX_AVATAR_GPU_SLOTS == 120
-    assert MAX_MEDIA_GPU_SLOTS == 120
-
-    let live = new_app_state()
-    apply_event(mut live, TdEvent.ChatLoaded(Chat {
-        id: 500, title: "Team", last_message: "hi", unread_count: 0, order: 100
-    }))
-    let msgs: Vec<Message> = [
-        Message { id: 1, chat_id: 500, sender_name: "Ada", is_outgoing: false, text: "hi", date: 100, sender_user_id: 77 },
-    ]
-    apply_event(mut live, TdEvent.HistoryLoaded { chat_id: 500, messages: move msgs })
-    apply_event(mut live, TdEvent.UserLoaded { id: 77, display_name: "Ada Lovelace" })
-    apply_rich_event(mut live, RichTdEvent.UserPhotoUpdated { user_id: 77, photo_file_id: 777, local_path: "/tmp/u77.jpg" })
-
-    let json = encode_messages_cache(snapshot_messages_cache(live))
-    let restored = new_app_state()
-    apply_messages_cache(mut restored, decode_messages_cache(json))
-    select_chat(mut restored, 500)
-
-    assert restored.user_photo_file_ids.lookup(77) == .Some(777)
-    assert restored.file_paths.lookup(777) == .Some("/tmp/u77.jpg")
-    assert !restored.users_fetched_from_td.contains(77)
-    let reqs = next_user_profile_requests(mut restored, 16)
-    assert reqs.len() == 1
-    assert reqs[0] == 77
-}

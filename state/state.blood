@@ -12,16 +12,31 @@ pub const CHAT_LOAD_BATCH_LIMIT: i64 = 100
 pub const MAX_CHAT_LOAD_BATCHES: i64 = 20
 pub const CHAT_LIST_OVERSCAN_ABOVE: u64 = 12u64
 pub const CHAT_LIST_OVERSCAN_BELOW: u64 = 16u64
-pub const ANIM_TICK_INTERVAL_NS: u64 = 280_000_000u64
+pub const ANIM_TICK_INTERVAL_NS: u64 = 110_000_000u64
 pub const QUEUE_SCAN_INTERVAL_NS: u64 = 250_000_000u64
 pub const IMAGE_DECODE_BUDGET_NS: u64 = 3_000_000u64
 pub const MAX_DISK_IMAGE_DECODES_PER_TICK: u64 = 1u64
 pub const MAX_CACHE_HIT_UPLOADS_PER_TICK: u64 = 2u64
-pub const MESSAGES_CACHE_SAVE_INTERVAL_SECS: i64 = 20
-pub const MESSAGES_CACHE_SCROLL_IDLE_NS: u64 = 2_000_000_000u64
 pub const SCROLL_IMAGE_DEFER_NS: u64 = 150_000_000u64
 pub const SCROLL_JUMP_DURATION_NS: u64 = 340_000_000u64
+/// Incoming messages auto-scroll while the viewport is at or within this distance of the bottom.
+pub const AUTO_SCROLL_NEAR_BOTTOM_PT: f32 = 120.0
 pub const JUMP_HIGHLIGHT_DURATION_NS: u64 = 1_400_000_000u64
+pub const COPY_TOAST_DURATION_NS: u64 = 1_600_000_000u64
+/// Which editable field currently owns keyboard focus (synced by the app layer from the scene).
+pub const FOCUSED_INPUT_NONE: u8 = 0u8
+pub const FOCUSED_INPUT_SEARCH: u8 = 1u8
+pub const FOCUSED_INPUT_COMPOSER: u8 = 2u8
+pub const FOCUSED_INPUT_CHAT_SEARCH: u8 = 3u8
+pub const MAX_LIGHTBOX_W: u32 = 1920u32
+pub const MAX_LIGHTBOX_H: u32 = 1280u32
+pub const LIGHTBOX_SAVE_STATUS_DURATION_NS: u64 = 3_000_000_000u64
+
+@derive(Copy, Eq)
+pub struct LightboxPosition {
+    index: u64 = 0u64
+    total: u64 = 0u64
+}
 
 @derive(Copy, Eq)
 pub struct ChatWindow {
@@ -165,23 +180,28 @@ pub fn should_advance_anim_tick(
     last_anim_ns == 0u64 || (now_ns >= last_anim_ns && now_ns - last_anim_ns >= ANIM_TICK_INTERVAL_NS)
 }
 
-pub fn should_save_messages_cache(
-    dirty: bool,
-    now_unix: i64,
-    last_save_unix: i64,
-    now_ns: u64,
-    last_scroll_activity_ns: u64,
-) -> bool {
-    if !dirty {
-        return false
+/// Returns true while a visible animation or transient banner needs active frame pacing.
+/// True idle (no scene motion, scrolling, typing, toast, or highlight) stays on the slow poll.
+pub fn has_active_animation(s: AppState, now_ns: u64, scene_wants_frame: bool) -> bool {
+    if scene_wants_frame || s.scroll_anim_active || s.smooth_scroll_to_bottom {
+        return true
     }
-    if now_unix - last_save_unix < MESSAGES_CACHE_SAVE_INTERVAL_SECS {
-        return false
+    if is_scroll_active(now_ns, s.last_scroll_activity_ns) {
+        return true
     }
-    if last_scroll_activity_ns > 0u64 && now_ns >= last_scroll_activity_ns && now_ns - last_scroll_activity_ns < MESSAGES_CACHE_SCROLL_IDLE_NS {
-        return false
+    if !s.reduced_motion && has_visible_typing_indicator(s) {
+        return true
     }
-    true
+    if !s.copied_toast.is_empty() && s.copied_toast_until_ns > now_ns {
+        return true
+    }
+    if !s.lightbox_save_status.is_empty() && s.lightbox_save_status_until_ns > now_ns {
+        return true
+    }
+    if s.highlighted_msg_id is .Some(_) && s.highlight_until_ns > now_ns {
+        return true
+    }
+    false
 }
 
 @derive(Eq)
@@ -201,6 +221,9 @@ pub struct AppState {
     users_by_id: Map<i64, str> = Map.new()
     my_user_id: i64 = 0
     users_fetched_from_td: Set<i64> = Set.new()
+    /// Chats TDLib has announced via `updateNewChat` this session. Restored cache chats are
+    /// excluded so background metadata fetches never race ahead of TDLib's session state.
+    td_known_chats: Set<i64> = Set.new()
     file_paths: Map<i64, str> = Map.new()
     file_downloads_requested: Set<i64> = Set.new()
     avatar_dl_in_flight: Set<i64> = Set.new()
@@ -224,6 +247,9 @@ pub struct AppState {
     archived_chat_batches_loaded: i64 = 0
     composer_text: str = ""
     status_banner: str = ""
+    copied_toast: str = ""
+    copied_toast_until_ns: u64 = 0u64
+    focused_input: u8 = 0u8
     dark_mode: bool = true
     platform: PlatformStyle = .MacOs
     search_query: str = ""
@@ -242,8 +268,6 @@ pub struct AppState {
     storage_optimizer_sent: bool = false
     chats_requested: bool = false
     ui_cache_dirty: bool = false
-    messages_cache_dirty: bool = false
-    messages_cache_last_save_unix: i64 = 0
     needs_older_history_chat: Option<i64> = .None
     restored_chat_pending_open: Option<i64> = .None
     typing_cooldown_ticks: i64 = 0
@@ -251,12 +275,29 @@ pub struct AppState {
     tz_offset_secs: i64 = 0
     pending_clipboard_text: Option<str> = .None
     pending_open_url: Option<str> = .None
+    pending_open_media_file_id: i64 = 0
+    pending_open_media_msg_id: i64 = 0
+    pending_open_media_is_voice: bool = false
+    pending_open_media_path: str = ""
+    downloading_media_file_ids: Set<i64> = Set.new()
+    playing_voice_msg_id: Option<i64> = .None
+    pending_play_voice_path: Option<str> = .None
+    pending_play_voice_msg_id: i64 = 0
+    pending_stop_voice: bool = false
     pending_photo: Option<PendingPhotoAttachment> = .None
     pending_paste_image: bool = false
     pending_pick_image: bool = false
     pending_release_raw_ids: Vec<u32> = []
+    lightbox_chat_id: Option<i64> = .None
+    lightbox_msg_id: Option<i64> = .None
+    lightbox_raw_image: u32 = 0u32
+    lightbox_loaded_file_id: i64 = 0
+    lightbox_save_status: str = ""
+    lightbox_save_status_until_ns: u64 = 0u64
+    pending_save_lightbox: bool = false
     stick_to_bottom: bool = true
     smooth_scroll_to_bottom: bool = false
+    pending_auto_scroll_frames: u8 = 0u8
     scroll_needs_initial_bottom: bool = true
     snap_bottom_before_paint: bool = false
     pending_prepend_anchor_chat: Option<i64> = .None
@@ -271,6 +312,7 @@ pub struct AppState {
     pending_jump_fetch_requested: bool = false
     highlighted_msg_id: Option<i64> = .None
     highlight_until_ns: u64 = 0u64
+    opened_unread_anchor_id: i64 = 0
     show_scroll_to_bottom_fab: bool = false
     reduced_motion: bool = false
     trace_scroll: bool = false
@@ -324,6 +366,7 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                 s.chat_head_synced = Set.new()
                 s.history_request_from_id = Map.new()
                 s.users_fetched_from_td = Set.new()
+                s.td_known_chats = Set.new()
                 s.avatar_dl_in_flight = Set.new()
                 s.avatar_dl_started_tick = Map.new()
                 s.needs_older_history_chat = .None
@@ -332,15 +375,19 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                 s.pending_prepend_anchor_frames = 0u8
                 s.scroll_needs_initial_bottom = true
                 s.smooth_scroll_to_bottom = false
+                s.pending_auto_scroll_frames = 0u8
                 s.snap_bottom_before_paint = false
                 clear_jump_state(mut s)
                 s.highlighted_msg_id = .None
                 s.highlight_until_ns = 0u64
+                stop_voice_playback_state(mut s)
+                s.opened_unread_anchor_id = 0
             }
             s.auth = move next_auth
             s.status_banner = ""
         }
         TdEvent.ChatLoaded(chat) => {
+            let _ = s.td_known_chats.insert(chat.id)
             let prev_fid: i64 = match find_chat_by_id(s, chat.id) {
                 .Some(prev) => prev.photo_file_id
                 .None => 0
@@ -376,6 +423,7 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                 last_message_is_outgoing: chat.last_message_is_outgoing,
                 last_message_sender_id: chat.last_message_sender_id,
                 last_read_outbox_id: chat.last_read_outbox_id,
+                last_read_inbox_id: chat.last_read_inbox_id,
                 is_muted: chat.is_muted,
                 is_pinned: chat.is_pinned,
                 is_archived: chat.is_archived,
@@ -397,7 +445,6 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
             } else {
                 sort_chats_desc(mut s.chats)
             }
-            s.messages_cache_dirty = true
             s.queues_dirty = true
             s.images_dirty = true
         }
@@ -430,7 +477,6 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                     sort_chats_desc(mut s.chats)
                 }
             }
-            s.messages_cache_dirty = true
             s.queues_dirty = true
         }
         TdEvent.HistoryLoaded { chat_id, messages } => {
@@ -450,9 +496,7 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                     }
                 } else {
                     let added = merge_history_messages(mut s, chat_id, move messages)
-                    if (added > 0) {
-                        s.messages_cache_dirty = true
-                    } else if (!is_initial_from_zero && !awaiting_around) {
+                    if (added <= 0 && !is_initial_from_zero && !awaiting_around) {
                         let _ = s.history_exhausted.insert(chat_id)
                     }
                 }
@@ -468,24 +512,36 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
         TdEvent.HistoryLocalLoaded { chat_id, messages } => {
             // Instant local SQLite history never clears remote in-flight or marks exhaustion.
             if (chat_id != 0 && !messages.is_empty()) {
-                let added = merge_history_messages(mut s, chat_id, move messages)
-                if (added > 0) {
-                    s.messages_cache_dirty = true
-                }
+                let _ = merge_history_messages(mut s, chat_id, move messages)
             }
         }
         TdEvent.UserLoaded { id, display_name } => {
             if (id != 0 && !display_name.is_empty()) {
                 s.users_by_id.insert(id, move display_name)
-                s.messages_cache_dirty = true
             }
         }
         TdEvent.FileUpdated { file_id, local_path, downloaded } => {
             if (file_id > 0 && downloaded && !local_path.is_empty()) {
                 clear_avatar_dl_tracking(mut s, file_id)
+                let _ = s.downloading_media_file_ids.remove(file_id)
                 s.file_paths.insert(file_id, local_path.clone())
                 mark_media_file_ready(mut s.rich, file_id, local_path.clone())
                 mark_picker_file_ready(mut s.picker, file_id, local_path.clone())
+                if (s.pending_open_media_file_id == file_id) {
+                    let target_msg_id = s.pending_open_media_msg_id
+                    let is_voice = s.pending_open_media_is_voice
+                    s.pending_open_media_file_id = 0
+                    s.pending_open_media_msg_id = 0
+                    s.pending_open_media_is_voice = false
+                    if (is_voice) {
+                        s.playing_voice_msg_id = .Some(target_msg_id)
+                        s.pending_play_voice_path = .Some(local_path.clone())
+                        s.pending_play_voice_msg_id = target_msg_id
+                        s.pending_stop_voice = false
+                    } else {
+                        s.pending_open_media_path = local_path.clone()
+                    }
+                }
                 s.images_dirty = true
                 for i in 0..s.chats.len() {
                     if (s.chats[i].photo_file_id == file_id) {
@@ -504,21 +560,33 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                             last_message_sender_id: cur.last_message_sender_id,
                             last_message_sending_state: cur.last_message_sending_state,
                             last_read_outbox_id: cur.last_read_outbox_id,
+                            last_read_inbox_id: cur.last_read_inbox_id,
                             is_muted: cur.is_muted,
                             is_pinned: cur.is_pinned,
                             is_archived: cur.is_archived,
                             chat_kind: cur.chat_kind,
                             group_id: cur.group_id,
                         }
-                        s.messages_cache_dirty = true
                     }
                 }
             } else if (file_id > 0 && !downloaded) {
+                let _ = s.downloading_media_file_ids.remove(file_id)
+                if (s.pending_open_media_file_id == file_id) {
+                    s.pending_open_media_file_id = 0
+                    s.pending_open_media_msg_id = 0
+                    s.pending_open_media_is_voice = false
+                }
                 handle_avatar_download_stopped(mut s, file_id)
             }
         }
         TdEvent.FileDownloadStopped { file_id } => {
             if (file_id > 0) {
+                let _ = s.downloading_media_file_ids.remove(file_id)
+                if (s.pending_open_media_file_id == file_id) {
+                    s.pending_open_media_file_id = 0
+                    s.pending_open_media_msg_id = 0
+                    s.pending_open_media_is_voice = false
+                }
                 handle_avatar_download_stopped(mut s, file_id)
             }
         }
@@ -566,13 +634,13 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                         last_message_sender_id: cur.last_message_sender_id,
                         last_message_sending_state: cur.last_message_sending_state,
                         last_read_outbox_id: cur.last_read_outbox_id,
+                        last_read_inbox_id: cur.last_read_inbox_id,
                         is_muted: cur.is_muted,
                         is_pinned: cur.is_pinned,
                         is_archived: cur.is_archived,
                         chat_kind: cur.chat_kind,
                         group_id: cur.group_id,
                     }
-                    s.messages_cache_dirty = true
                     break
                 }
             }
@@ -586,19 +654,33 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
             let send_state = msg.sending_state
             let preview = msg.text.clone()
             let next_date: Option<i64> = if (msg_date > 0) { .Some(msg_date) } else { .None }
-            if (is_out && s.selected_chat_id == .Some(chat_id)) {
-                s.stick_to_bottom = true
-                if s.last_scroll_chat_id == chat_id && s.last_scroll_most > 0.0 {
-                    s.smooth_scroll_to_bottom = true
+            if s.selected_chat_id == .Some(chat_id) {
+                if is_out {
+                    s.stick_to_bottom = true
+                    if !s.scroll_needs_initial_bottom {
+                        s.smooth_scroll_to_bottom = true
+                        s.pending_auto_scroll_frames = 8u8
+                    }
+                } else {
+                    let near_bottom = s.scroll_needs_initial_bottom
+                        || (s.last_scroll_chat_id == chat_id
+                            && (s.stick_to_bottom
+                                || (s.last_scroll_most - s.last_scroll_y) <= AUTO_SCROLL_NEAR_BOTTOM_PT))
+                    if near_bottom {
+                        s.stick_to_bottom = true
+                        if !s.scroll_needs_initial_bottom {
+                            s.smooth_scroll_to_bottom = true
+                            s.pending_auto_scroll_frames = 8u8
+                        }
+                    }
                 }
-            } else if (s.selected_chat_id == .Some(chat_id) && s.stick_to_bottom && s.last_scroll_chat_id == chat_id && s.last_scroll_most > 0.0) {
-                s.smooth_scroll_to_bottom = true
             }
             let existing = s.messages_by_chat.remove(chat_id)
             let list = match move existing {
                 .Some(xs) => move xs
                 .None => []
             }
+            ensure_message_media_kind_registered(mut s, msg_id, msg.media_kind)
             let _ = upsert_message(mut list, move msg)
             sort_messages_asc(mut list)
             s.messages_by_chat.insert(chat_id, move list)
@@ -615,7 +697,6 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                 update_chat_fields(mut s.chats, chat_id, .Some(preview), .None, .None, next_date)
                 update_chat_last_message_meta(mut s.chats, chat_id, msg_id, is_out, sender_uid, send_state)
             }
-            s.messages_cache_dirty = true
         }
         TdEvent.MessageSendSucceeded { old_message_id, message } => {
             replace_sent_message(mut s, old_message_id, move message)
@@ -633,6 +714,7 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                 sender_tag: message.sender_tag,
                 author_signature: message.author_signature,
                 sending_state: SendingState.Failed,
+                media_kind: message.media_kind,
             }
             replace_sent_message(mut s, old_message_id, move failed_msg)
             if (!error_message.is_empty()) {
@@ -686,7 +768,11 @@ pub fn apply_rich_event(mut s: AppState, move ev: RichTdEvent) {
         RichTdEvent.ChatReadOutbox { chat_id, last_read_outbox_message_id } => {
             set_last_read_outbox(mut s.rich, chat_id, last_read_outbox_message_id)
             update_chat_last_read_outbox(mut s.chats, chat_id, last_read_outbox_message_id)
-            s.messages_cache_dirty = true
+        }
+        RichTdEvent.ChatReadInbox { chat_id, last_read_inbox_message_id, unread_count: _ } => {
+            if (last_read_inbox_message_id > 0) {
+                update_chat_last_read_inbox(mut s.chats, chat_id, last_read_inbox_message_id)
+            }
         }
         RichTdEvent.ChatFoldersUpdated { folders } => {
             let tabs: Vec<FolderTab> = []
@@ -724,6 +810,14 @@ pub fn apply_rich_event(mut s: AppState, move ev: RichTdEvent) {
                     height: media.height,
                     kind: media.kind,
                     file_name: media.file_name,
+                    mime_type: media.mime_type,
+                    size_bytes: media.size_bytes,
+                    duration_secs: media.duration_secs,
+                    thumb_file_id: media.thumb_file_id,
+                    thumb_local_path: media.thumb_local_path,
+                    waveform: move media.waveform,
+                    performer: media.performer,
+                    title: media.title,
                 })
             }
         }
@@ -734,6 +828,11 @@ pub fn apply_rich_event(mut s: AppState, move ev: RichTdEvent) {
             match move preview {
                 .Some(lp) => set_message_link_preview(mut s.rich, message_id, move lp)
                 .None => {}
+            }
+        }
+        RichTdEvent.MessageEntitiesParsed { message_id, chat_id: _, entities } => {
+            if (!entities.is_empty()) {
+                set_message_entities(mut s.rich, message_id, move entities)
             }
         }
         RichTdEvent.MessageEdited { chat_id, message_id, new_text } => {
@@ -758,7 +857,6 @@ pub fn apply_rich_event(mut s: AppState, move ev: RichTdEvent) {
                         let _ = s.file_downloads_requested.remove(photo_file_id)
                         clear_avatar_dl_tracking(mut s, photo_file_id)
                     }
-                    s.messages_cache_dirty = true
                 }
                 s.user_photo_file_ids.insert(user_id, photo_file_id)
                 let _ = s.users_fetched_from_td.insert(user_id)
@@ -836,6 +934,9 @@ pub fn apply_rich_event(mut s: AppState, move ev: RichTdEvent) {
         RichTdEvent.UserBotFlagUpdated { user_id, is_bot } => {
             set_user_is_bot(mut s.rich, user_id, is_bot)
         }
+        RichTdEvent.MessageViewersLoaded { chat_id: _, message_id, viewers } => {
+            set_message_viewers(mut s.rich, message_id, move viewers)
+        }
         RichTdEvent.MessageEditDateUpdated { chat_id, message_id, edit_date } => {
             set_message_edit_date(mut s, chat_id, message_id, edit_date)
         }
@@ -865,12 +966,12 @@ pub fn set_message_edit_date(mut s: AppState, chat_id: i64, message_id: i64, edi
                         sender_tag: cur.sender_tag,
                         author_signature: cur.author_signature,
                         sending_state: cur.sending_state,
+                        media_kind: cur.media_kind,
                     }
                     break
                 }
             }
             s.messages_by_chat.insert(chat_id, move xs)
-            s.messages_cache_dirty = true
         }
         .None => {}
     }
@@ -898,12 +999,12 @@ pub fn edit_message_text(mut s: AppState, chat_id: i64, message_id: i64, new_tex
                         sender_tag: cur.sender_tag,
                         author_signature: cur.author_signature,
                         sending_state: cur.sending_state,
+                        media_kind: cur.media_kind,
                     }
                     break
                 }
             }
             s.messages_by_chat.insert(chat_id, move xs)
-            s.messages_cache_dirty = true
         }
         .None => {}
     }
@@ -927,7 +1028,6 @@ pub fn delete_messages_local(mut s: AppState, chat_id: i64, move message_ids: Ve
                 }
             }
             s.messages_by_chat.insert(chat_id, move kept)
-            s.messages_cache_dirty = true
         }
         .None => {}
     }
@@ -985,11 +1085,81 @@ pub fn search_messages_local(s: AppState, query: str) -> Vec<Message> {
     out
 }
 
+pub fn stop_voice_playback_state(mut s: AppState) {
+    s.playing_voice_msg_id = .None
+    s.pending_play_voice_path = .None
+    s.pending_play_voice_msg_id = 0
+    s.pending_stop_voice = true
+    s.pending_open_media_file_id = 0
+    s.pending_open_media_msg_id = 0
+    s.pending_open_media_is_voice = false
+}
+
+/// Handles a user click on a video, document, voice note, or audio card.
+/// Returns `Some(file_id)` when TDLib should download the file on demand, or `None` when
+/// playback/opening was queued immediately or active voice playback was toggled off.
+pub fn request_open_media_file(mut s: AppState, msg_id: i64) -> Option<i64> {
+    let (file_id, kind, direct_path) = match s.rich.media_by_msg.get_view(msg_id) {
+        .Some(m) => (m.file_id, m.kind.clone(), m.local_path.clone())
+        .None => return .None
+    }
+    if (file_id <= 0) {
+        return .None
+    }
+    let is_voice = kind == "voice_note" || kind == "audio"
+    if (is_voice && s.playing_voice_msg_id == .Some(msg_id)) {
+        s.playing_voice_msg_id = .None
+        s.pending_play_voice_path = .None
+        s.pending_play_voice_msg_id = 0
+        s.pending_stop_voice = true
+        if (s.pending_open_media_file_id == file_id) {
+            s.pending_open_media_file_id = 0
+            s.pending_open_media_msg_id = 0
+            s.pending_open_media_is_voice = false
+        }
+        return .None
+    }
+    let local_path = if (!direct_path.is_empty()) {
+        direct_path
+    } else {
+        match s.rich.media_file_paths.lookup(file_id) {
+            .Some(known) => known
+            .None => ""
+        }
+    }
+    if (!local_path.is_empty()) {
+        let _ = s.downloading_media_file_ids.remove(file_id)
+        if (s.pending_open_media_file_id == file_id) {
+            s.pending_open_media_file_id = 0
+            s.pending_open_media_msg_id = 0
+            s.pending_open_media_is_voice = false
+        }
+        if (is_voice) {
+            s.playing_voice_msg_id = .Some(msg_id)
+            s.pending_play_voice_path = .Some(move local_path)
+            s.pending_play_voice_msg_id = msg_id
+            s.pending_stop_voice = false
+        } else {
+            s.pending_open_media_path = move local_path
+        }
+        return .None
+    }
+    s.pending_open_media_file_id = file_id
+    s.pending_open_media_msg_id = msg_id
+    s.pending_open_media_is_voice = is_voice
+    let _ = s.downloading_media_file_ids.insert(file_id)
+    .Some(file_id)
+}
+
 pub fn select_chat(mut s: AppState, chat_id: i64) {
+    if (s.selected_chat_id != .Some(chat_id)) {
+        stop_voice_playback_state(mut s)
+    }
     s.selected_chat_id = .Some(chat_id)
     s.status_banner = ""
     s.stick_to_bottom = true
     s.smooth_scroll_to_bottom = false
+    s.pending_auto_scroll_frames = 0u8
     s.scroll_needs_initial_bottom = true
     s.snap_bottom_before_paint = false
     s.pending_prepend_anchor_chat = .None
@@ -998,12 +1168,17 @@ pub fn select_chat(mut s: AppState, chat_id: i64) {
     clear_jump_state(mut s)
     s.highlighted_msg_id = .None
     s.highlight_until_ns = 0u64
+    s.opened_unread_anchor_id = match find_chat_by_id(s, chat_id) {
+        .Some(c) if c.unread_count > 0 && c.last_read_inbox_id > 0 => c.last_read_inbox_id
+        _ => 0
+    }
     s.show_scroll_to_bottom_fab = false
     s.last_scroll_y = 0.0
     s.last_scroll_most = 0.0
     s.last_scroll_chat_id = 0
     s.needs_older_history_chat = .None
     s.rich.hovered_or_active_msg_id = 0
+    close_lightbox(mut s)
     close_context_menu(mut s.rich)
     cancel_composer_mode(mut s.rich)
     if (s.rich.chat_search_open) {
@@ -1021,6 +1196,7 @@ pub fn clear_jump_state(mut s: AppState) {
     s.pending_jump_chat_id = .None
     s.pending_jump_msg_id = 0
     s.pending_jump_fetch_requested = false
+    s.pending_auto_scroll_frames = 0u8
 }
 
 /// Arms a smooth jump (and highlight flash) to `target_msg_id` in the active chat.
@@ -1036,6 +1212,7 @@ pub fn request_jump_to_message(mut s: AppState, target_msg_id: i64) -> bool {
     s.status_banner = ""
     s.stick_to_bottom = false
     s.smooth_scroll_to_bottom = false
+    s.pending_auto_scroll_frames = 0u8
     s.scroll_needs_initial_bottom = false
     s.snap_bottom_before_paint = false
     s.pending_prepend_anchor_chat = .None
@@ -1071,6 +1248,29 @@ pub fn set_composer_text(mut s: AppState, text: str) {
 
 pub fn clear_status(mut s: AppState) {
     s.status_banner = ""
+}
+
+/// Shows a short floating copy-confirmation toast. The controller arms the deadline on the next tick.
+pub fn show_copy_toast(mut s: AppState, text: str) {
+    s.copied_toast = text.clone()
+    s.copied_toast_until_ns = 0u64
+}
+
+/// Arms the toast deadline once, then clears the toast when its lifetime elapses.
+pub fn tick_copy_toast(mut s: AppState, now_ns: u64) -> bool {
+    if s.copied_toast.is_empty() {
+        return false
+    }
+    if s.copied_toast_until_ns == 0u64 {
+        s.copied_toast_until_ns = now_ns + COPY_TOAST_DURATION_NS
+        return false
+    }
+    if now_ns >= s.copied_toast_until_ns {
+        s.copied_toast = ""
+        s.copied_toast_until_ns = 0u64
+        return true
+    }
+    false
 }
 
 pub fn toggle_theme(mut s: AppState) {
@@ -1295,141 +1495,6 @@ pub fn reset_chat_batch_counters(mut s: AppState) {
     s.archived_chat_batches_loaded = 0
 }
 
-pub fn snapshot_messages_cache(s: AppState) -> MessagesSnapshot {
-    // Only clone the bounded slices that `encode_messages_cache` actually writes.
-    let chats: Vec<Chat> = []
-    for i in 0..s.chats.len() {
-        if i >= MAX_CACHED_CHAT_LIST {
-            break
-        }
-        chats.push(s.chats[i].clone())
-    }
-    let messages_by_chat: Map<i64, Vec<Message>> = Map.new()
-    let emitted_msg_chats: u64 = 0u64
-    for i in 0..chats.len() {
-        if emitted_msg_chats >= MAX_CACHED_MESSAGE_CHATS {
-            break
-        }
-        let cid = chats[i].id
-        match s.messages_by_chat.get_view(cid) {
-            .Some(xs) if !xs.is_empty() => {
-                let start = if xs.len() > MAX_CACHED_MSGS_PER_CHAT {
-                    xs.len() - MAX_CACHED_MSGS_PER_CHAT
-                } else {
-                    0u64
-                }
-                let copy: Vec<Message> = []
-                for j in start..xs.len() {
-                    copy.push(xs[j].clone())
-                }
-                messages_by_chat.insert(cid, move copy)
-                emitted_msg_chats += 1u64
-            }
-            _ => {}
-        }
-    }
-    let users_by_id: Map<i64, str> = Map.new()
-    let ukeys = s.users_by_id.keys_view()
-    for i in 0..ukeys.len() {
-        if i >= MAX_CACHED_USERS {
-            break
-        }
-        let uid = ukeys[i]
-        match s.users_by_id.lookup(uid) {
-            .Some(name) if !name.is_empty() => {
-                users_by_id.insert(uid, move name)
-            }
-            _ => {}
-        }
-    }
-    let user_photo_file_ids: Map<i64, i64> = Map.new()
-    let user_photo_paths: Map<i64, str> = Map.new()
-    let pkeys = s.user_photo_file_ids.keys_view()
-    for i in 0..pkeys.len() {
-        if i >= MAX_CACHED_USERS {
-            break
-        }
-        let uid = pkeys[i]
-        let fid = s.user_photo_file_ids.lookup(uid) ?? 0
-        if fid > 0 {
-            user_photo_file_ids.insert(uid, fid)
-            match s.file_paths.lookup(fid) {
-                .Some(path) if !path.is_empty() => {
-                    user_photo_paths.insert(uid, move path)
-                }
-                _ => {}
-            }
-        }
-    }
-    MessagesSnapshot { chats, messages_by_chat, users_by_id, user_photo_file_ids, user_photo_paths }
-}
-
-pub fn apply_messages_cache(mut s: AppState, move snap: MessagesSnapshot) {
-    for i in 0..snap.chats.len() {
-        let chat = snap.chats[i].clone()
-        if (chat.photo_file_id > 0 && !chat.photo_local_path.is_empty()) {
-            s.file_paths.insert(chat.photo_file_id, chat.photo_local_path.clone())
-        }
-        if (chat.is_muted) {
-            set_chat_muted(mut s.rich, chat.id, true)
-        }
-        if (chat.is_pinned) {
-            set_chat_pinned(mut s.rich, chat.id, true)
-        }
-        if (chat.last_read_outbox_id > 0) {
-            set_last_read_outbox(mut s.rich, chat.id, chat.last_read_outbox_id)
-        }
-        if (find_chat_by_id(s, chat.id) is .None) {
-            s.chats.push(move chat)
-        }
-    }
-    sort_chats_desc(mut s.chats)
-
-    let ukeys = snap.users_by_id.keys_view()
-    for i in 0..ukeys.len() {
-        let uid = ukeys[i]
-        if (!s.users_by_id.contains(uid)) {
-            match snap.users_by_id.lookup(uid) {
-                .Some(name) if !name.is_empty() => {
-                    s.users_by_id.insert(uid, move name)
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Restore cached user photo IDs/paths without marking users_fetched_from_td so TDLib refreshes them on launch.
-    let pkeys = snap.user_photo_file_ids.keys_view()
-    for i in 0..pkeys.len() {
-        let uid = pkeys[i]
-        let fid = snap.user_photo_file_ids.lookup(uid) ?? 0
-        if fid > 0 {
-            if (!s.user_photo_file_ids.contains(uid)) {
-                s.user_photo_file_ids.insert(uid, fid)
-            }
-            if (!s.file_paths.contains(fid)) {
-                match snap.user_photo_paths.lookup(uid) {
-                    .Some(path) if !path.is_empty() => {
-                        s.file_paths.insert(fid, move path)
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let mkeys = snap.messages_by_chat.keys_view().to_vec()
-    for i in 0..mkeys.len() {
-        let cid = mkeys[i]
-        match snap.messages_by_chat.remove(cid) {
-            .Some(msgs) if !msgs.is_empty() => {
-                let _ = merge_history_messages(mut s, cid, move msgs)
-            }
-            _ => {}
-        }
-    }
-}
-
 pub fn reset_chat_auto_pages(mut s: AppState, chat_id: i64) {
     let _ = s.history_auto_pages.remove(chat_id)
 }
@@ -1613,13 +1678,13 @@ pub fn mark_avatar_file_missing(mut s: AppState, file_id: i64) {
                 last_message_is_outgoing: cur.last_message_is_outgoing,
                 last_message_sender_id: cur.last_message_sender_id,
                 last_read_outbox_id: cur.last_read_outbox_id,
+                last_read_inbox_id: cur.last_read_inbox_id,
                 is_muted: cur.is_muted,
                 is_pinned: cur.is_pinned,
                 is_archived: cur.is_archived,
                 chat_kind: cur.chat_kind,
                 group_id: cur.group_id,
             }
-            s.messages_cache_dirty = true
         }
     }
     let tries = (s.avatar_missing_attempts.lookup(file_id) ?? 0) + 1
@@ -1725,7 +1790,9 @@ priv fn merge_history_messages(mut s: AppState, chat_id: i64, move messages: Vec
     let prev_oldest_id: i64 = if (prev_count > 0) { list[0].id } else { 0 }
     let added: i64 = 0
     for i in 0..messages.len() {
-        if (upsert_message(mut list, messages[i].clone())) {
+        let incoming = messages[i].clone()
+        ensure_message_media_kind_registered(mut s, incoming.id, incoming.media_kind)
+        if (upsert_message(mut list, move incoming)) {
             added += 1
         }
     }
@@ -1748,6 +1815,15 @@ priv fn merge_history_messages(mut s: AppState, chat_id: i64, move messages: Vec
     }
     s.messages_by_chat.insert(chat_id, move list)
     added
+}
+
+/// Seeds minimal media metadata from the message's persisted content kind so cached stickers
+/// render bubbleless before TDLib re-sends rich media details.
+priv fn ensure_message_media_kind_registered(mut s: AppState, msg_id: i64, media_kind: str) {
+    let kind = media_kind.trim()
+    if msg_id != 0 && !kind.is_empty() && !s.rich.media_by_msg.contains(msg_id) {
+        register_message_media(mut s.rich, msg_id, InlineMedia { kind: kind.clone() })
+    }
 }
 
 pub fn pending_avatar_uploads(s: AppState, limit: u64) -> Vec<AvatarUploadJob> {
@@ -1966,13 +2042,13 @@ pub fn set_chat_archived_local(mut s: AppState, chat_id: i64, archived: bool) {
                 last_message_sender_id: cur.last_message_sender_id,
                 last_message_sending_state: cur.last_message_sending_state,
                 last_read_outbox_id: cur.last_read_outbox_id,
+                last_read_inbox_id: cur.last_read_inbox_id,
                 is_muted: cur.is_muted,
                 is_pinned: cur.is_pinned,
                 is_archived: archived,
                 chat_kind: cur.chat_kind,
                 group_id: cur.group_id,
             }
-            s.messages_cache_dirty = true
             return
         }
     }
@@ -1980,7 +2056,6 @@ pub fn set_chat_archived_local(mut s: AppState, chat_id: i64, archived: bool) {
 
 pub fn mark_chat_read_local(mut s: AppState, chat_id: i64) {
     update_chat_fields(mut s.chats, chat_id, .None, .Some(0), .None, .None)
-    s.messages_cache_dirty = true
 }
 
 pub fn find_chat_by_id(s: AppState, chat_id: i64) -> Option<Chat> {
@@ -2052,6 +2127,23 @@ pub fn should_show_message_receipt(s: AppState, chat: Chat, is_outgoing: bool) -
     is_outgoing && !(chat.chat_kind is ChatKind.Channel) && !is_saved_messages_chat(s, chat)
 }
 
+/// Returns true only for a cached outgoing message in a basic group or supergroup, where Telegram
+/// exposes the read-by list through `getMessageViewers`.
+pub fn message_shows_viewers(s: AppState, chat_id: i64, msg_id: i64) -> bool {
+    match find_chat_by_id(s, chat_id) {
+        .Some(chat) => {
+            if (!(chat.chat_kind is ChatKind.BasicGroup || chat.chat_kind is ChatKind.Supergroup)) {
+                return false
+            }
+            match find_message_by_id(s, chat_id, msg_id) {
+                .Some(m) => m.is_outgoing && m.sending_state is SendingState.Sent
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
 priv fn replace_sent_message(mut s: AppState, old_message_id: i64, move incoming: Message) {
     let chat_id = incoming.chat_id
     if (chat_id == 0) {
@@ -2063,6 +2155,7 @@ priv fn replace_sent_message(mut s: AppState, old_message_id: i64, move incoming
     let new_is_out = incoming.is_outgoing
     let new_sender_uid = incoming.sender_user_id
     let new_state = incoming.sending_state
+    let new_media_kind = incoming.media_kind.clone()
 
     let existing = s.messages_by_chat.remove(chat_id)
     let list: Vec<Message> = match move existing {
@@ -2082,6 +2175,7 @@ priv fn replace_sent_message(mut s: AppState, old_message_id: i64, move incoming
     s.messages_by_chat.insert(chat_id, move list)
 
     migrate_message_rich_data(mut s.rich, chat_id, old_message_id, new_id)
+    ensure_message_media_kind_registered(mut s, new_id, new_media_kind)
 
     if (old_message_id != 0 && s.last_viewed_msg_by_chat.lookup(chat_id) == .Some(old_message_id)) {
         s.last_viewed_msg_by_chat.insert(chat_id, new_id)
@@ -2107,6 +2201,7 @@ priv fn replace_sent_message(mut s: AppState, old_message_id: i64, move incoming
                     last_message_sender_id: new_sender_uid,
                     last_message_sending_state: new_state,
                     last_read_outbox_id: cur.last_read_outbox_id,
+                    last_read_inbox_id: cur.last_read_inbox_id,
                     is_muted: cur.is_muted,
                     is_pinned: cur.is_pinned,
                     is_archived: cur.is_archived,
@@ -2117,7 +2212,6 @@ priv fn replace_sent_message(mut s: AppState, old_message_id: i64, move incoming
             break
         }
     }
-    s.messages_cache_dirty = true
 }
 
 priv fn upsert_chat(mut chats: Vec<Chat>, move incoming: Chat) {
@@ -2128,6 +2222,11 @@ priv fn upsert_chat(mut chats: Vec<Chat>, move incoming: Chat) {
                 cur.last_read_outbox_id
             } else {
                 incoming.last_read_outbox_id
+            }
+            let merged_inbox = if (cur.last_read_inbox_id > incoming.last_read_inbox_id) {
+                cur.last_read_inbox_id
+            } else {
+                incoming.last_read_inbox_id
             }
             let merged_photo_path = if (incoming.photo_file_id == cur.photo_file_id && incoming.photo_local_path.is_empty()) {
                 cur.photo_local_path
@@ -2148,6 +2247,7 @@ priv fn upsert_chat(mut chats: Vec<Chat>, move incoming: Chat) {
                 last_message_sender_id: incoming.last_message_sender_id,
                 last_message_sending_state: incoming.last_message_sending_state,
                 last_read_outbox_id: merged_outbox,
+                last_read_inbox_id: merged_inbox,
                 is_muted: incoming.is_muted,
                 is_pinned: incoming.is_pinned,
                 is_archived: incoming.is_archived,
@@ -2201,6 +2301,7 @@ priv fn update_chat_fields(
                 last_message_sender_id: cur.last_message_sender_id,
                 last_message_sending_state: cur.last_message_sending_state,
                 last_read_outbox_id: cur.last_read_outbox_id,
+                last_read_inbox_id: cur.last_read_inbox_id,
                 is_muted: cur.is_muted,
                 is_pinned: cur.is_pinned,
                 is_archived: cur.is_archived,
@@ -2255,6 +2356,7 @@ priv fn update_chat_last_message_meta_opt(
                 last_message_sender_id: match sender_user_id { .Some(v) => v, .None => cur.last_message_sender_id },
                 last_message_sending_state: match sending_state { .Some(v) => v, .None => cur.last_message_sending_state },
                 last_read_outbox_id: cur.last_read_outbox_id,
+                last_read_inbox_id: cur.last_read_inbox_id,
                 is_muted: cur.is_muted,
                 is_pinned: cur.is_pinned,
                 is_archived: cur.is_archived,
@@ -2288,6 +2390,42 @@ priv fn update_chat_last_read_outbox(mut chats: Vec<Chat>, chat_id: i64, outbox_
                     last_message_sender_id: cur.last_message_sender_id,
                     last_message_sending_state: cur.last_message_sending_state,
                     last_read_outbox_id: outbox_id,
+                    last_read_inbox_id: cur.last_read_inbox_id,
+                    is_muted: cur.is_muted,
+                    is_pinned: cur.is_pinned,
+                    is_archived: cur.is_archived,
+                    chat_kind: cur.chat_kind,
+                    group_id: cur.group_id,
+                }
+            }
+            return
+        }
+    }
+}
+
+priv fn update_chat_last_read_inbox(mut chats: Vec<Chat>, chat_id: i64, inbox_id: i64) {
+    if (chat_id == 0 || inbox_id <= 0) {
+        return
+    }
+    for i in 0..chats.len() {
+        if (chats[i].id == chat_id) {
+            let cur = chats[i].clone()
+            if (inbox_id > cur.last_read_inbox_id) {
+                chats[i] = Chat {
+                    id: cur.id,
+                    title: cur.title,
+                    last_message: cur.last_message,
+                    unread_count: cur.unread_count,
+                    order: cur.order,
+                    last_date: cur.last_date,
+                    photo_file_id: cur.photo_file_id,
+                    photo_local_path: cur.photo_local_path,
+                    last_message_id: cur.last_message_id,
+                    last_message_is_outgoing: cur.last_message_is_outgoing,
+                    last_message_sender_id: cur.last_message_sender_id,
+                    last_message_sending_state: cur.last_message_sending_state,
+                    last_read_outbox_id: cur.last_read_outbox_id,
+                    last_read_inbox_id: inbox_id,
                     is_muted: cur.is_muted,
                     is_pinned: cur.is_pinned,
                     is_archived: cur.is_archived,
@@ -2369,4 +2507,251 @@ pub fn pending_picker_thumb_uploads(
         }
     }
     out
+}
+
+pub fn is_photo_media_kind(kind: str) -> bool {
+    let k = kind.trim()
+    k == "photo" || k == "Photo" || k.is_empty()
+}
+
+pub fn is_lightbox_open(s: AppState) -> bool {
+    s.lightbox_chat_id is .Some(_) && s.lightbox_msg_id is .Some(_)
+}
+
+/// Collects all photo message IDs in `chat_id` in chronological order (oldest to newest).
+pub fn chat_photo_message_ids(s: AppState, chat_id: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    match s.messages_by_chat.get_view(chat_id) {
+        .Some(msgs) => {
+            for i in 0..msgs.len() {
+                let mid = msgs[i].id
+                match s.rich.media_by_msg.get_view(mid) {
+                    .Some(media) => {
+                        if is_photo_media_kind(media.kind) {
+                            out.push(mid)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// Returns the 1-based position and total count of the active lightbox photo within its chat.
+pub fn lightbox_photo_position(s: AppState) -> LightboxPosition {
+    let cid = match s.lightbox_chat_id {
+        .Some(id) => id
+        .None => return LightboxPosition {}
+    }
+    let mid = match s.lightbox_msg_id {
+        .Some(id) => id
+        .None => return LightboxPosition {}
+    }
+    let ids = chat_photo_message_ids(s, cid)
+    let total = ids.len()
+    for i in 0..total {
+        if ids[i] == mid {
+            return LightboxPosition { index: i + 1u64, total }
+        }
+    }
+    if total > 0u64 {
+        LightboxPosition { index: 1u64, total }
+    } else {
+        LightboxPosition { index: 1u64, total: 1u64 }
+    }
+}
+
+/// Retires any dedicated high-resolution lightbox GPU texture slot via `pending_release_raw_ids`.
+pub fn release_lightbox_image(mut s: AppState) {
+    if s.lightbox_raw_image != 0u32 {
+        s.pending_release_raw_ids.push(s.lightbox_raw_image)
+        s.lightbox_raw_image = 0u32
+    }
+    s.lightbox_loaded_file_id = 0
+}
+
+pub fn open_lightbox(mut s: AppState, chat_id: i64, msg_id: i64) {
+    if chat_id == 0 || msg_id == 0 {
+        return
+    }
+    close_context_menu(mut s.rich)
+    if s.lightbox_chat_id == .Some(chat_id) && s.lightbox_msg_id == .Some(msg_id) {
+        s.lightbox_save_status = ""
+        s.lightbox_save_status_until_ns = 0u64
+        return
+    }
+    release_lightbox_image(mut s)
+    s.lightbox_chat_id = .Some(chat_id)
+    s.lightbox_msg_id = .Some(msg_id)
+    s.lightbox_save_status = ""
+    s.lightbox_save_status_until_ns = 0u64
+    s.pending_save_lightbox = false
+    s.images_dirty = true
+}
+
+pub fn close_lightbox(mut s: AppState) {
+    release_lightbox_image(mut s)
+    s.lightbox_chat_id = .None
+    s.lightbox_msg_id = .None
+    s.lightbox_save_status = ""
+    s.lightbox_save_status_until_ns = 0u64
+    s.pending_save_lightbox = false
+}
+
+/// Steps the open lightbox by `delta` (`-1` for previous, `+1` for next) within the chat's photo list.
+pub fn step_lightbox(mut s: AppState, delta: i64) -> bool {
+    let cid = match s.lightbox_chat_id {
+        .Some(id) => id
+        .None => return false
+    }
+    let mid = match s.lightbox_msg_id {
+        .Some(id) => id
+        .None => return false
+    }
+    let ids = chat_photo_message_ids(s, cid)
+    if ids.len() <= 1u64 {
+        return false
+    }
+    let found_idx: u64 = 0u64
+    let found = for i in 0..ids.len() {
+        if ids[i] == mid {
+            found_idx = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        return false
+    }
+    let target_idx: u64 = if delta < 0 {
+        if found_idx == 0u64 {
+            return false
+        }
+        found_idx - 1u64
+    } else if delta > 0 {
+        if found_idx + 1u64 >= ids.len() {
+            return false
+        }
+        found_idx + 1u64
+    } else {
+        return false
+    }
+    release_lightbox_image(mut s)
+    s.lightbox_msg_id = .Some(ids[target_idx])
+    s.lightbox_save_status = ""
+    s.lightbox_save_status_until_ns = 0u64
+    s.pending_save_lightbox = false
+    s.images_dirty = true
+    true
+}
+
+/// Returns the best available GPU texture ID for the open lightbox photo:
+/// the dedicated high-res texture if uploaded, or the already-uploaded inline photo texture (zero flash).
+pub fn lightbox_display_raw_id(s: AppState) -> u32 {
+    if s.lightbox_raw_image != 0u32 {
+        return s.lightbox_raw_image
+    }
+    let mid = match s.lightbox_msg_id {
+        .Some(id) => id
+        .None => return 0u32
+    }
+    message_media_raw_id(s.rich, mid)
+}
+
+/// Returns the local disk path of the currently open lightbox photo when downloaded.
+pub fn lightbox_local_photo_path(s: AppState) -> Option<str> {
+    let mid = match s.lightbox_msg_id {
+        .Some(id) => id
+        .None => return .None
+    }
+    match s.rich.media_by_msg.get_view(mid) {
+        .Some(m) => {
+            if !m.local_path.is_empty() {
+                return .Some(m.local_path.clone())
+            }
+            if m.file_id > 0 {
+                match s.rich.media_file_paths.lookup(m.file_id) {
+                    .Some(p) if !p.is_empty() => return .Some(move p)
+                    _ => {}
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Returns a pending high-resolution decode/upload job for the open lightbox photo when ready on disk.
+pub fn lightbox_highres_target(s: AppState) -> Option<AvatarUploadJob> {
+    let mid = match s.lightbox_msg_id {
+        .Some(id) => id
+        .None => return .None
+    }
+    match s.rich.media_by_msg.get_view(mid) {
+        .Some(m) => {
+            if m.file_id <= 0 || s.lightbox_loaded_file_id == m.file_id {
+                return .None
+            }
+            let path = if !m.local_path.is_empty() {
+                m.local_path.clone()
+            } else {
+                match s.rich.media_file_paths.lookup(m.file_id) {
+                    .Some(p) => p
+                    .None => ""
+                }
+            }
+            if path.is_empty() {
+                return .None
+            }
+            .Some(AvatarUploadJob { file_id: m.file_id, path })
+        }
+        .None => .None
+    }
+}
+
+/// Returns the TDLib `file_id` to download when the open lightbox photo is not yet on disk.
+pub fn lightbox_needs_download_file_id(s: AppState) -> Option<i64> {
+    let mid = match s.lightbox_msg_id {
+        .Some(id) => id
+        .None => return .None
+    }
+    match s.rich.media_by_msg.get_view(mid) {
+        .Some(m) => {
+            if m.file_id <= 0 {
+                return .None
+            }
+            if !m.local_path.is_empty() {
+                return .None
+            }
+            match s.rich.media_file_paths.lookup(m.file_id) {
+                .Some(p) if !p.is_empty() => .None
+                _ => .Some(m.file_id)
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn set_lightbox_highres_image(mut s: AppState, file_id: i64, raw_id: u32) {
+    if s.lightbox_raw_image != 0u32 && s.lightbox_raw_image != raw_id {
+        s.pending_release_raw_ids.push(s.lightbox_raw_image)
+    }
+    s.lightbox_raw_image = raw_id
+    s.lightbox_loaded_file_id = file_id
+}
+
+pub fn clear_expired_lightbox_save_status(mut s: AppState, now_ns: u64) -> bool {
+    if !s.lightbox_save_status.is_empty()
+        && s.lightbox_save_status_until_ns > 0u64
+        && now_ns >= s.lightbox_save_status_until_ns
+    {
+        s.lightbox_save_status = ""
+        s.lightbox_save_status_until_ns = 0u64
+        return true
+    }
+    false
 }

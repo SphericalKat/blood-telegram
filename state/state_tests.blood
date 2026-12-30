@@ -324,20 +324,18 @@ test "priority avatars win downloads and uploads over background chats beyond MA
     assert !s.avatar_images.contains(1002)
 }
 
-test "cached users_by_id do not suppress next_user_profile_requests" {
+test "users_by_id names do not suppress next_user_profile_requests" {
     let s = new_app_state()
-    let snap = new_messages_snapshot()
-    snap.chats.push(Chat {
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
         id: 700, title: "Group", last_message: "hi", unread_count: 0, order: 100, last_message_sender_id: 44
-    })
+    }))
     let msgs: Vec<Message> = [
         Message { id: 10, chat_id: 700, sender_name: "Ada", is_outgoing: false, text: "hi", date: 100, sender_user_id: 44 },
         Message { id: 11, chat_id: 700, sender_name: "Grace", is_outgoing: false, text: "yo", date: 101, sender_user_id: 45 },
     ]
-    snap.messages_by_chat.insert(700, move msgs)
-    snap.users_by_id.insert(44, "Ada Lovelace")
-    snap.users_by_id.insert(45, "Grace Hopper")
-    apply_messages_cache(mut s, move snap)
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 700, messages: move msgs })
+    apply_event(mut s, TdEvent.UserLoaded { id: 44, display_name: "Ada Lovelace" })
+    apply_event(mut s, TdEvent.UserLoaded { id: 45, display_name: "Grace Hopper" })
     select_chat(mut s, 700)
 
     // Even though users_by_id has names for 44 and 45, both MUST be requested via getUser.
@@ -678,14 +676,53 @@ test "image decode budget stops after 1 uncached disk decode, 2 cache hits, or 3
     assert !can_attempt_image_upload(b_time, 4_000_000u64, true)
 }
 
-test "anim tick advances only when typing indicator is visible at 280ms cadence" {
+test "anim tick advances only when typing indicator is visible at 110ms cadence" {
+    assert ANIM_TICK_INTERVAL_NS == 110_000_000u64
     assert !should_advance_anim_tick(500_000_000u64, 0u64, TypingAnimPolicy { has_visible_typing: false, reduced_motion: false })
     assert !should_advance_anim_tick(500_000_000u64, 0u64, TypingAnimPolicy { has_visible_typing: true, reduced_motion: true })
     assert should_advance_anim_tick(500_000_000u64, 0u64, TypingAnimPolicy { has_visible_typing: true, reduced_motion: false })
-    // Too soon after previous tick (< 280ms).
-    assert !should_advance_anim_tick(700_000_000u64, 500_000_000u64, TypingAnimPolicy { has_visible_typing: true, reduced_motion: false })
-    // After 280ms interval.
-    assert should_advance_anim_tick(780_000_000u64, 500_000_000u64, TypingAnimPolicy { has_visible_typing: true, reduced_motion: false })
+    // Too soon after previous tick (< 110ms).
+    assert !should_advance_anim_tick(600_000_000u64, 500_000_000u64, TypingAnimPolicy { has_visible_typing: true, reduced_motion: false })
+    // After 110ms interval.
+    assert should_advance_anim_tick(610_000_000u64, 500_000_000u64, TypingAnimPolicy { has_visible_typing: true, reduced_motion: false })
+    // No typing indicator stops cadence immediately.
+    assert !should_advance_anim_tick(1_000_000_000u64, 610_000_000u64, TypingAnimPolicy { has_visible_typing: false, reduced_motion: false })
+}
+
+test "active animation pacing turns off for true idle and wakes for transient UI motion" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 1, title: "Chat", last_message: "Hi", unread_count: 0, order: 100
+    }))
+    select_chat(mut s, 1)
+    // True idle: no scene motion, no typing, no toast, no scroll/highlight.
+    assert !has_active_animation(s, 1_000_000_000u64, false)
+    // Active retained-scene style track.
+    assert has_active_animation(s, 1_000_000_000u64, true)
+    // Visible typing indicator at 110ms cadence.
+    set_typing(mut s.rich, 1, "typing...")
+    assert has_active_animation(s, 1_000_000_000u64, false)
+    s.reduced_motion = true
+    assert !has_active_animation(s, 1_000_000_000u64, false)
+    s.reduced_motion = false
+    clear_typing(mut s.rich, 1)
+    assert !has_active_animation(s, 1_000_000_000u64, false)
+    // Copy toast stays active until its deadline.
+    s.copied_toast = "Copied"
+    s.copied_toast_until_ns = 2_000_000_000u64
+    assert has_active_animation(s, 1_000_000_000u64, false)
+    assert !has_active_animation(s, 2_000_000_000u64, false)
+    s.copied_toast = ""
+    s.copied_toast_until_ns = 0u64
+    // Scroll animation and message highlight.
+    s.scroll_anim_active = true
+    assert has_active_animation(s, 1_000_000_000u64, false)
+    s.scroll_anim_active = false
+    s.highlighted_msg_id = .Some(10)
+    s.highlight_until_ns = 2_000_000_000u64
+    assert has_active_animation(s, 1_000_000_000u64, false)
+    assert !has_active_animation(s, 2_000_000_000u64, false)
 }
 
 test "visible_typing_indicator ignores off-screen chats in a 600-chat list" {
@@ -713,15 +750,6 @@ test "visible_typing_indicator ignores off-screen chats in a 600-chat list" {
     // Typing in visible chat #5 DOES wake anim_tick.
     set_typing(mut s.rich, 5, "typing...")
     assert has_visible_typing_indicator(s)
-}
-
-test "messages cache save debounces 20s and defers while scrolling" {
-    assert !should_save_messages_cache(false, 100, 0, 5_000_000_000u64, 0u64)
-    assert !should_save_messages_cache(true, 119, 100, 5_000_000_000u64, 0u64)
-    // Actively scrolling within last 2s defers save even after 20s.
-    assert !should_save_messages_cache(true, 125, 100, 5_000_000_000u64, 4_000_000_000u64)
-    // Once idle >= 2s and elapsed >= 20s, save fires.
-    assert should_save_messages_cache(true, 125, 100, 6_100_000_000u64, 4_000_000_000u64)
 }
 
 test "request_jump_to_message handles in-memory targets, missing history fetch, and highlight expiry" {
@@ -776,4 +804,334 @@ test "request_jump_to_message handles in-memory targets, missing history fetch, 
     assert s.highlighted_msg_id == .Some(10)
     assert clear_expired_highlight(mut s, 1_400_000_000u64)
     assert s.highlighted_msg_id is .None
+}
+
+test "on-demand media cards only auto-download thumbnails, open on FileUpdated, and toggle voice playback" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 800, title: "Media", last_message: "Hi", unread_count: 0, order: 100
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 801, title: "Other", last_message: "Yo", unread_count: 0, order: 90
+    }))
+    select_chat(mut s, 800)
+
+    let msgs: Vec<Message> = [
+        Message { id: 1, chat_id: 800, sender_name: "Alice", is_outgoing: false, text: "Video", date: 100 },
+        Message { id: 2, chat_id: 800, sender_name: "Alice", is_outgoing: false, text: "Document", date: 101 },
+        Message { id: 3, chat_id: 800, sender_name: "Alice", is_outgoing: false, text: "Voice message", date: 102 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 800, messages: msgs.clone() })
+
+    register_message_media(mut s.rich, 1, InlineMedia {
+        file_id: 5001
+        kind: "video"
+        width: 1280
+        height: 720
+        duration_secs: 42
+        size_bytes: 8_808_038
+        thumb_file_id: 6001
+    })
+    register_message_media(mut s.rich, 2, InlineMedia {
+        file_id: 5002
+        kind: "document"
+        file_name: "report.pdf"
+        size_bytes: 2_516_582
+    })
+    register_message_media(mut s.rich, 3, InlineMedia {
+        file_id: 5003
+        kind: "voice_note"
+        duration_secs: 18
+        waveform: [5u8, 12u8, 28u8, 15u8]
+    })
+
+    // Only thumbnail 6001 is auto-downloaded; large files 5001, 5002, 5003 stay on-demand!
+    let auto_dls = next_media_downloads(mut s.rich, msgs)
+    assert auto_dls.len() == 1
+    assert auto_dls[0] == 6001
+
+    // Clicking un-downloaded video queues download and marks downloading state.
+    let dl_vid = request_open_media_file(mut s, 1)
+    assert dl_vid == .Some(5001)
+    assert s.downloading_media_file_ids.contains(5001)
+    assert s.pending_open_media_file_id == 5001
+    assert s.pending_open_media_path == ""
+
+    // Once TDLib finishes downloading 5001, pending_open_media_path is populated automatically.
+    apply_event(mut s, TdEvent.FileUpdated { file_id: 5001, local_path: "/tmp/demo.mp4", downloaded: true })
+    assert !s.downloading_media_file_ids.contains(5001)
+    assert s.pending_open_media_file_id == 0
+    assert s.pending_open_media_path == "/tmp/demo.mp4"
+    s.pending_open_media_path = ""
+
+    // Clicking voice note downloads first, then starts playing on FileUpdated.
+    let dl_voice = request_open_media_file(mut s, 3)
+    assert dl_voice == .Some(5003)
+    assert s.pending_open_media_is_voice
+    apply_event(mut s, TdEvent.FileUpdated { file_id: 5003, local_path: "/tmp/voice.ogg", downloaded: true })
+    assert s.playing_voice_msg_id == .Some(3)
+    assert s.pending_play_voice_path == .Some("/tmp/voice.ogg")
+    s.pending_play_voice_path = .None
+
+    // Clicking playing voice note pauses it cleanly.
+    let pause_res = request_open_media_file(mut s, 3)
+    assert pause_res is .None
+    assert s.playing_voice_msg_id is .None
+    assert s.pending_stop_voice
+
+    // Starting already-downloaded voice note plays immediately without re-downloading.
+    s.pending_stop_voice = false
+    assert request_open_media_file(mut s, 3) is .None
+    assert s.playing_voice_msg_id == .Some(3)
+    assert s.pending_play_voice_path == .Some("/tmp/voice.ogg")
+
+    // Switching chats stops active voice playback.
+    select_chat(mut s, 801)
+    assert s.playing_voice_msg_id is .None
+    assert s.pending_stop_voice
+}
+
+test "lightbox photo collection, prev/next cycling, high-res upgrade, and GPU slot release" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat { id: 801, title: "Photography Club", last_message: "", unread_count: 0, order: 200 }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat { id: 802, title: "Other Chat", last_message: "", unread_count: 0, order: 100 }))
+    select_chat(mut s, 801)
+
+    let msgs: Vec<Message> = [
+        Message { id: 10, chat_id: 801, sender_name: "Maya", is_outgoing: false, text: "Check these out!", date: 100 },
+        Message { id: 11, chat_id: 801, sender_name: "Maya", is_outgoing: false, text: "First shot from the ridge", date: 110 },
+        Message { id: 12, chat_id: 801, sender_name: "Maya", is_outgoing: false, text: "sticker msg", date: 120 },
+        Message { id: 13, chat_id: 801, sender_name: "Alex", is_outgoing: false, text: "Golden hour over the fjord", date: 130 },
+        Message { id: 14, chat_id: 801, sender_name: "Alex", is_outgoing: false, text: "spec.pdf", date: 140 },
+        Message { id: 15, chat_id: 801, sender_name: "You", is_outgoing: true, text: "[Photo]", date: 150 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 801, messages: move msgs })
+
+    register_message_media(mut s.rich, 11, InlineMedia { file_id: 501, local_path: "/tmp/p1.jpg", width: 1600, height: 1067, kind: "photo" })
+    register_message_media(mut s.rich, 12, InlineMedia { file_id: 502, local_path: "/tmp/s1.webp", width: 512, height: 512, kind: "sticker" })
+    register_message_media(mut s.rich, 13, InlineMedia { file_id: 503, local_path: "/tmp/p2.jpg", width: 1920, height: 1280, kind: "Photo" })
+    register_message_media(mut s.rich, 14, InlineMedia { file_id: 504, local_path: "/tmp/d1.pdf", width: 0, height: 0, kind: "document" })
+    register_message_media(mut s.rich, 15, InlineMedia { file_id: 505, local_path: "", width: 1200, height: 900, kind: "photo" })
+    register_uploaded_media(mut s.rich, 501, 41u32)
+    register_uploaded_media(mut s.rich, 503, 43u32)
+
+    // Only photo messages (both "photo" and "Photo") in chronological order
+    let photo_ids = chat_photo_message_ids(s, 801)
+    assert photo_ids.len() == 3u64
+    assert photo_ids[0] == 11
+    assert photo_ids[1] == 13
+    assert photo_ids[2] == 15
+
+    // Opening lightbox immediately displays inline texture (zero flash) and schedules high-res upgrade
+    open_lightbox(mut s, 801, 13)
+    assert is_lightbox_open(s)
+    assert lightbox_photo_position(s) == LightboxPosition { index: 2u64, total: 3u64 }
+    assert lightbox_display_raw_id(s) == 43u32
+    assert lightbox_highres_target(s) is .Some(_)
+    assert lightbox_needs_download_file_id(s) is .None
+
+    // Upgrading to high-res texture overrides display_raw_id and clears highres_target
+    set_lightbox_highres_image(mut s, 503, 901u32)
+    assert lightbox_display_raw_id(s) == 901u32
+    assert lightbox_highres_target(s) is .None
+
+    // Stepping to prev releases dedicated high-res slot 901u32 and shows photo 1 inline texture immediately
+    assert step_lightbox(mut s, -1)
+    assert s.lightbox_msg_id == .Some(11)
+    assert lightbox_photo_position(s) == LightboxPosition { index: 1u64, total: 3u64 }
+    assert lightbox_display_raw_id(s) == 41u32
+    assert s.pending_release_raw_ids.len() == 1u64
+    assert s.pending_release_raw_ids[0] == 901u32
+
+    // Boundary check: prev at first photo is a no-op
+    assert !step_lightbox(mut s, -1)
+    assert s.lightbox_msg_id == .Some(11)
+
+    // Stepping next to photo 2 and photo 3 (undownloaded -> needs download)
+    assert step_lightbox(mut s, 1)
+    assert s.lightbox_msg_id == .Some(13)
+    assert step_lightbox(mut s, 1)
+    assert s.lightbox_msg_id == .Some(15)
+    assert lightbox_photo_position(s) == LightboxPosition { index: 3u64, total: 3u64 }
+    assert lightbox_needs_download_file_id(s) == .Some(505)
+    assert !step_lightbox(mut s, 1)
+
+    // Closing lightbox releases any dedicated high-res GPU texture
+    set_lightbox_highres_image(mut s, 505, 905u32)
+    close_lightbox(mut s)
+    assert !is_lightbox_open(s)
+    assert s.lightbox_raw_image == 0u32
+    assert s.pending_release_raw_ids.len() == 2u64
+    assert s.pending_release_raw_ids[1] == 905u32
+
+    // Switching chats also closes lightbox and releases GPU slot
+    open_lightbox(mut s, 801, 11)
+    set_lightbox_highres_image(mut s, 501, 906u32)
+    select_chat(mut s, 802)
+    assert !is_lightbox_open(s)
+    assert s.pending_release_raw_ids.len() == 3u64
+    assert s.pending_release_raw_ids[2] == 906u32
+
+    // Save status badge expiry
+    s.lightbox_save_status = "Saved to Downloads"
+    s.lightbox_save_status_until_ns = 5_000_000_000u64
+    assert !clear_expired_lightbox_save_status(mut s, 4_999_999_999u64)
+    assert clear_expired_lightbox_save_status(mut s, 5_000_000_000u64)
+    assert s.lightbox_save_status.is_empty()
+}
+
+priv fn group_state_with_outgoing_message(chat_kind: ChatKind) -> AppState {
+    let s = new_app_state()
+    s.platform = .MacOs
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 404
+        title: "Design Group"
+        last_message: "shipping it"
+        unread_count: 0
+        order: 10
+        chat_kind
+    }))
+    apply_event(mut s, TdEvent.HistoryLoaded {
+        chat_id: 404
+        messages: [
+            Message {
+                id: 5
+                chat_id: 404
+                sender_name: "You"
+                is_outgoing: true
+                text: "shipping it"
+                date: 1700000000
+            },
+            Message {
+                id: 6
+                chat_id: 404
+                sender_name: "Ana"
+                is_outgoing: false
+                text: "nice"
+                date: 1700000060
+            },
+        ]
+    })
+    select_chat(mut s, 404)
+    s
+}
+
+test "message viewers cache only serves outgoing group messages" {
+    let s = group_state_with_outgoing_message(ChatKind.Supergroup)
+    assert message_shows_viewers(s, 404, 5)
+    assert !message_shows_viewers(s, 404, 6)
+    assert !message_shows_viewers(s, 404, 999)
+
+    let private = group_state_with_outgoing_message(ChatKind.Private)
+    assert !message_shows_viewers(private, 404, 5)
+    let channel = group_state_with_outgoing_message(ChatKind.Channel)
+    assert !message_shows_viewers(channel, 404, 5)
+
+    let viewers: Vec<MessageViewer> = [
+        MessageViewer { user_id: 11, view_date: 1700000100 },
+        MessageViewer { user_id: 22, view_date: 1700000200 },
+    ]
+    begin_viewers_load(mut s.rich, 5)
+    assert viewers_loading(s.rich, 5)
+    set_message_viewers(mut s.rich, 5, move viewers)
+    assert !viewers_loading(s.rich, 5)
+    assert viewers_for(s.rich, 5).len() == 2
+    assert viewers_for(s.rich, 5)[1].user_id == 22
+    assert viewers_for(s.rich, 6).is_empty()
+
+    // An empty response clears the cache entry instead of storing a stale list.
+    set_message_viewers(mut s.rich, 5, [])
+    assert viewers_for(s.rich, 5).is_empty()
+}
+
+test "seen-by submenu toggles and resets when the context menu changes or closes" {
+    let s = group_state_with_outgoing_message(ChatKind.Supergroup)
+    open_message_menu(mut s.rich, 404, 5, 12.0, 24.0)
+    assert s.rich.context_menu is ContextMenuState.MessageMenu { .. }
+    assert !s.rich.viewers_submenu_open
+
+    toggle_viewers_submenu(mut s.rich)
+    assert s.rich.viewers_submenu_open
+    toggle_viewers_submenu(mut s.rich)
+    assert !s.rich.viewers_submenu_open
+
+    toggle_viewers_submenu(mut s.rich)
+    close_context_menu(mut s.rich)
+    assert s.rich.context_menu is ContextMenuState.None
+    assert !s.rich.viewers_submenu_open
+
+    // Opening a different menu target also collapses the submenu.
+    open_message_menu(mut s.rich, 404, 5, 0.0, 0.0)
+    toggle_viewers_submenu(mut s.rich)
+    assert s.rich.viewers_submenu_open
+    open_message_menu(mut s.rich, 404, 6, 0.0, 0.0)
+    assert !s.rich.viewers_submenu_open
+
+    toggle_viewers_submenu(mut s.rich)
+    open_chat_menu(mut s.rich, 404, 0.0, 0.0)
+    assert s.rich.context_menu is ContextMenuState.ChatMenu { .. }
+    assert !s.rich.viewers_submenu_open
+}
+
+test "menu highlight moves with wrap-around and clamps on empty menus" {
+    let s = group_state_with_outgoing_message(ChatKind.Supergroup)
+    open_message_menu(mut s.rich, 404, 5, 0.0, 0.0)
+    assert menu_highlight_index(s.rich) == 0
+
+    menu_move_highlight(mut s.rich, 1, 5)
+    assert menu_highlight_index(s.rich) == 1
+    menu_move_highlight(mut s.rich, -1, 5)
+    assert menu_highlight_index(s.rich) == 0
+    menu_move_highlight(mut s.rich, -1, 5)
+    assert menu_highlight_index(s.rich) == 4
+    menu_move_highlight(mut s.rich, 1, 5)
+    assert menu_highlight_index(s.rich) == 0
+
+    menu_move_highlight(mut s.rich, 2, 0)
+    assert menu_highlight_index(s.rich) == 0
+
+    menu_move_highlight(mut s.rich, 1, 5)
+    close_context_menu(mut s.rich)
+    assert menu_highlight_index(s.rich) == 0
+}
+
+test "td_known_chats tracks only ChatLoaded events" {
+    let s = new_app_state()
+
+    // A chat present in the list without a ChatLoaded event must NOT be known to TDLib,
+    // so premature metadata fetches are skipped.
+    s.chats.push(Chat {
+        id: 900, title: "Restored Group", last_message: "", unread_count: 0, order: 100,
+        chat_kind: ChatKind.Supergroup, group_id: 555
+    })
+    assert !s.td_known_chats.contains(900)
+
+    // updateNewChat marks the chat known and clears the pending-open gate for metadata fetches.
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 900, title: "Restored Group", last_message: "", unread_count: 0, order: 100,
+        chat_kind: ChatKind.Supergroup, group_id: 555
+    }))
+    assert s.td_known_chats.contains(900)
+
+    // Closed authorization (logout) clears the set.
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Closed))
+    assert !s.td_known_chats.contains(900)
+}
+
+test "copy toast arms once and auto-dismisses after its lifetime" {
+    let s = new_app_state()
+    show_copy_toast(mut s, "Copied to clipboard")
+    assert s.copied_toast == "Copied to clipboard"
+    assert s.copied_toast_until_ns == 0u64
+    assert !tick_copy_toast(mut s, 1_000_000_000u64)
+    assert s.copied_toast_until_ns == 1_000_000_000u64 + COPY_TOAST_DURATION_NS
+    assert !tick_copy_toast(mut s, 1_500_000_000u64)
+    assert s.copied_toast == "Copied to clipboard"
+    assert tick_copy_toast(mut s, 1_000_000_000u64 + COPY_TOAST_DURATION_NS)
+    assert s.copied_toast == ""
+    assert s.copied_toast_until_ns == 0u64
+    assert !tick_copy_toast(mut s, 9_000_000_000u64)
 }
