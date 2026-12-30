@@ -1,0 +1,49 @@
+namespace blood_telegram
+
+@derive(Copy, Eq)
+pub enum PickerTab {
+    Emoji
+    Stickers
+    Gifs
+}
+
+@derive(Eq)
+pub struct PickerSticker {
+    file_id: i64 = 0
+    thumb_file_id: i64 = 0
+    thumb_path: str = ""
+    emoji: str = ""
+    set_id: i64 = 0
+    width: i64 = 0
+    height: i64 = 0
+}
+
+@derive(Eq)
+pub struct PickerStickerSet {
+    id: i64 = 0
+    title: str = ""
+    thumb_file_id: i64 = 0
+    thumb_path: str = ""
+    stickers: Vec<PickerSticker> = []
+}
+
+@derive(Eq)
+pub struct PickerGif {
+    file_id: i64 = 0
+    thumb_file_id: i64 = 0
+    thumb_path: str = ""
+    width: i64 = 0
+    height: i64 = 0
+    file_name: str = ""
+}
+
+@derive(Eq)
+pub enum PickerTdEvent {
+    RecentStickersLoaded(Vec<PickerSticker>)
+    FavoriteStickersLoaded(Vec<PickerSticker>)
+    InstalledStickerSetsLoaded(Vec<PickerStickerSet>)
+    StickerSetLoaded(PickerStickerSet)
+    SavedGifsLoaded(Vec<PickerGif>)
+    SearchStickersLoaded(Vec<PickerSticker>)
+    None
+}

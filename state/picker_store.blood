@@ -1,0 +1,507 @@
+namespace blood_telegram
+
+@derive(Eq)
+pub struct EmojiCategory {
+    id: str
+    label: str
+    symbol: str
+    emojis: Vec<str>
+}
+
+pub struct PickerStore {
+    open: bool = false
+    active_tab: PickerTab = PickerTab.Emoji
+    search_query: str = ""
+    active_emoji_cat: u64 = 0
+    active_sticker_pack: i64 = 0
+    active_gif_mood: str = ""
+    recent_emojis: Vec<str> = []
+    recent_stickers: Vec<PickerSticker> = []
+    favorite_stickers: Vec<PickerSticker> = []
+    sticker_sets: Vec<PickerStickerSet> = []
+    search_stickers: Vec<PickerSticker> = []
+    saved_gifs: Vec<PickerGif> = []
+    data_requested: bool = false
+    set_details_requested: Set<i64> = Set.new()
+    thumb_paths: Map<i64, str> = Map.new()
+    thumb_downloads_requested: Set<i64> = Set.new()
+}
+
+pub fn new_picker_store() -> PickerStore {
+    PickerStore {
+        recent_emojis: [
+            "😂", "❤️", "👍", "🔥", "😊", "🙏", "😍", "🎉",
+            "😭", "✨", "🤔", "😎", "🥳", "👌", "👏", "🥰",
+        ],
+    }
+}
+
+pub fn toggle_picker(mut store: PickerStore) {
+    store.open = !store.open
+}
+
+pub fn close_picker(mut store: PickerStore) {
+    store.open = false
+}
+
+pub fn set_picker_tab(mut store: PickerStore, tab: PickerTab) {
+    store.active_tab = tab
+    store.search_query = ""
+}
+
+pub fn set_picker_search(mut store: PickerStore, query: str) {
+    store.search_query = query.clone()
+}
+
+pub fn record_recent_emoji(mut store: PickerStore, emoji: str) {
+    let trimmed = emoji.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let next: Vec<str> = [trimmed.clone()]
+    for i in 0..store.recent_emojis.len() {
+        if next.len() >= 24 {
+            break
+        }
+        let existing = store.recent_emojis[i].clone()
+        if existing != trimmed {
+            next.push(move existing)
+        }
+    }
+    store.recent_emojis = move next
+}
+
+pub fn apply_picker_event(mut store: PickerStore, move ev: PickerTdEvent) {
+    match ev {
+        PickerTdEvent.RecentStickersLoaded(list) => {
+            picker_index_sticker_paths(mut store, list)
+            store.recent_stickers = move list
+        }
+        PickerTdEvent.FavoriteStickersLoaded(list) => {
+            picker_index_sticker_paths(mut store, list)
+            store.favorite_stickers = move list
+        }
+        PickerTdEvent.InstalledStickerSetsLoaded(sets) => {
+            let prev_by_id: Map<i64, Vec<PickerSticker>> = Map.new()
+            for i in 0..store.sticker_sets.len() {
+                if !store.sticker_sets[i].stickers.is_empty() {
+                    prev_by_id.insert(store.sticker_sets[i].id, store.sticker_sets[i].stickers.clone())
+                }
+            }
+            for i in 0..sets.len() {
+                picker_record_path(mut store, sets[i].thumb_file_id, sets[i].thumb_path)
+                if sets[i].stickers.is_empty() {
+                    match prev_by_id.lookup(sets[i].id) {
+                        .Some(existing_stickers) => {
+                            sets[i].stickers = move existing_stickers
+                        }
+                        .None => {}
+                    }
+                } else {
+                    picker_index_sticker_paths(mut store, sets[i].stickers)
+                }
+            }
+            store.sticker_sets = move sets
+        }
+        PickerTdEvent.StickerSetLoaded(set) => {
+            picker_record_path(mut store, set.thumb_file_id, set.thumb_path)
+            picker_index_sticker_paths(mut store, set.stickers)
+            let updated = for i in 0..store.sticker_sets.len() {
+                if store.sticker_sets[i].id == set.id {
+                    store.sticker_sets[i] = set.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !updated {
+                store.sticker_sets.push(move set)
+            }
+        }
+        PickerTdEvent.SavedGifsLoaded(gifs) => {
+            for i in 0..gifs.len() {
+                picker_record_path(mut store, gifs[i].thumb_file_id, gifs[i].thumb_path)
+            }
+            store.saved_gifs = move gifs
+        }
+        PickerTdEvent.SearchStickersLoaded(list) => {
+            picker_index_sticker_paths(mut store, list)
+            store.search_stickers = move list
+        }
+        PickerTdEvent.None => {}
+    }
+}
+
+pub fn mark_picker_file_ready(mut store: PickerStore, file_id: i64, local_path: str) {
+    if file_id <= 0 || local_path.is_empty() {
+        return
+    }
+    store.thumb_paths.insert(file_id, local_path.clone())
+    picker_patch_stickers_path(mut store.recent_stickers, file_id, local_path)
+    picker_patch_stickers_path(mut store.favorite_stickers, file_id, local_path)
+    picker_patch_stickers_path(mut store.search_stickers, file_id, local_path)
+    for i in 0..store.sticker_sets.len() {
+        if store.sticker_sets[i].thumb_file_id == file_id {
+            store.sticker_sets[i].thumb_path = local_path.clone()
+        }
+        picker_patch_stickers_path(mut store.sticker_sets[i].stickers, file_id, local_path)
+    }
+    for i in 0..store.saved_gifs.len() {
+        if store.saved_gifs[i].thumb_file_id == file_id {
+            store.saved_gifs[i].thumb_path = local_path.clone()
+        }
+    }
+}
+
+pub fn next_picker_set_requests(mut store: PickerStore) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let cap: u64 = if store.sticker_sets.len() < 8 {
+        store.sticker_sets.len()
+    } else {
+        8
+    }
+    for i in 0..cap {
+        let sid = store.sticker_sets[i].id
+        if sid > 0 && store.sticker_sets[i].stickers.is_empty() && store.set_details_requested.insert(sid) {
+            out.push(sid)
+        }
+    }
+    if store.active_sticker_pack > 0 {
+        for i in cap..store.sticker_sets.len() {
+            if store.sticker_sets[i].id == store.active_sticker_pack && store.sticker_sets[i].stickers.is_empty() && store.set_details_requested.insert(store.active_sticker_pack) {
+                out.push(store.active_sticker_pack)
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn next_picker_thumb_downloads(mut store: PickerStore, limit: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if limit == 0 {
+        return out
+    }
+    match store.active_tab {
+        PickerTab.Stickers => {
+            if !store.search_query.trim().is_empty() {
+                picker_queue_sticker_thumbs(mut store, store.search_stickers, mut out, limit)
+            } else if store.active_sticker_pack == 0 {
+                picker_queue_sticker_thumbs(mut store, store.recent_stickers, mut out, limit)
+            } else if store.active_sticker_pack == -1 {
+                picker_queue_sticker_thumbs(mut store, store.favorite_stickers, mut out, limit)
+            } else {
+                for i in 0..store.sticker_sets.len() {
+                    if store.sticker_sets[i].id == store.active_sticker_pack {
+                        picker_queue_sticker_thumbs(mut store, store.sticker_sets[i].stickers, mut out, limit)
+                        break
+                    }
+                }
+            }
+            picker_queue_set_covers(mut store, mut out, limit)
+            picker_queue_sticker_thumbs(mut store, store.recent_stickers, mut out, limit)
+            picker_queue_sticker_thumbs(mut store, store.favorite_stickers, mut out, limit)
+            picker_queue_all_set_stickers(mut store, mut out, limit)
+            picker_queue_gif_thumbs(mut store, mut out, limit)
+        }
+        PickerTab.Gifs => {
+            picker_queue_gif_thumbs(mut store, mut out, limit)
+            picker_queue_sticker_thumbs(mut store, store.recent_stickers, mut out, limit)
+            picker_queue_set_covers(mut store, mut out, limit)
+        }
+        PickerTab.Emoji => {
+            picker_queue_sticker_thumbs(mut store, store.recent_stickers, mut out, limit)
+            picker_queue_set_covers(mut store, mut out, limit)
+            picker_queue_sticker_thumbs(mut store, store.favorite_stickers, mut out, limit)
+            picker_queue_gif_thumbs(mut store, mut out, limit)
+        }
+    }
+    out
+}
+
+pub fn emoji_catalog() -> Vec<EmojiCategory> {
+    [
+        EmojiCategory {
+            id: "smileys",
+            label: "Smileys & People",
+            symbol: "😀",
+            emojis: [
+                "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂",
+                "🙂", "🙃", "😉", "😊", "😇", "🥰", "😍", "🤩",
+                "😘", "😗", "😚", "😋", "😛", "😜", "🤪", "😝",
+                "🤗", "🤭", "🤫", "🤔", "🤐", "🤨", "😐", "😑",
+                "😏", "😒", "🙄", "😬", "😌", "😔", "😪", "😴",
+            ],
+        },
+        EmojiCategory {
+            id: "gestures",
+            label: "Gestures & Hearts",
+            symbol: "👋",
+            emojis: [
+                "👋", "🤚", "🖐️", "✋", "👌", "🤌", "🤏", "✌️",
+                "🤞", "🤟", "🤘", "🤙", "👈", "👉", "👆", "👇",
+                "👍", "👎", "✊", "👊", "👏", "🙌", "🫶", "🙏",
+                "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "💔",
+            ],
+        },
+        EmojiCategory {
+            id: "animals",
+            label: "Animals & Nature",
+            symbol: "🐶",
+            emojis: [
+                "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼",
+                "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🐧",
+                "🐦", "🦆", "🦅", "🦉", "🐝", "🦋", "🐢", "🐬",
+                "🌸", "🌹", "🌻", "🌿", "🍀", "🌳",
+            ],
+        },
+        EmojiCategory {
+            id: "food",
+            label: "Food & Drink",
+            symbol: "🍕",
+            emojis: [
+                "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇", "🍓",
+                "🥑", "🥦", "🌽", "🥕", "🥐", "🍞", "🧀", "🍔",
+                "🍟", "🍕", "🌮", "🍣", "🍜", "🍰", "🎂", "🍪",
+                "☕", "🍵", "🍺", "🍷",
+            ],
+        },
+        EmojiCategory {
+            id: "travel",
+            label: "Activities & Travel",
+            symbol: "⚽",
+            emojis: [
+                "⚽", "🏀", "🏈", "⚾", "🎾", "🏐", "🎮", "🎲",
+                "🎨", "🎵", "🎸", "🎧", "🎬", "🏆", "🎯", "🎉",
+                "🎊", "🎁", "🚗", "🚕", "🚌", "🚲", "✈️", "🚀",
+                "🌍", "🏖️", "🏔️", "🏠",
+            ],
+        },
+        EmojiCategory {
+            id: "objects",
+            label: "Objects & Symbols",
+            symbol: "💡",
+            emojis: [
+                "⌚", "📱", "💻", "⌨️", "📷", "💡", "🔦", "🔋",
+                "📚", "📝", "📎", "📌", "🔑", "🔒", "💎", "💰",
+                "⏰", "📅", "📦", "✉️", "🔥", "✨", "⭐", "🌟",
+                "⚡", "🌈", "☀️", "🌙", "✅", "❌",
+            ],
+        },
+    ]
+}
+
+pub fn filter_emojis(store: PickerStore, query: str) -> Vec<str> {
+    let q = picker_ascii_lower(query.trim())
+    let cats = emoji_catalog()
+    if q.is_empty() {
+        let idx: u64 = if store.active_emoji_cat < cats.len() {
+            store.active_emoji_cat
+        } else {
+            0
+        }
+        return cats[idx].emojis.clone()
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for ci in 0..cats.len() {
+        let cat_match = picker_ascii_lower(cats[ci].label).contains(q)
+        for ei in 0..cats[ci].emojis.len() {
+            let e = cats[ci].emojis[ei].clone()
+            let kw = picker_emoji_keywords(e)
+            if (cat_match || e.contains(q) || kw.contains(q)) && seen.insert(e.clone()) {
+                out.push(move e)
+            }
+        }
+    }
+    out
+}
+
+pub fn filtered_gifs(store: PickerStore) -> Vec<PickerGif> {
+    let q = picker_ascii_lower(store.search_query.trim())
+    let mood = picker_ascii_lower(store.active_gif_mood.trim())
+    let out: Vec<PickerGif> = []
+    for i in 0..store.saved_gifs.len() {
+        let name = picker_ascii_lower(store.saved_gifs[i].file_name)
+        if !q.is_empty() {
+            if name.contains(q) {
+                out.push(store.saved_gifs[i].clone())
+            }
+        } else if mood.is_empty() || mood == "trending" {
+            out.push(store.saved_gifs[i].clone())
+        } else if picker_gif_matches_mood(name, mood) {
+            out.push(store.saved_gifs[i].clone())
+        }
+    }
+    out
+}
+
+priv fn picker_record_path(mut store: PickerStore, file_id: i64, local_path: str) {
+    if file_id > 0 && !local_path.is_empty() {
+        store.thumb_paths.insert(file_id, local_path.clone())
+    }
+}
+
+priv fn picker_index_sticker_paths(mut store: PickerStore, list: Vec<PickerSticker>) {
+    for i in 0..list.len() {
+        picker_record_path(mut store, list[i].thumb_file_id, list[i].thumb_path)
+    }
+}
+
+priv fn picker_patch_stickers_path(mut list: Vec<PickerSticker>, file_id: i64, local_path: str) {
+    for i in 0..list.len() {
+        if list[i].thumb_file_id == file_id {
+            list[i].thumb_path = local_path.clone()
+        }
+    }
+}
+
+priv fn picker_queue_file(mut store: PickerStore, fid: i64, mut out: Vec<i64>, limit: u64) {
+    if out.len() >= limit || fid <= 0 {
+        return
+    }
+    if !store.thumb_paths.contains(fid) && store.thumb_downloads_requested.insert(fid) {
+        out.push(fid)
+    }
+}
+
+priv fn picker_queue_sticker_thumbs(mut store: PickerStore, list: Vec<PickerSticker>, mut out: Vec<i64>, limit: u64) {
+    for i in 0..list.len() {
+        if out.len() >= limit {
+            return
+        }
+        picker_queue_file(mut store, list[i].thumb_file_id, mut out, limit)
+    }
+}
+
+priv fn picker_queue_set_covers(mut store: PickerStore, mut out: Vec<i64>, limit: u64) {
+    for i in 0..store.sticker_sets.len() {
+        if out.len() >= limit {
+            return
+        }
+        picker_queue_file(mut store, store.sticker_sets[i].thumb_file_id, mut out, limit)
+    }
+}
+
+priv fn picker_queue_all_set_stickers(mut store: PickerStore, mut out: Vec<i64>, limit: u64) {
+    for i in 0..store.sticker_sets.len() {
+        if out.len() >= limit {
+            return
+        }
+        picker_queue_sticker_thumbs(mut store, store.sticker_sets[i].stickers, mut out, limit)
+    }
+}
+
+priv fn picker_queue_gif_thumbs(mut store: PickerStore, mut out: Vec<i64>, limit: u64) {
+    for i in 0..store.saved_gifs.len() {
+        if out.len() >= limit {
+            return
+        }
+        picker_queue_file(mut store, store.saved_gifs[i].thumb_file_id, mut out, limit)
+    }
+}
+
+priv fn picker_gif_matches_mood(name_lower: str, mood: str) -> bool {
+    if mood == "😂" || mood == "🤣" || mood == "funny" || mood == "laugh" {
+        name_lower.contains("laugh") || name_lower.contains("lol") || name_lower.contains("funny") || name_lower.contains("haha")
+    } else if mood == "❤️" || mood == "😍" || mood == "love" {
+        name_lower.contains("love") || name_lower.contains("heart") || name_lower.contains("kiss")
+    } else if mood == "👍" || mood == "yes" {
+        name_lower.contains("yes") || name_lower.contains("ok") || name_lower.contains("thumb") || name_lower.contains("good")
+    } else if mood == "🎉" || mood == "🥳" || mood == "party" {
+        name_lower.contains("party") || name_lower.contains("dance") || name_lower.contains("celebrate") || name_lower.contains("happy")
+    } else if mood == "😢" || mood == "😭" || mood == "sad" {
+        name_lower.contains("sad") || name_lower.contains("cry") || name_lower.contains("tear")
+    } else if mood == "🔥" || mood == "fire" {
+        name_lower.contains("fire") || name_lower.contains("hot") || name_lower.contains("lit")
+    } else if mood == "👏" || mood == "clap" {
+        name_lower.contains("clap") || name_lower.contains("applause") || name_lower.contains("bravo")
+    } else if mood == "👋" || mood == "hi" {
+        name_lower.contains("hi") || name_lower.contains("hello") || name_lower.contains("wave") || name_lower.contains("bye")
+    } else {
+        name_lower.contains(mood)
+    }
+}
+
+priv fn picker_emoji_keywords(e: str) -> str {
+    if e == "😀" || e == "😃" || e == "😄" || e == "😁" { "smile happy grin joy" }
+    else if e == "😆" || e == "😅" { "laugh sweat haha" }
+    else if e == "🤣" || e == "😂" { "laugh lol rofl cry joy tears funny" }
+    else if e == "🙂" || e == "🙃" { "smile slight upside" }
+    else if e == "😉" { "wink flirt" }
+    else if e == "😊" || e == "😇" { "smile blush happy angel innocent" }
+    else if e == "🥰" || e == "😍" || e == "🤩" { "love heart eyes starstruck happy" }
+    else if e == "😘" || e == "😗" || e == "😚" { "kiss love heart" }
+    else if e == "😋" || e == "😛" || e == "😜" || e == "🤪" || e == "😝" { "yum tongue silly crazy playful" }
+    else if e == "🤗" { "hug warm happy" }
+    else if e == "🤭" || e == "🤫" { "oops quiet shh secret" }
+    else if e == "🤔" { "think hmm wonder question" }
+    else if e == "🤐" || e == "🤨" || e == "😐" || e == "😑" { "neutral meh quiet raised eyebrow" }
+    else if e == "😏" || e == "😒" || e == "🙄" || e == "😬" { "smirk unamused eyeroll awkward cringe" }
+    else if e == "😌" || e == "😔" { "relieved sad pensive" }
+    else if e == "😪" || e == "😴" { "sleep tired zzz nap" }
+    else if e == "😭" { "cry sad tears sob" }
+    else if e == "😎" { "cool sunglasses awesome" }
+    else if e == "👋" || e == "🤚" || e == "🖐️" || e == "✋" { "wave hand hi hello bye stop" }
+    else if e == "👌" || e == "🤌" || e == "🤏" { "ok good perfect pinch" }
+    else if e == "✌️" || e == "🤞" || e == "🤟" || e == "🤘" || e == "🤙" { "peace victory luck rock call" }
+    else if e == "👈" || e == "👉" || e == "👆" || e == "👇" { "point direction arrow" }
+    else if e == "👍" { "thumbs up yes ok good like approve" }
+    else if e == "👎" { "thumbs down no bad dislike" }
+    else if e == "✊" || e == "👊" { "fist punch bump power" }
+    else if e == "👏" || e == "🙌" { "clap applause cheer praise yay" }
+    else if e == "🫶" || e == "🙏" { "pray thanks please heart hands hope" }
+    else if e == "❤️" || e == "🧡" || e == "💛" || e == "💚" || e == "💙" || e == "💜" || e == "🖤" { "heart love like" }
+    else if e == "💔" { "broken heart sad" }
+    else if e == "🐶" { "dog puppy pet animal" }
+    else if e == "🐱" { "cat kitty kitten pet animal" }
+    else if e == "🐭" || e == "🐹" || e == "🐰" { "mouse hamster rabbit bunny pet" }
+    else if e == "🦊" || e == "🐻" || e == "🐼" || e == "🐨" { "fox bear panda koala animal" }
+    else if e == "🐯" || e == "🦁" || e == "🐮" || e == "🐷" { "tiger lion cow pig animal" }
+    else if e == "🐸" || e == "🐵" || e == "🐧" { "frog monkey penguin animal" }
+    else if e == "🐦" || e == "🦆" || e == "🦅" || e == "🦉" { "bird duck eagle owl" }
+    else if e == "🐝" || e == "🦋" || e == "🐢" || e == "🐬" { "bee butterfly turtle dolphin" }
+    else if e == "🌸" || e == "🌹" || e == "🌻" { "flower rose sunflower blossom spring" }
+    else if e == "🌿" || e == "🍀" || e == "🌳" { "leaf clover luck tree nature plant" }
+    else if e == "🍎" || e == "🍐" || e == "🍊" || e == "🍋" || e == "🍌" || e == "🍉" || e == "🍇" || e == "🍓" { "fruit apple orange lemon banana watermelon grape strawberry food" }
+    else if e == "🥑" || e == "🥦" || e == "🌽" || e == "🥕" { "vegetable avocado broccoli corn carrot food" }
+    else if e == "🥐" || e == "🍞" || e == "🧀" { "bread croissant cheese food" }
+    else if e == "🍔" || e == "🍟" || e == "🍕" || e == "🌮" || e == "🍣" || e == "🍜" { "burger fries pizza taco sushi ramen noodle soup food" }
+    else if e == "🍰" || e == "🎂" || e == "🍪" { "cake birthday cookie dessert sweet" }
+    else if e == "☕" || e == "🍵" || e == "🍺" || e == "🍷" { "coffee tea beer wine drink" }
+    else if e == "⚽" || e == "🏀" || e == "🏈" || e == "⚾" || e == "🎾" || e == "🏐" { "sport ball soccer basketball football baseball tennis" }
+    else if e == "🎮" || e == "🎲" || e == "🎨" { "game video dice art" }
+    else if e == "🎵" || e == "🎸" || e == "🎧" || e == "🎬" { "music song guitar headphones movie film" }
+    else if e == "🏆" || e == "🎯" { "trophy win award target goal" }
+    else if e == "🎉" || e == "🎊" || e == "🎁" || e == "🥳" { "party celebrate confetti gift birthday" }
+    else if e == "🚗" || e == "🚕" || e == "🚌" || e == "🚲" { "car taxi bus bike drive travel" }
+    else if e == "✈️" || e == "🚀" { "plane airplane flight rocket launch space travel" }
+    else if e == "🌍" || e == "🏖️" || e == "🏔️" || e == "🏠" { "earth world beach mountain home travel" }
+    else if e == "⌚" || e == "📱" || e == "💻" || e == "⌨️" || e == "📷" { "watch phone laptop computer keyboard camera tech" }
+    else if e == "💡" || e == "🔦" || e == "🔋" { "lightbulb idea flashlight battery energy" }
+    else if e == "📚" || e == "📝" || e == "📎" || e == "📌" { "book note memo clip pin office" }
+    else if e == "🔑" || e == "🔒" { "key lock security private" }
+    else if e == "💎" || e == "💰" { "gem diamond money rich cash" }
+    else if e == "⏰" || e == "📅" || e == "📦" || e == "✉️" { "alarm clock calendar box mail email" }
+    else if e == "🔥" { "fire hot lit flame" }
+    else if e == "✨" || e == "⭐" || e == "🌟" { "sparkle star shine glow" }
+    else if e == "⚡" || e == "🌈" || e == "☀️" || e == "🌙" { "lightning zap rainbow sun moon weather" }
+    else if e == "✅" { "check done yes ok green" }
+    else if e == "❌" { "cross no error cancel red" }
+    else { "" }
+}
+
+priv fn picker_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}

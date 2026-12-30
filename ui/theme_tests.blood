@@ -81,13 +81,18 @@ test "platform design tokens capture distinct OS geometry and cues" {
     assert mac.corner_shape == ui.CornerShape.Squircle
     assert mac.selected_row_accent_fill
     assert !mac.selected_row_left_bar
-    assert mac.folder_rail_w == 82.0
+    assert mac.folder_rail_w == 78.0
     assert mac.sidebar_w == 292.0
-    assert mac.row_h == 70.0
+    assert mac.row_h == 67.0
     assert mac.avatar_row == 48.0
     assert mac.avatar_msg == 30.0
+    assert mac.avatar_header == 36.0
     assert mac.row_radius == 12.0
-    assert mac.card_outer_radius == 18.0
+    assert mac.card_outer_radius == 16.0
+    assert mac.bubble_outer_radius == 17.0
+    assert mac.bubble_inner_radius == 5.0
+    assert mac.search_radius == 17.0
+    assert mac.composer_radius == 19.0
     assert mac.shortcut_label == "Cmd+K"
 
     let win = design_tokens(.Windows, true)

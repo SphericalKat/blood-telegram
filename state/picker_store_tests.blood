@@ -1,0 +1,156 @@
+namespace blood_telegram
+
+test "picker store toggle, tab switch, search, and recent emoji dedup" {
+    let store = new_picker_store()
+    assert !store.open
+    assert store.active_tab == PickerTab.Emoji
+    assert !store.recent_emojis.is_empty()
+
+    toggle_picker(mut store)
+    assert store.open
+    set_picker_search(mut store, "cat")
+    assert store.search_query == "cat"
+
+    set_picker_tab(mut store, PickerTab.Stickers)
+    assert store.active_tab == PickerTab.Stickers
+    assert store.search_query == ""
+
+    close_picker(mut store)
+    assert !store.open
+
+    record_recent_emoji(mut store, "   ")
+    record_recent_emoji(mut store, "🚀")
+    assert store.recent_emojis[0] == "🚀"
+    record_recent_emoji(mut store, "😂")
+    assert store.recent_emojis[0] == "😂"
+    let laugh_count: u64 = 0
+    for i in 0..store.recent_emojis.len() {
+        if store.recent_emojis[i] == "😂" {
+            laugh_count += 1
+        }
+    }
+    assert laugh_count == 1
+
+    // Cap at 24 items.
+    let extras = [
+        "1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟",
+        "🇦", "🇧", "🇨", "🇩", "🇪", "🇫", "🇬", "🇭", "🇮", "🇯", "🇰", "🇱", "🇲", "🇳", "🇴",
+    ]
+    for i in 0..extras.len() {
+        record_recent_emoji(mut store, extras[i])
+    }
+    assert store.recent_emojis.len() == 24
+    assert store.recent_emojis[0] == "🇴"
+}
+
+test "emoji catalog and keyword filtering" {
+    let store = new_picker_store()
+    let cats = emoji_catalog()
+    assert cats.len() == 6
+    let total: u64 = 0
+    for i in 0..cats.len() {
+        total += cats[i].emojis.len()
+    }
+    assert total >= 180
+
+    let hearts = filter_emojis(store, "HEART")
+    assert !hearts.is_empty()
+    let found_red = false
+    for i in 0..hearts.len() {
+        if hearts[i] == "❤️" {
+            found_red = true
+        }
+    }
+    assert found_red
+
+    let cats_res = filter_emojis(store, "cat")
+    assert cats_res.len() == 1
+    assert cats_res[0] == "🐱"
+
+    let default_cat = filter_emojis(store, "")
+    assert default_cat.len() == cats[0].emojis.len()
+}
+
+test "apply_picker_event, mark_picker_file_ready, and set request batching" {
+    let store = new_picker_store()
+    let sets: Vec<PickerStickerSet> = []
+    for i in 1..11 {
+        sets.push(PickerStickerSet {
+            id: i.to_i64() * 100,
+            title: "Pack $i",
+            thumb_file_id: i.to_i64() * 10,
+            thumb_path: "",
+            stickers: [],
+        })
+    }
+    apply_picker_event(mut store, PickerTdEvent.InstalledStickerSetsLoaded(sets))
+    assert store.sticker_sets.len() == 10
+
+    let first_batch = next_picker_set_requests(mut store)
+    assert first_batch.len() == 8
+    assert first_batch[0] == 100
+    assert first_batch[7] == 800
+    assert next_picker_set_requests(mut store).is_empty()
+
+    // Selecting a set beyond the top 8 queues its details on demand.
+    store.active_sticker_pack = 1000
+    let extra_batch = next_picker_set_requests(mut store)
+    assert extra_batch == [1000]
+
+    apply_picker_event(mut store, PickerTdEvent.StickerSetLoaded(PickerStickerSet {
+        id: 100,
+        title: "Pack 1",
+        thumb_file_id: 10,
+        thumb_path: "/tmp/p1.webp",
+        stickers: [
+            PickerSticker { file_id: 1001, thumb_file_id: 1002, thumb_path: "", emoji: "😀", set_id: 100, width: 512, height: 512 },
+        ],
+    }))
+    assert store.thumb_paths.lookup(10) == .Some("/tmp/p1.webp")
+    assert store.sticker_sets[0].stickers.len() == 1
+
+    // Re-receiving installed sets preserves already-loaded stickers.
+    apply_picker_event(mut store, PickerTdEvent.InstalledStickerSetsLoaded([
+        PickerStickerSet { id: 100, title: "Pack 1", thumb_file_id: 10, thumb_path: "", stickers: [] },
+    ]))
+    assert store.sticker_sets[0].stickers.len() == 1
+
+    mark_picker_file_ready(mut store, 1002, "/tmp/s1002.webp")
+    assert store.thumb_paths.lookup(1002) == .Some("/tmp/s1002.webp")
+    assert store.sticker_sets[0].stickers[0].thumb_path == "/tmp/s1002.webp"
+}
+
+test "next_picker_thumb_downloads prioritizes active tab and filtered_gifs filters by mood and search" {
+    let store = new_picker_store()
+    apply_picker_event(mut store, PickerTdEvent.RecentStickersLoaded([
+        PickerSticker { file_id: 10, thumb_file_id: 11, thumb_path: "", emoji: "😂", set_id: 1, width: 512, height: 512 },
+        PickerSticker { file_id: 12, thumb_file_id: 13, thumb_path: "/tmp/ready.webp", emoji: "🔥", set_id: 1, width: 512, height: 512 },
+    ]))
+    apply_picker_event(mut store, PickerTdEvent.SavedGifsLoaded([
+        PickerGif { file_id: 20, thumb_file_id: 21, thumb_path: "", width: 320, height: 240, file_name: "cat_laugh.mp4" },
+        PickerGif { file_id: 22, thumb_file_id: 23, thumb_path: "", width: 320, height: 240, file_name: "sad_rain.mp4" },
+    ]))
+
+    set_picker_tab(mut store, PickerTab.Gifs)
+    let dl_gifs = next_picker_thumb_downloads(mut store, 2)
+    assert dl_gifs == [21, 23]
+
+    // Ready files (13) and already-requested files (21, 23) are skipped.
+    let dl_rest = next_picker_thumb_downloads(mut store, 4)
+    assert dl_rest == [11]
+
+    // Mood and search filtering for GIFs.
+    assert filtered_gifs(store).len() == 2
+    store.active_gif_mood = "😂"
+    let funny = filtered_gifs(store)
+    assert funny.len() == 1
+    assert funny[0].file_id == 20
+
+    store.active_gif_mood = "trending"
+    assert filtered_gifs(store).len() == 2
+
+    set_picker_search(mut store, "RAIN")
+    let searched = filtered_gifs(store)
+    assert searched.len() == 1
+    assert searched[0].file_id == 22
+}

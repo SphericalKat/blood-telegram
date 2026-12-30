@@ -49,8 +49,21 @@ pub fn req_load_chats(limit: i64) -> str {
 }
 
 pub fn req_get_chat_history(chat_id: i64, from_message_id: i64, limit: i64) -> str {
+    req_get_chat_history_mode(chat_id, from_message_id, limit, false)
+}
+
+pub fn req_get_chat_history_mode(
+    chat_id: i64,
+    from_message_id: i64,
+    limit: i64,
+    only_local: bool,
+) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("{\"@type\":\"getChatHistory\",\"@extra\":\"hist:")
+    if only_local {
+        b.push_str("{\"@type\":\"getChatHistory\",\"@extra\":\"hist_local:")
+    } else {
+        b.push_str("{\"@type\":\"getChatHistory\",\"@extra\":\"hist:")
+    }
     b.push_i64(chat_id)
     b.push_str("\",\"chat_id\":")
     b.push_i64(chat_id)
@@ -58,7 +71,86 @@ pub fn req_get_chat_history(chat_id: i64, from_message_id: i64, limit: i64) -> s
     b.push_i64(from_message_id)
     b.push_str(",\"offset\":0,\"limit\":")
     b.push_i64(limit)
+    if only_local {
+        b.push_str(",\"only_local\":true}")
+    } else {
+        b.push_str(",\"only_local\":false}")
+    }
+    finish_json(b)
+}
+
+pub fn req_get_chat_history_around(
+    chat_id: i64,
+    from_message_id: i64,
+    offset: i64,
+    limit: i64,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getChatHistory\",\"@extra\":\"hist_around:")
+    b.push_i64(chat_id)
+    b.push_str("\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"from_message_id\":")
+    b.push_i64(from_message_id)
+    b.push_str(",\"offset\":")
+    b.push_i64(offset)
+    b.push_str(",\"limit\":")
+    b.push_i64(limit)
     b.push_str(",\"only_local\":false}")
+    finish_json(b)
+}
+
+pub fn req_set_option_bool(name: str, value: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"setOption\",\"name\":")
+    std.json.push_str(mut b, name)
+    b.push_str(",\"value\":{\"@type\":\"optionValueBoolean\",\"value\":")
+    if value {
+        b.push_str("true}}")
+    } else {
+        b.push_str("false}}")
+    }
+    finish_json(b)
+}
+
+pub fn req_optimize_storage(
+    size_bytes: i64,
+    ttl_secs: i64,
+    count: i64,
+    immunity_delay_secs: i64,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"optimizeStorage\",\"size\":")
+    b.push_i64(size_bytes)
+    b.push_str(",\"ttl\":")
+    b.push_i64(ttl_secs)
+    b.push_str(",\"count\":")
+    b.push_i64(count)
+    b.push_str(",\"immunity_delay\":")
+    b.push_i64(immunity_delay_secs)
+    b.push_str(",\"file_types\":[{\"@type\":\"fileTypePhoto\"},{\"@type\":\"fileTypeVideo\"},{\"@type\":\"fileTypeDocument\"},{\"@type\":\"fileTypeAnimation\"},{\"@type\":\"fileTypeAudio\"},{\"@type\":\"fileTypeVoiceNote\"},{\"@type\":\"fileTypeVideoNote\"},{\"@type\":\"fileTypeWallpaper\"}],\"chat_ids\":[],\"exclude_chat_ids\":[0],\"return_deleted_file_statistics\":false,\"chat_limit\":0}")
+    finish_json(b)
+}
+
+pub fn req_get_user(user_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getUser\",\"user_id\":")
+    b.push_i64(user_id)
+    b.push_str("}")
+    finish_json(b)
+}
+
+pub fn req_get_message_viewers(chat_id: i64, message_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getMessageViewers\",\"@extra\":\"viewers:")
+    b.push_i64(chat_id)
+    b.push_str(":")
+    b.push_i64(message_id)
+    b.push_str("\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str(",\"message_id\":")
+    b.push_i64(message_id)
+    b.push_str("}")
     finish_json(b)
 }
 
@@ -89,7 +181,9 @@ pub fn req_view_messages(chat_id: i64, message_ids: Vec<i64>) -> str {
 
 pub fn req_download_file(file_id: i64) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("{\"@type\":\"downloadFile\",\"file_id\":")
+    b.push_str("{\"@type\":\"downloadFile\",\"@extra\":\"dl:")
+    b.push_i64(file_id)
+    b.push_str("\",\"file_id\":")
     b.push_i64(file_id)
     b.push_str(",\"priority\":16,\"offset\":0,\"limit\":0,\"synchronous\":false}")
     finish_json(b)
@@ -105,6 +199,21 @@ pub fn req_log_out() -> str {
 
 pub fn req_get_authorization_state() -> str {
     "{\"@type\":\"getAuthorizationState\"}"
+}
+
+pub fn req_get_me() -> str {
+    "{\"@type\":\"getMe\",\"@extra\":\"get_me\"}"
+}
+
+/// Loads a single chat into TDLib session memory, emitting a direct `chat` response so the
+/// chat list entry and its local SQLite history become available even when `loadChats` has
+/// not reached it yet.
+pub fn req_get_chat(chat_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getChat\",\"@extra\":\"get_chat\",\"chat_id\":")
+    b.push_i64(chat_id)
+    b.push_str("}")
+    finish_json(b)
 }
 
 pub fn req_set_log_verbosity(level: i64) -> str {
@@ -137,12 +246,56 @@ priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
     } else if (kind == "updateNewChat") {
         let chat_cur = cur.field("chat")?
         TdEvent.ChatLoaded(parse_chat(chat_cur)?)
+    } else if (kind == "chat") {
+        // Direct `getChat` response carries the chat object at the top level.
+        TdEvent.ChatLoaded(parse_chat(cur)?)
     } else if (kind == "updateChatLastMessage") {
         let chat_id = cur.i64_or("chat_id", 0)?
-        let last_msg = parse_last_message_preview(cur)?
-        let last_date = parse_last_message_date(cur)?
         let order = parse_first_order(cur)?
-        TdEvent.ChatUpdated { chat_id, last_message: last_msg, unread_count: .None, order, last_date }
+        match cur.opt_field("last_message")? {
+            .Some(msg_cur) => {
+                if (msg_cur.kind()? == .Object) {
+                    let meta = parse_message_last_meta(msg_cur)?
+                    TdEvent.ChatUpdated {
+                        chat_id,
+                        last_message: .Some(meta.text),
+                        unread_count: .None,
+                        order,
+                        last_date: .Some(meta.date),
+                        last_message_id: .Some(meta.id),
+                        last_message_is_outgoing: .Some(meta.is_outgoing),
+                        last_message_sender_id: .Some(meta.sender_id),
+                        last_message_sending_state: .Some(meta.sending_state),
+                    }
+                } else {
+                    // Explicit null last_message clears sidebar preview and receipt metadata.
+                    TdEvent.ChatUpdated {
+                        chat_id,
+                        last_message: .Some(""),
+                        unread_count: .None,
+                        order,
+                        last_date: .Some(0),
+                        last_message_id: .Some(0),
+                        last_message_is_outgoing: .Some(false),
+                        last_message_sender_id: .Some(0),
+                        last_message_sending_state: .Some(SendingState.Sent),
+                    }
+                }
+            }
+            // In TDLib, updateChatLastMessage always carries last_message (object or null).
+            // std.json.Cursor.opt_field yields .None for JSON null, so clear preview and receipt meta.
+            .None => TdEvent.ChatUpdated {
+                chat_id,
+                last_message: .Some(""),
+                unread_count: .None,
+                order,
+                last_date: .Some(0),
+                last_message_id: .Some(0),
+                last_message_is_outgoing: .Some(false),
+                last_message_sender_id: .Some(0),
+                last_message_sending_state: .Some(SendingState.Sent),
+            }
+        }
     } else if (kind == "updateChatPosition") {
         let chat_id = cur.i64_or("chat_id", 0)?
         let order: Option<i64> = match cur.opt_field("position")? {
@@ -155,22 +308,108 @@ priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
             }
             .None => Option.None
         }
-        TdEvent.ChatUpdated { chat_id, last_message: .None, unread_count: .None, order, last_date: .None }
+        TdEvent.ChatUpdated {
+            chat_id,
+            last_message: .None,
+            unread_count: .None,
+            order,
+            last_date: .None,
+            last_message_id: .None,
+            last_message_is_outgoing: .None,
+            last_message_sender_id: .None,
+            last_message_sending_state: .None,
+        }
     } else if (kind == "updateChatReadInbox") {
         let chat_id = cur.i64_or("chat_id", 0)?
         let unread = cur.opt_i64("unread_count")?
-        TdEvent.ChatUpdated { chat_id, last_message: .None, unread_count: unread, order: .None, last_date: .None }
+        TdEvent.ChatUpdated {
+            chat_id,
+            last_message: .None,
+            unread_count: unread,
+            order: .None,
+            last_date: .None,
+            last_message_id: .None,
+            last_message_is_outgoing: .None,
+            last_message_sender_id: .None,
+            last_message_sending_state: .None,
+        }
     } else if (kind == "updateUser") {
         match cur.opt_field("user")? {
             .Some(user_cur) => parse_user_loaded(user_cur)?
             .None => TdEvent.Ignored
         }
+    } else if (kind == "user") {
+        let extra = cur.str_or("@extra", "")?
+        if (extra == "get_me") {
+            let id = cur.i64_or("id", 0)?
+            if (id != 0) {
+                TdEvent.MyUserIdLoaded(id)
+            } else {
+                TdEvent.Ignored
+            }
+        } else {
+            parse_user_loaded(cur)?
+        }
+    } else if (kind == "updateOption") {
+        let name = cur.str_or("name", "")?
+        if (name == "my_id") {
+            match cur.opt_field("value")? {
+                .Some(val_cur) => {
+                    if (val_cur.kind()? == .Object) {
+                        match parse_td_i64_field(val_cur, "value")? {
+                            .Some(uid) if uid != 0 => TdEvent.MyUserIdLoaded(uid)
+                            _ => TdEvent.Ignored
+                        }
+                    } else {
+                        TdEvent.Ignored
+                    }
+                }
+                .None => TdEvent.Ignored
+            }
+        } else {
+            TdEvent.Ignored
+        }
     } else if (kind == "updateNewMessage") {
         let msg_cur = cur.field("message")?
         TdEvent.NewMessage(parse_message(msg_cur)?)
+    } else if (kind == "updateMessageSendSucceeded") {
+        let old_message_id = cur.i64_or("old_message_id", 0)?
+        let msg_cur = cur.field("message")?
+        let message = parse_message(msg_cur)?
+        TdEvent.MessageSendSucceeded { old_message_id, message }
+    } else if (kind == "updateMessageSendFailed") {
+        let old_message_id = cur.i64_or("old_message_id", 0)?
+        let msg_cur = cur.field("message")?
+        let parsed = parse_message(msg_cur)?
+        let message = Message {
+            id: parsed.id,
+            chat_id: parsed.chat_id,
+            sender_name: parsed.sender_name,
+            is_outgoing: parsed.is_outgoing,
+            text: parsed.text,
+            date: parsed.date,
+            sender_user_id: parsed.sender_user_id,
+            edit_date: parsed.edit_date,
+            sender_tag: parsed.sender_tag,
+            author_signature: parsed.author_signature,
+            sending_state: SendingState.Failed,
+            media_kind: parsed.media_kind,
+        }
+        let error_message = match cur.opt_field("error")? {
+            .Some(err_cur) => {
+                if (err_cur.kind()? == .Object) {
+                    err_cur.str_or("message", "")?
+                } else {
+                    ""
+                }
+            }
+            .None => ""
+        }
+        TdEvent.MessageSendFailed { old_message_id, message, error_message }
     } else if (kind == "messages") {
         let messages: Vec<Message> = []
         let extra = cur.str_or("@extra", "")?
+        let is_local = extra.starts_with("hist_local:")
         let chat_id = parse_hist_extra_chat_id(extra)
         if (cur.opt_field("messages")? is .Some(arr_cur)) {
             if (arr_cur.kind()? == .Array) {
@@ -189,14 +428,22 @@ priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
                 }
             }
         }
-        TdEvent.HistoryLoaded { chat_id, messages }
+        if is_local {
+            TdEvent.HistoryLocalLoaded { chat_id, messages }
+        } else {
+            TdEvent.HistoryLoaded { chat_id, messages }
+        }
     } else if (kind == "updateFile") {
         match cur.opt_field("file")? {
             .Some(f_cur) => {
                 if (f_cur.kind()? == .Object) {
-                    let (file_id, local_path, downloaded) = parse_file_info(f_cur)?
-                    if (file_id > 0) {
+                    let (file_id, local_path, downloaded, is_active) = parse_file_info(f_cur)?
+                    if (file_id <= 0) {
+                        TdEvent.Ignored
+                    } else if (downloaded) {
                         TdEvent.FileUpdated { file_id, local_path, downloaded }
+                    } else if (!is_active) {
+                        TdEvent.FileDownloadStopped { file_id }
                     } else {
                         TdEvent.Ignored
                     }
@@ -207,10 +454,14 @@ priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
             .None => TdEvent.Ignored
         }
     } else if (kind == "file") {
-        // Direct response to downloadFile when a file is already cached or starts downloading.
-        let (file_id, local_path, downloaded) = parse_file_info(cur)?
-        if (file_id > 0) {
+        // Direct response to downloadFile when a file is already cached, downloading, or stopped.
+        let (file_id, local_path, downloaded, is_active) = parse_file_info(cur)?
+        if (file_id <= 0) {
+            TdEvent.Ignored
+        } else if (downloaded) {
             TdEvent.FileUpdated { file_id, local_path, downloaded }
+        } else if (!is_active) {
+            TdEvent.FileDownloadStopped { file_id }
         } else {
             TdEvent.Ignored
         }
@@ -218,11 +469,32 @@ priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
         let chat_id = cur.i64_or("chat_id", 0)?
         let (photo_file_id, local_path) = parse_chat_photo_small(cur)?
         TdEvent.ChatPhotoUpdated { chat_id, photo_file_id, local_path }
+    } else if (kind == "ok") {
+        let extra = cur.str_or("@extra", "")?
+        if (extra == "load_chats") {
+            TdEvent.ChatsBatchLoaded { archived: false }
+        } else if (extra == "load_archived") {
+            TdEvent.ChatsBatchLoaded { archived: true }
+        } else {
+            TdEvent.Ignored
+        }
     } else if (kind == "error") {
         let code = cur.i64_or("code", 0)?
         let extra = cur.str_or("@extra", "")?
         // TDLib returns 404 for loadChats once all chats in the list are loaded.
         if (code == 404 && (extra == "load_chats" || extra == "load_archived")) {
+            return TdEvent.Ignored
+        }
+        // Release in-flight download tracking when a specific downloadFile request errors out.
+        if (extra.starts_with("dl:")) {
+            let file_id = parse_dl_extra_file_id(extra)
+            if (file_id > 0) {
+                return TdEvent.FileDownloadStopped { file_id }
+            }
+            return TdEvent.Ignored
+        }
+        // Optional background metadata lookups must never surface a user-facing error banner.
+        if (is_background_metadata_extra(extra)) {
             return TdEvent.Ignored
         }
         let message = cur.str_or("message", "Unknown TDLib error")?
@@ -255,30 +527,61 @@ priv fn parse_chat(c: std.json.Cursor) -> Chat fails { std.json.Bad } {
     let title = c.str_or("title", "")?
     let unread_count = c.i64_or("unread_count", 0)?
     let last_read_outbox_id = c.i64_or("last_read_outbox_message_id", 0)?
+    let last_read_inbox_id = c.i64_or("last_read_inbox_message_id", 0)?
     let is_muted = parse_chat_is_muted(c)?
-    let (last_message, last_date, last_message_id, last_message_is_outgoing, last_message_sender_id) = parse_last_message_meta(c)?
+    let meta = parse_last_message_meta(c)?
     let (order_opt, is_pinned, is_archived) = parse_chat_positions(c)?
     let order = match order_opt {
         .Some(o) => o
         .None => 0
     }
     let (photo_file_id, photo_local_path) = parse_chat_photo_small(c)?
+    let (chat_kind, group_id) = parse_chat_type(c)?
     Chat {
         id,
         title,
-        last_message,
+        last_message: meta.text,
         unread_count,
         order,
-        last_date,
+        last_date: meta.date,
         photo_file_id,
         photo_local_path,
-        last_message_id,
-        last_message_is_outgoing,
-        last_message_sender_id,
+        last_message_id: meta.id,
+        last_message_is_outgoing: meta.is_outgoing,
+        last_message_sender_id: meta.sender_id,
+        last_message_sending_state: meta.sending_state,
         last_read_outbox_id,
+        last_read_inbox_id,
         is_muted,
         is_pinned,
         is_archived,
+        chat_kind,
+        group_id,
+    }
+}
+
+priv fn parse_chat_type(c: std.json.Cursor) -> (ChatKind, i64) fails { std.json.Bad } {
+    match c.opt_field("type")? {
+        .Some(t_cur) => {
+            if (t_cur.kind()? != .Object) {
+                return (ChatKind.Private, 0)
+            }
+            let kind = t_cur.str_or("@type", "")?
+            if (kind == "chatTypeBasicGroup") {
+                (ChatKind.BasicGroup, t_cur.i64_or("basic_group_id", 0)?)
+            } else if (kind == "chatTypeSupergroup") {
+                let sg_id = t_cur.i64_or("supergroup_id", 0)?
+                let is_channel = t_cur.bool_or("is_channel", false)?
+                if is_channel {
+                    (ChatKind.Channel, sg_id)
+                } else {
+                    (ChatKind.Supergroup, sg_id)
+                }
+            } else {
+                (ChatKind.Private, 0)
+            }
+        }
+        .None => (ChatKind.Private, 0)
     }
 }
 
@@ -295,32 +598,68 @@ priv fn parse_chat_is_muted(c: std.json.Cursor) -> bool fails { std.json.Bad } {
     }
 }
 
-priv fn parse_last_message_meta(c: std.json.Cursor) -> (str, i64, i64, bool, i64) fails { std.json.Bad } {
-    match c.opt_field("last_message")? {
-        .Some(msg_cur) => {
-            if (msg_cur.kind()? == .Object) {
-                let text = parse_message_text(msg_cur)?
-                let date = msg_cur.i64_or("date", 0)?
-                let msg_id = msg_cur.i64_or("id", 0)?
-                let is_outgoing = msg_cur.bool_or("is_outgoing", false)?
-                let sender_id = parse_sender_user_id(msg_cur)?
-                (text, date, msg_id, is_outgoing, sender_id)
+priv struct LastMessageMeta {
+    text: str = ""
+    date: i64 = 0
+    id: i64 = 0
+    is_outgoing: bool = false
+    sender_id: i64 = 0
+    sending_state: SendingState = SendingState.Sent
+}
+
+priv fn parse_sending_state(c: std.json.Cursor) -> SendingState fails { std.json.Bad } {
+    match c.opt_field("sending_state")? {
+        .Some(st_cur) => {
+            if (st_cur.kind()? != .Object) {
+                return SendingState.Sent
+            }
+            let st_type = st_cur.str_or("@type", "")?
+            if (st_type == "messageSendingStatePending") {
+                SendingState.Pending
+            } else if (st_type == "messageSendingStateFailed") {
+                SendingState.Failed
             } else {
-                ("", 0, 0, false, 0)
+                SendingState.Sent
             }
         }
-        .None => ("", 0, 0, false, 0)
+        .None => SendingState.Sent
     }
 }
 
-priv fn parse_file_info(f_cur: std.json.Cursor) -> (i64, str, bool) fails { std.json.Bad } {
+priv fn parse_message_last_meta(msg_cur: std.json.Cursor) -> LastMessageMeta fails { std.json.Bad } {
+    LastMessageMeta {
+        text: parse_message_text(msg_cur)?,
+        date: msg_cur.i64_or("date", 0)?,
+        id: msg_cur.i64_or("id", 0)?,
+        is_outgoing: msg_cur.bool_or("is_outgoing", false)?,
+        sender_id: parse_sender_user_id(msg_cur)?,
+        sending_state: parse_sending_state(msg_cur)?,
+    }
+}
+
+priv fn parse_last_message_meta(c: std.json.Cursor) -> LastMessageMeta fails { std.json.Bad } {
+    match c.opt_field("last_message")? {
+        .Some(msg_cur) => {
+            if (msg_cur.kind()? == .Object) {
+                parse_message_last_meta(msg_cur)?
+            } else {
+                LastMessageMeta {}
+            }
+        }
+        .None => LastMessageMeta {}
+    }
+}
+
+priv fn parse_file_info(f_cur: std.json.Cursor) -> (i64, str, bool, bool) fails { std.json.Bad } {
     let file_id = f_cur.i64_or("id", 0)?
     let local_path = ""
     let downloaded = false
+    let is_active = false
     match f_cur.opt_field("local")? {
         .Some(loc_cur) => {
             if (loc_cur.kind()? == .Object) {
                 downloaded = loc_cur.bool_or("is_downloading_completed", false)?
+                is_active = loc_cur.bool_or("is_downloading_active", false)?
                 let p = loc_cur.str_or("path", "")?
                 if (downloaded && !p.is_empty()) {
                     local_path = p
@@ -329,7 +668,7 @@ priv fn parse_file_info(f_cur: std.json.Cursor) -> (i64, str, bool) fails { std.
         }
         .None => {}
     }
-    (file_id, local_path, downloaded)
+    (file_id, local_path, downloaded, is_active)
 }
 
 priv fn parse_chat_photo_small(c: std.json.Cursor) -> (i64, str) fails { std.json.Bad } {
@@ -343,7 +682,7 @@ priv fn parse_chat_photo_small(c: std.json.Cursor) -> (i64, str) fails { std.jso
                     if (small_cur.kind()? != .Object) {
                         return (0, "")
                     }
-                    let (fid, path, _dl) = parse_file_info(small_cur)?
+                    let (fid, path, _dl, _active) = parse_file_info(small_cur)?
                     (fid, path)
                 }
                 .None => (0, "")
@@ -448,43 +787,50 @@ priv fn parse_td_i64_field(c: std.json.Cursor, key: str) -> Option<i64> fails { 
     }
 }
 
-priv fn parse_last_message_preview(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
-    match c.opt_field("last_message")? {
-        .Some(msg_cur) => {
-            if (msg_cur.kind()? == .Object) {
-                .Some(parse_message_text(msg_cur)?)
-            } else {
-                .None
-            }
-        }
-        .None => .None
-    }
-}
-
-priv fn parse_last_message_date(c: std.json.Cursor) -> Option<i64> fails { std.json.Bad } {
-    match c.opt_field("last_message")? {
-        .Some(msg_cur) => {
-            if (msg_cur.kind()? == .Object) {
-                msg_cur.opt_i64("date")?
-            } else {
-                .None
-            }
-        }
-        .None => .None
-    }
-}
-
 priv fn parse_hist_extra_chat_id(extra: str) -> i64 {
-    if (!extra.starts_with("hist:")) {
+    let rest = if extra.starts_with("hist_local:") {
+        extra[11..extra.len()]
+    } else if extra.starts_with("hist_around:") {
+        extra[12..extra.len()]
+    } else if extra.starts_with("hist:") {
+        extra[5..extra.len()]
+    } else {
         return 0
     }
-    let rest = extra[5..extra.len()]
     try {
         std.num.parse_i64(rest)?
     } catch {
         std.Malformed { .. } => 0
         std.Overflow { .. } => 0
     }
+}
+
+priv fn parse_dl_extra_file_id(extra: str) -> i64 {
+    if !extra.starts_with("dl:") {
+        return 0
+    }
+    let rest = extra[3..extra.len()]
+    try {
+        std.num.parse_i64(rest)?
+    } catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+/// Background metadata lookups (admin lists, pinned messages, folders, user/sticker profiles,
+/// local history, message viewers) are optional. Their failures must not reach the user as a
+/// top banner, so `parse_td_event` drops the corresponding `error` responses.
+priv fn is_background_metadata_extra(extra: str) -> bool {
+    extra.starts_with("admins:")
+        || extra.starts_with("basic_admins:")
+        || extra.starts_with("bgroup:")
+        || extra.starts_with("pinned:")
+        || extra.starts_with("folder:")
+        || extra.starts_with("get_user:")
+        || extra.starts_with("sticker_set:")
+        || extra.starts_with("hist_local:")
+        || extra.starts_with("viewers:")
 }
 
 priv fn parse_user_loaded(c: std.json.Cursor) -> TdEvent fails { std.json.Bad } {
@@ -528,10 +874,28 @@ priv fn parse_message(c: std.json.Cursor) -> Message fails { std.json.Bad } {
     let chat_id = c.i64_or("chat_id", 0)?
     let is_outgoing = c.bool_or("is_outgoing", false)?
     let date = c.i64_or("date", 0)?
+    let edit_date = c.i64_or("edit_date", 0)?
+    let sender_tag = c.str_or("sender_tag", "")?.trim()
+    let author_signature = c.str_or("author_signature", "")?.trim()
+    let sending_state = parse_sending_state(c)?
     let text = parse_message_text(c)?
+    let media_kind = parse_content_media_kind(c)?
     let sender_user_id = parse_sender_user_id(c)?
     let sender_name = parse_sender_name(c, is_outgoing)?
-    Message { id, chat_id, sender_name, is_outgoing, text, date, sender_user_id }
+    Message {
+        id,
+        chat_id,
+        sender_name,
+        is_outgoing,
+        text,
+        date,
+        sender_user_id,
+        edit_date,
+        sender_tag,
+        author_signature,
+        sending_state,
+        media_kind,
+    }
 }
 
 priv fn parse_sender_user_id(c: std.json.Cursor) -> i64 fails { std.json.Bad } {

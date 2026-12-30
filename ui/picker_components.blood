@@ -1,0 +1,1313 @@
+namespace blood_telegram
+
+priv const PICKER_W: f32 = 350.0
+priv const PICKER_H: f32 = 346.0
+priv const PICKER_RADIUS: f32 = 18.0
+priv const PICKER_TOP_BAR_H: f32 = 42.0
+priv const PICKER_SEARCH_H: f32 = 30.0
+priv const PICKER_BOTTOM_PAD: f32 = 52.0
+priv const PICKER_PILL_H: f32 = 34.0
+priv const PICKER_EMOJI_COLS: u64 = 8
+priv const PICKER_STICKER_COLS: u64 = 5
+priv const PICKER_GIF_COLS: u64 = 3
+priv const PICKER_EMOJI_CELL_W: f32 = 40.0
+priv const PICKER_EMOJI_CELL_H: f32 = 36.0
+priv const PICKER_STICKER_CELL: f32 = 62.0
+priv const PICKER_GIF_TILE_W: f32 = 108.0
+priv const PICKER_GIF_TILE_H: f32 = 100.0
+
+priv struct PickerIconLabel {
+    symbol: str
+    fallback: str
+    label: str
+}
+
+/// User actions emitted by the Emoji / Stickers / GIFs picker popover.
+@derive(Eq)
+pub enum PickerAction {
+    Close
+    SelectTab(PickerTab)
+    SetSearch(str)
+    SelectEmojiCategory(u64)
+    SelectEmoji(str)
+    SelectStickerPack(i64)
+    SendSticker(PickerSticker)
+    ClearRecentStickers
+    SelectGifMood(str)
+    SendGif(PickerGif)
+}
+
+/// Renders the anchored Emoji / Stickers / GIFs popover matching official Telegram macOS Tahoe.
+/// Depends strictly on `foundation` and `state` (zero `protocol` imports).
+pub fn draw_picker_popover<Msg>(
+    mut v: ui.View<Msg>,
+    store: PickerStore,
+    thumb_images: Map<i64, u32>,
+    t: DesignTokens,
+    on_action: |move PickerAction| -> Msg,
+) {
+    if !store.open {
+        return
+    }
+
+    v.key(ui.KeyIn.Escape, ui.Mods {}, on_action(PickerAction.Close))
+
+    let scrim_wrap_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        fade_enter: true
+        fade_exit: true
+        enter_dy: 6.0
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+    })
+    let scrim_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.01))
+        overlay: true
+        blocks_input: true
+    })
+    let passthrough_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+    })
+    let shadow_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        corners: ui.CornerShape.Squircle
+        radius: PICKER_RADIUS
+        shadow_blur: 28.0
+        shadow_dy: 12.0
+        shadow_alpha: if t.dark { 0.44 } else { 0.20 }
+        animate: true
+        fade_enter: true
+        fade_exit: true
+        enter_dy: 6.0
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+    })
+    let is_mac = t.platform is .MacOs
+    let card_bg = if is_mac {
+        if t.dark {
+            ui.Color.srgb(27u8, 35u8, 44u8, 0.58)
+        } else {
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.66)
+        }
+    } else if t.dark {
+        ui.Color.from_rgb(0x1b232cu32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xffffffu32, 1.0)
+    }
+    let card_border = if is_mac {
+        tahoe_glass_border(t)
+    } else if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.12)
+    }
+    let card_st = v.style(ui.Style {
+        bg: .Some(card_bg)
+        border_w: 0.5
+        border: .Some(card_border)
+        corners: ui.CornerShape.Squircle
+        radius: PICKER_RADIUS
+        glass: if is_mac { ui.Glass.Surface } else { ui.Glass.Flat }
+        glass_rim: if is_mac { .Some(tahoe_surface_rim(t)) } else { .None }
+        overlay: is_mac
+        blocks_input: true
+        frost: if is_mac { 0.86 } else { 0.0 }
+        clip_children: true
+    })
+    let bottom_offset: f32 = if t.platform is .MacOs { 58.0 } else { 62.0 }
+
+    v.stack("picker_overlay_root", ui.Box {
+        style: scrim_wrap_st
+        w: .Fill
+        h: .Fill
+    }) { mut v =>
+        // Transparent outside-click dismissal backdrop
+        v.row("picker_scrim", ui.Box {
+            style: scrim_st
+            w: .Fill
+            h: .Fill
+        }) { mut v =>
+            v.on_click(on_action(PickerAction.Close))
+            v.on_right_click(on_action(PickerAction.Close))
+        }
+
+        // Bottom-right anchored popover directly above the composer smiley button
+        v.col("picker_anchor", ui.Box {
+            style: passthrough_st
+            w: .Fill
+            h: .Fill
+            justify: .End
+            align: .End
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: bottom_offset }
+        }) { mut v =>
+            v.col("picker_shadow", ui.Box {
+                style: shadow_st
+                w: .Fixed { pt: PICKER_W }
+                h: .Fixed { pt: PICKER_H }
+            }) { mut v =>
+                v.stack("picker_card", ui.Box {
+                    style: card_st
+                    w: .Fixed { pt: PICKER_W }
+                    h: .Fixed { pt: PICKER_H }
+                }) { mut v =>
+                    // Layer 0: Active tab content
+                    v.col("picker_body", ui.Box {
+                        w: .Fill
+                        h: .Fill
+                    }) { mut v =>
+                        match store.active_tab {
+                            PickerTab.Emoji => {
+                                draw_emoji_tab(mut v, store, t, on_action)
+                            }
+                            PickerTab.Stickers => {
+                                draw_stickers_tab(mut v, store, thumb_images, t, on_action)
+                            }
+                            PickerTab.Gifs => {
+                                draw_gifs_tab(mut v, store, thumb_images, t, on_action)
+                            }
+                        }
+                    }
+
+                    // Layer 1: Floating bottom segmented pill (`Emoji | Stickers | GIFs`)
+                    let pill_anchor_st = v.style(ui.Style {
+                        blocks_input: false
+                    })
+                    v.col("picker_pill_anchor", ui.Box {
+                        style: pill_anchor_st
+                        w: .Fill
+                        h: .Fill
+                        justify: .End
+                        align: .Center
+                        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 }
+                    }) { mut v =>
+                        draw_picker_segmented_pill(mut v, store.active_tab, t, on_action)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_picker_segmented_pill<Msg>(
+    mut v: ui.View<Msg>,
+    active_tab: PickerTab,
+    t: DesignTokens,
+    on_action: |move PickerAction| -> Msg,
+) {
+    let is_mac = t.platform is .MacOs
+    let pill_bg = if is_mac {
+        if t.dark {
+            ui.Color.srgb(35u8, 45u8, 56u8, 0.55)
+        } else {
+            ui.Color.srgb(242u8, 244u8, 248u8, 0.65)
+        }
+    } else if t.dark {
+        ui.Color.from_rgb(0x232d38u32, 0.94)
+    } else {
+        ui.Color.from_rgb(0xf2f4f8u32, 0.96)
+    }
+    let pill_border = if is_mac {
+        tahoe_glass_border(t)
+    } else if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
+    }
+    let rim = tahoe_pill_rim(t)
+    let shadow_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        corners: ui.CornerShape.Capsule
+        shadow_blur: 14.0
+        shadow_dy: 4.0
+        shadow_alpha: if t.dark { 0.38 } else { 0.16 }
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pill_bg)
+        border_w: 0.5
+        border: .Some(pill_border)
+        corners: ui.CornerShape.Capsule
+        glass: ui.Glass.Pill
+        glass_rim: .Some(rim)
+        pad: ui.Insets.all(3.0)
+        clip_children: true
+        blocks_input: true
+    })
+
+    v.row("picker_pill_shadow", ui.Box {
+        style: shadow_st
+        w: .Hug
+        h: .Fixed { pt: PICKER_PILL_H }
+        align: .Center
+    }) { mut v =>
+        v.row("picker_segmented_pill", ui.Box {
+            style: pill_st
+            w: .Hug
+            h: .Fixed { pt: PICKER_PILL_H }
+            gap: 2.0
+            align: .Center
+        }) { mut v =>
+            draw_picker_tab_segment(mut v, "tab_emoji", "Emoji", active_tab == PickerTab.Emoji, 62.0, t, on_action(PickerAction.SelectTab(PickerTab.Emoji)))
+            draw_picker_tab_segment(mut v, "tab_stickers", "Stickers", active_tab == PickerTab.Stickers, 74.0, t, on_action(PickerAction.SelectTab(PickerTab.Stickers)))
+            draw_picker_tab_segment(mut v, "tab_gifs", "GIFs", active_tab == PickerTab.Gifs, 56.0, t, on_action(PickerAction.SelectTab(PickerTab.Gifs)))
+        }
+    }
+}
+
+priv fn draw_picker_tab_segment<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    seg_w: f32,
+    t: DesignTokens,
+    move on_click: Msg,
+) {
+    let active_fill = if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
+    }
+    let hover_fill = if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+    }
+    let text_col = if active {
+        if t.dark { ui.Color.from_rgb(0xffffffu32, 1.0) } else { t.colors.text_primary }
+    } else {
+        if t.dark { ui.Color.from_rgb(0xd4dce4u32, 0.88) } else { t.colors.text_secondary }
+    }
+    let seg_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(if active { ui.Color.clear() } else { hover_fill })
+        pressed_bg: .Some(if active { ui.Color.clear() } else { hover_fill })
+        pressed_opacity: .Some(0.78)
+        corners: ui.CornerShape.Capsule
+        animate: true
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+    })
+
+    v.stack(key, ui.Box {
+        style: seg_st
+        w: .Fixed { pt: seg_w }
+        h: .Fixed { pt: 28.0 }
+    }) { mut v =>
+        v.on_click(move on_click)
+        v.describe_click_label(label)
+        if active {
+            let pill_bg_st = v.style(ui.Style {
+                bg: .Some(active_fill)
+                corners: ui.CornerShape.Capsule
+                animate: true
+                transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+            })
+            v.row("active_pill", ui.Box {
+                style: pill_bg_st
+                w: .Fixed { pt: seg_w }
+                h: .Fixed { pt: 28.0 }
+            }) { mut v =>
+                v.shared("picker_tab_pill")
+            }
+        }
+        v.row("lbl_wrap", ui.Box {
+            w: .Fixed { pt: seg_w }
+            h: .Fixed { pt: 28.0 }
+            justify: .Center
+            align: .Center
+        }) { mut v =>
+            let lbl_st = v.style(ui.Style {
+                color: .Some(text_col)
+                font: ui.Font.aligned(12.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center)
+            })
+            v.text("lbl", label, lbl_st)
+        }
+    }
+}
+
+// --- Emoji Tab ---
+
+priv fn draw_emoji_tab<Msg>(
+    mut v: ui.View<Msg>,
+    store: PickerStore,
+    t: DesignTokens,
+    on_action: |move PickerAction| -> Msg,
+) {
+    // Top 42pt category icon bar
+    v.row("emoji_cat_bar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: PICKER_TOP_BAR_H }
+        pad: ui.Insets.xy(10.0, 5.0)
+        gap: 4.0
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        let symbols: Vec<str> = [
+            "clock", "face.smiling", "pawprint", "fork.knife",
+            "sportscourt", "car", "lightbulb", "heart", "flag",
+        ]
+        let fallbacks: Vec<str> = [
+            "🕒", "😀", "🐾", "🍴", "⚽", "🚗", "💡", "❤️", "🚩",
+        ]
+        let labels: Vec<str> = [
+            "Recent", "Smileys & People", "Animals & Nature", "Food & Drink",
+            "Activities", "Travel", "Objects", "Gestures & Hearts", "Symbols",
+        ]
+        for i in 0..symbols.len() {
+            let active = store.active_emoji_cat == i && store.search_query.trim().is_empty()
+            draw_picker_circle_icon(
+                mut v,
+                "ecat_${i}",
+                PickerIconLabel {
+                    symbol: symbols[i].clone()
+                    fallback: fallbacks[i].clone()
+                    label: labels[i].clone()
+                },
+                active,
+                t,
+                on_action(PickerAction.SelectEmojiCategory(i)),
+            )
+        }
+    }
+
+    // Recessed 30pt capsule Search + quick mood icon strip
+    let search_bg = picker_search_fill(t)
+    let search_st = v.style(ui.Style {
+        bg: .Some(search_bg)
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }
+    })
+    v.row("emoji_search_pad", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 6.0 }
+    }) { mut v =>
+        v.row("emoji_search_capsule", ui.Box {
+            style: search_st
+            w: .Fill
+            h: .Fixed { pt: PICKER_SEARCH_H }
+            gap: 4.0
+            align: .Center
+        }) { mut v =>
+            draw_picker_search_icon(mut v, t)
+            let field_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                color: .Some(t.colors.text_primary)
+                font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                pad: ui.Insets.xy(0.0, 4.0)
+            })
+            v.field("picker_emoji_search", "Search", store.search_query, ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 26.0 }
+                style: field_st
+            }) { move next =>
+                on_action(PickerAction.SetSearch(move next))
+            }
+
+            // Quick mood outline icons on right side of search capsule
+            let mood_syms: Vec<str> = [
+                "heart", "hand.thumbsup", "hand.thumbsdown", "party.popper", "face.smiling", "flame",
+            ]
+            let mood_fallbacks: Vec<str> = ["♡", "👍", "👎", "🎉", "☺", "🔥"]
+            let mood_queries: Vec<str> = ["heart", "thumbs", "sad", "party", "smile", "fire"]
+            for mi in 0..mood_syms.len() {
+                let mq = mood_queries[mi].clone()
+                let is_mood_active = store.search_query.trim() == mq
+                let next_q = if is_mood_active { "" } else { mq }
+                draw_picker_mood_filter_icon(
+                    mut v,
+                    "emood_${mi}",
+                    mood_syms[mi],
+                    mood_fallbacks[mi],
+                    is_mood_active,
+                    t,
+                    on_action(PickerAction.SetSearch(move next_q)),
+                )
+            }
+        }
+    }
+
+    // 8-column scrollable emoji grid
+    let cats = emoji_catalog()
+    v.scroll("picker_emoji_scroll", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left: 11.0, top: 2.0, right: 11.0, bottom: PICKER_BOTTOM_PAD }
+        gap: 2.0
+    }) { mut v =>
+        let trimmed = store.search_query.trim()
+        if !trimmed.is_empty() {
+            let matches = filter_emojis(store, trimmed)
+            draw_picker_section_header(mut v, "hdr_search", "SEARCH RESULTS", t)
+            if matches.is_empty() {
+                draw_picker_empty_hint(mut v, "empty_emoji", "No matching emoji", t)
+            } else {
+                draw_emoji_grid(mut v, "search", matches, t, on_action)
+            }
+        } else if store.active_emoji_cat == 0 {
+            if !store.recent_emojis.is_empty() {
+                draw_picker_section_header(mut v, "hdr_recent", "RECENT", t)
+                draw_emoji_grid(mut v, "recent", store.recent_emojis, t, on_action)
+            }
+            if !cats.is_empty() {
+                draw_picker_section_header(mut v, "hdr_cat0", "EMOJI & PEOPLE", t)
+                draw_emoji_grid(mut v, "cat0", cats[0].emojis, t, on_action)
+            }
+        } else {
+            let (cat_idx, cat_title) = emoji_bar_category_target(store.active_emoji_cat)
+            draw_picker_section_header(mut v, "hdr_cat_${store.active_emoji_cat}", cat_title, t)
+            if cat_idx < cats.len() {
+                draw_emoji_grid(mut v, "cat_${store.active_emoji_cat}", cats[cat_idx].emojis, t, on_action)
+            }
+        }
+    }
+}
+
+priv fn emoji_bar_category_target(bar_idx: u64) -> (u64, str) {
+    match bar_idx {
+        1 => (0, "EMOJI & PEOPLE")
+        2 => (2, "ANIMALS & NATURE")
+        3 => (3, "FOOD & DRINK")
+        4 => (4, "ACTIVITIES")
+        5 => (4, "TRAVEL & PLACES")
+        6 => (5, "OBJECTS")
+        7 => (1, "GESTURES & HEARTS")
+        8 => (5, "SYMBOLS & FLAGS")
+        _ => (0, "EMOJI & PEOPLE")
+    }
+}
+
+priv fn draw_emoji_grid<Msg>(
+    mut v: ui.View<Msg>,
+    prefix: str,
+    emojis: Vec<str>,
+    t: DesignTokens,
+    on_action: |move PickerAction| -> Msg,
+) {
+    let hover_bg = picker_cell_hover(t)
+    let pressed_bg = picker_cell_pressed(t)
+    let glyph_st = v.style(ui.Style {
+        color: .Some(t.colors.text_primary)
+        font: ui.Font.aligned(23.0, ui.FACE_REGULAR, .Center)
+    })
+
+    let total = emojis.len()
+    let row_idx: u64 = 0
+    while row_idx * PICKER_EMOJI_COLS < total {
+        let start = row_idx * PICKER_EMOJI_COLS
+        let end = if start + PICKER_EMOJI_COLS < total { start + PICKER_EMOJI_COLS } else { total }
+        v.row("${prefix}_erow_${row_idx}", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: PICKER_EMOJI_CELL_H }
+            gap: 1.0
+            align: .Center
+        }) { mut v =>
+            for i in start..end {
+                let em = emojis[i].clone()
+                let cell_key = "${prefix}_ecell_${i}"
+                let cell_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(hover_bg)
+                    pressed_bg: .Some(pressed_bg)
+                    pressed_opacity: .Some(0.72)
+                    corners: ui.CornerShape.Rounded
+                    radius: 8.0
+                    animate: true
+                    transition: ui.Transition.Curve(motion.INSTANT.enter)
+                })
+                v.row(cell_key, ui.Box {
+                    style: cell_st
+                    w: .Fixed { pt: PICKER_EMOJI_CELL_W }
+                    h: .Fixed { pt: PICKER_EMOJI_CELL_H }
+                    justify: .Center
+                    align: .Center
+                }) { mut v =>
+                    v.on_click(on_action(PickerAction.SelectEmoji(em.clone())))
+                    v.describe_click_label(em.clone())
+                    v.text_box("g", em, .Fixed { pt: 36.0 }, .Fixed { pt: 30.0 }, glyph_st)
+                }
+            }
+        }
+        row_idx += 1
+    }
+}
+
+// --- Stickers Tab ---
+
+priv fn draw_stickers_tab<Msg>(
+    mut v: ui.View<Msg>,
+    store: PickerStore,
+    thumb_images: Map<i64, u32>,
+    t: DesignTokens,
+    on_action: |move PickerAction| -> Msg,
+) {
+    // Top 42pt pack thumbnail strip (`plus`, `bookmark`, `clock`, plus 32x32pt pack thumbs)
+    v.row("sticker_pack_bar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: PICKER_TOP_BAR_H }
+        pad: ui.Insets.xy(10.0, 5.0)
+        gap: 4.0
+        align: .Center
+    }) { mut v =>
+        draw_picker_pack_icon(
+            mut v,
+            "spack_add",
+            PickerIconLabel { symbol: "plus.circle", fallback: "+", label: "Sticker Packs" },
+            false,
+            t,
+            on_action(PickerAction.SelectStickerPack(0)),
+        )
+        draw_picker_pack_icon(
+            mut v,
+            "spack_fav",
+            PickerIconLabel { symbol: "bookmark", fallback: "★", label: "Favorites" },
+            store.active_sticker_pack == -1 && store.search_query.trim().is_empty(),
+            t,
+            on_action(PickerAction.SelectStickerPack(-1)),
+        )
+        draw_picker_pack_icon(
+            mut v,
+            "spack_recent",
+            PickerIconLabel { symbol: "clock", fallback: "🕒", label: "Recent Stickers" },
+            store.active_sticker_pack == 0 && store.search_query.trim().is_empty(),
+            t,
+            on_action(PickerAction.SelectStickerPack(0)),
+        )
+
+        let max_sets: u64 = if store.sticker_sets.len() < 6 { store.sticker_sets.len() } else { 6 }
+        for si in 0..max_sets {
+            let set = store.sticker_sets[si].clone()
+            let active = store.active_sticker_pack == set.id && store.search_query.trim().is_empty()
+            let raw_id = lookup_thumb_raw(thumb_images, set.thumb_file_id)
+            let fallback_emoji = if !set.stickers.is_empty() && !set.stickers[0].emoji.is_empty() {
+                set.stickers[0].emoji.clone()
+            } else {
+                "🎨"
+            }
+            draw_picker_pack_thumb(
+                mut v,
+                "spack_set_${set.id}",
+                raw_id,
+                fallback_emoji,
+                set.title,
+                active,
+                t,
+                on_action(PickerAction.SelectStickerPack(set.id)),
+            )
+        }
+    }
+
+    // Recessed 30pt capsule Search bar
+    draw_picker_centered_search(
+        mut v,
+        "picker_sticker_search",
+        store.search_query,
+        t,
+        on_action,
+    )
+
+    // 5-column scrollable sticker grid
+    v.scroll("picker_sticker_scroll", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left: 12.0, top: 4.0, right: 12.0, bottom: PICKER_BOTTOM_PAD }
+        gap: 6.0
+    }) { mut v =>
+        let trimmed = store.search_query.trim()
+        if !trimmed.is_empty() {
+            draw_picker_section_header(mut v, "hdr_ssearch", "SEARCH RESULTS", t)
+            if store.search_stickers.is_empty() {
+                draw_picker_empty_hint(mut v, "empty_ssearch", "No stickers found", t)
+            } else {
+                draw_sticker_grid(mut v, "ssearch", store.search_stickers, thumb_images, t, on_action)
+            }
+        } else if store.active_sticker_pack == -1 {
+            draw_picker_section_header(mut v, "hdr_sfav", "FAVORITES", t)
+            if store.favorite_stickers.is_empty() {
+                draw_picker_empty_hint(mut v, "empty_sfav", "No favorite stickers yet", t)
+            } else {
+                draw_sticker_grid(mut v, "sfav", store.favorite_stickers, thumb_images, t, on_action)
+            }
+        } else if store.active_sticker_pack == 0 {
+            if !store.favorite_stickers.is_empty() {
+                draw_picker_section_header(mut v, "hdr_sfav_all", "FAVORITES", t)
+                draw_sticker_grid(mut v, "sfav_all", store.favorite_stickers, thumb_images, t, on_action)
+            }
+            draw_picker_recent_stickers_header(mut v, t, on_action(PickerAction.ClearRecentStickers))
+            if store.recent_stickers.is_empty() {
+                draw_picker_empty_hint(mut v, "empty_srec", "No recent stickers yet", t)
+            } else {
+                draw_sticker_grid(mut v, "srec", store.recent_stickers, thumb_images, t, on_action)
+            }
+            for si in 0..store.sticker_sets.len() {
+                if !store.sticker_sets[si].stickers.is_empty() {
+                    let set = store.sticker_sets[si].clone()
+                    draw_picker_section_header(mut v, "hdr_pack_${set.id}", picker_ascii_upper(set.title), t)
+                    draw_sticker_grid(mut v, "pack_${set.id}", set.stickers, thumb_images, t, on_action)
+                }
+            }
+        } else {
+            let found_set = false
+            for si in 0..store.sticker_sets.len() {
+                if store.sticker_sets[si].id == store.active_sticker_pack {
+                    found_set = true
+                    let set = store.sticker_sets[si].clone()
+                    draw_picker_section_header(mut v, "hdr_sel_${set.id}", picker_ascii_upper(set.title), t)
+                    if set.stickers.is_empty() {
+                        draw_picker_empty_hint(mut v, "empty_sel_${set.id}", "Loading sticker pack...", t)
+                    } else {
+                        draw_sticker_grid(mut v, "sel_${set.id}", set.stickers, thumb_images, t, on_action)
+                    }
+                    break
+                }
+            }
+            if !found_set {
+                draw_picker_empty_hint(mut v, "empty_missing_pack", "Sticker pack unavailable", t)
+            }
+        }
+    }
+}
+
+priv fn draw_sticker_grid<Msg>(
+    mut v: ui.View<Msg>,
+    prefix: str,
+    stickers: Vec<PickerSticker>,
+    thumb_images: Map<i64, u32>,
+    t: DesignTokens,
+    on_action: |move PickerAction| -> Msg,
+) {
+    let hover_bg = picker_cell_hover(t)
+    let pressed_bg = picker_cell_pressed(t)
+    let fallback_st = v.style(ui.Style {
+        color: .Some(t.colors.text_primary)
+        font: ui.Font.aligned(32.0, ui.FACE_REGULAR, .Center)
+    })
+
+    let total = stickers.len()
+    let row_idx: u64 = 0
+    while row_idx * PICKER_STICKER_COLS < total {
+        let start = row_idx * PICKER_STICKER_COLS
+        let end = if start + PICKER_STICKER_COLS < total { start + PICKER_STICKER_COLS } else { total }
+        v.row("${prefix}_srow_${row_idx}", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: PICKER_STICKER_CELL }
+            gap: 4.0
+            align: .Center
+        }) { mut v =>
+            for i in start..end {
+                let st = stickers[i].clone()
+                let raw_id = lookup_thumb_raw(thumb_images, st.thumb_file_id)
+                let fallback_em = if !st.emoji.is_empty() { st.emoji.clone() } else { "✨" }
+                let cell_key = "${prefix}_scell_${i}"
+                let cell_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(hover_bg)
+                    pressed_bg: .Some(pressed_bg)
+                    pressed_opacity: .Some(0.76)
+                    corners: ui.CornerShape.Rounded
+                    radius: 10.0
+                    animate: true
+                    transition: ui.Transition.Curve(motion.INSTANT.enter)
+                })
+                v.row(cell_key, ui.Box {
+                    style: cell_st
+                    w: .Fixed { pt: PICKER_STICKER_CELL }
+                    h: .Fixed { pt: PICKER_STICKER_CELL }
+                    justify: .Center
+                    align: .Center
+                }) { mut v =>
+                    v.on_click(on_action(PickerAction.SendSticker(move st)))
+                    v.describe_click_label("Send sticker")
+                    if raw_id != 0u32 {
+                        v.image("sthumb", ui.Size { w: 54.0, h: 54.0 }, ui.ImageId { raw: raw_id })
+                    } else {
+                        v.text_box("sfb", fallback_em, .Fixed { pt: 48.0 }, .Fixed { pt: 44.0 }, fallback_st)
+                    }
+                }
+            }
+        }
+        row_idx += 1
+    }
+}
+
+// --- GIFs Tab ---
+
+priv fn draw_gifs_tab<Msg>(
+    mut v: ui.View<Msg>,
+    store: PickerStore,
+    thumb_images: Map<i64, u32>,
+    t: DesignTokens,
+    on_action: |move PickerAction| -> Msg,
+) {
+    // Top 42pt bar: Recent (`clock`), Trending (`chart.line.uptrend.xyaxis`), + 7 mood emojis
+    v.row("gif_top_bar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: PICKER_TOP_BAR_H }
+        pad: ui.Insets.xy(10.0, 5.0)
+        gap: 4.0
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        let active_recent = store.active_gif_mood.is_empty()
+        let active_trending = store.active_gif_mood == "trending"
+        draw_picker_circle_icon(
+            mut v,
+            "gif_recent",
+            PickerIconLabel { symbol: "clock", fallback: "🕒", label: "Recent GIFs" },
+            active_recent,
+            t,
+            on_action(PickerAction.SelectGifMood("")),
+        )
+        draw_picker_circle_icon(
+            mut v,
+            "gif_trending",
+            PickerIconLabel { symbol: "chart.line.uptrend.xyaxis", fallback: "↗", label: "Trending GIFs" },
+            active_trending,
+            t,
+            on_action(PickerAction.SelectGifMood("trending")),
+        )
+        let moods: Vec<str> = ["👍", "😘", "😍", "😡", "🥳", "😂", "😮"]
+        for mi in 0..moods.len() {
+            let mood = moods[mi].clone()
+            let active = store.active_gif_mood == mood
+            let next_mood = if active { "" } else { mood.clone() }
+            draw_picker_mood_emoji_btn(
+                mut v,
+                "gmood_${mi}",
+                mood,
+                active,
+                t,
+                on_action(PickerAction.SelectGifMood(move next_mood)),
+            )
+        }
+    }
+
+    // Centered 30pt capsule Search field
+    draw_picker_centered_search(
+        mut v,
+        "picker_gif_search",
+        store.search_query,
+        t,
+        on_action,
+    )
+
+    // 3-column dense tile grid (`108x100pt`, `2pt` gaps, `clip_children: true`)
+    let gifs = filtered_gifs(store)
+    v.scroll("picker_gif_scroll", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets { left: 11.0, top: 4.0, right: 11.0, bottom: PICKER_BOTTOM_PAD }
+        gap: 2.0
+    }) { mut v =>
+        if gifs.is_empty() {
+            let empty_msg = if !store.search_query.trim().is_empty() {
+                "No matching GIFs"
+            } else {
+                "No saved GIFs yet"
+            }
+            draw_picker_empty_hint(mut v, "empty_gifs", empty_msg, t)
+        } else {
+            draw_gif_grid(mut v, gifs, thumb_images, t, on_action)
+        }
+    }
+}
+
+priv fn draw_gif_grid<Msg>(
+    mut v: ui.View<Msg>,
+    gifs: Vec<PickerGif>,
+    thumb_images: Map<i64, u32>,
+    t: DesignTokens,
+    on_action: |move PickerAction| -> Msg,
+) {
+    let tile_bg = if t.dark {
+        ui.Color.from_rgb(0x242e3au32, 1.0)
+    } else {
+        ui.Color.from_rgb(0xe8ecf1u32, 1.0)
+    }
+    let badge_bg = if t.dark {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.42)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.14)
+    }
+    let badge_st = v.style(ui.Style {
+        bg: .Some(badge_bg)
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let badge_lbl_st = v.style(ui.Style {
+        color: .Some(if t.dark { ui.Color.from_rgb(0xc8d2dcu32, 1.0) } else { t.colors.text_secondary })
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+    })
+
+    let total = gifs.len()
+    let row_idx: u64 = 0
+    while row_idx * PICKER_GIF_COLS < total {
+        let start = row_idx * PICKER_GIF_COLS
+        let end = if start + PICKER_GIF_COLS < total { start + PICKER_GIF_COLS } else { total }
+        v.row("gif_row_${row_idx}", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: PICKER_GIF_TILE_H }
+            gap: 2.0
+            align: .Center
+        }) { mut v =>
+            for i in start..end {
+                let gif = gifs[i].clone()
+                let raw_id = lookup_thumb_raw(thumb_images, gif.thumb_file_id)
+                let tile_key = "gif_tile_${i}"
+                let tile_st = v.style(ui.Style {
+                    bg: .Some(tile_bg)
+                    hover_opacity: .Some(0.92)
+                    pressed_opacity: .Some(0.75)
+                    corners: ui.CornerShape.Rounded
+                    radius: 8.0
+                    clip_children: true
+                    animate: true
+                    transition: ui.Transition.Curve(motion.INSTANT.enter)
+                })
+                v.row(tile_key, ui.Box {
+                    style: tile_st
+                    w: .Fixed { pt: PICKER_GIF_TILE_W }
+                    h: .Fixed { pt: PICKER_GIF_TILE_H }
+                    justify: .Center
+                    align: .Center
+                }) { mut v =>
+                    v.on_click(on_action(PickerAction.SendGif(move gif)))
+                    v.describe_click_label("Send GIF")
+                    if raw_id != 0u32 {
+                        v.image("gthumb", ui.Size { w: PICKER_GIF_TILE_W, h: PICKER_GIF_TILE_H }, ui.ImageId { raw: raw_id })
+                    } else {
+                        v.row("gfb_pill", ui.Box {
+                            style: badge_st
+                            w: .Hug
+                            h: .Hug
+                            justify: .Center
+                            align: .Center
+                        }) { mut v =>
+                            v.text("gfb_lbl", "GIF", badge_lbl_st)
+                        }
+                    }
+                }
+            }
+        }
+        row_idx += 1
+    }
+}
+
+// --- Shared Picker Primitives ---
+
+priv fn draw_picker_centered_search<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    query: str,
+    t: DesignTokens,
+    on_action: |move PickerAction| -> Msg,
+) {
+    let search_st = v.style(ui.Style {
+        bg: .Some(picker_search_fill(t))
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(12.0, 0.0)
+    })
+    v.row("${key}_pad", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 6.0 }
+    }) { mut v =>
+        v.row("${key}_capsule", ui.Box {
+            style: search_st
+            w: .Fill
+            h: .Fixed { pt: PICKER_SEARCH_H }
+            gap: 6.0
+            align: .Center
+        }) { mut v =>
+            draw_picker_search_icon(mut v, t)
+            let field_st = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                color: .Some(t.colors.text_primary)
+                font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                pad: ui.Insets.xy(0.0, 4.0)
+            })
+            v.field(key, "Search", query, ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 26.0 }
+                style: field_st
+            }) { move next =>
+                on_action(PickerAction.SetSearch(move next))
+            }
+        }
+    }
+}
+
+priv fn draw_picker_search_icon<Msg>(mut v: ui.View<Msg>, t: DesignTokens) {
+    let ico_st = v.style(ui.Style { color: .Some(t.colors.text_muted) })
+    if t.platform is .MacOs {
+        v.icon_styled("sico", "magnifyingglass", ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec {
+            kind: ui.IconKind.Symbol
+            weight: 1u8
+            pt_size: 13.0
+            tint: ui.IconTint.StyleInk
+        }, ico_st)
+    } else {
+        let fb_st = v.style(ui.Style {
+            color: .Some(t.colors.text_muted)
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        })
+        v.text("sico_fb", "🔍", fb_st)
+    }
+}
+
+priv fn draw_picker_circle_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: PickerIconLabel,
+    active: bool,
+    t: DesignTokens,
+    move on_click: Msg,
+) {
+    let active_bg = picker_active_highlight(t)
+    let btn_st = v.style(ui.Style {
+        bg: .Some(if active { active_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if active { active_bg } else { picker_cell_hover(t) })
+        pressed_bg: .Some(picker_cell_pressed(t))
+        corners: ui.CornerShape.Circle
+        animate: true
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+    })
+    let ink = if active { t.colors.text_primary } else { t.colors.text_secondary }
+    v.row(key, ui.Box {
+        style: btn_st
+        w: .Fixed { pt: 32.0 }
+        h: .Fixed { pt: 32.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.on_click(move on_click)
+        v.describe_click_label(icon.label)
+        if t.platform is .MacOs {
+            let ico_st = v.style(ui.Style { color: .Some(ink) })
+            v.icon_styled("ico", icon.symbol, ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec {
+                kind: ui.IconKind.Symbol
+                weight: 1u8
+                pt_size: 16.5
+                tint: ui.IconTint.StyleInk
+            }, ico_st)
+        } else {
+            let fb_st = v.style(ui.Style {
+                color: .Some(ink)
+                font: ui.Font.aligned(15.0, ui.FACE_REGULAR, .Center)
+            })
+            v.text_box("fb", icon.fallback, .Fixed { pt: 24.0 }, .Fixed { pt: 20.0 }, fb_st)
+        }
+    }
+}
+
+priv fn draw_picker_mood_filter_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    symbol: str,
+    fallback: str,
+    active: bool,
+    t: DesignTokens,
+    move on_click: Msg,
+) {
+    let btn_st = v.style(ui.Style {
+        bg: .Some(if active { picker_active_highlight(t) } else { ui.Color.clear() })
+        hover_bg: .Some(picker_cell_hover(t))
+        pressed_opacity: .Some(0.70)
+        corners: ui.CornerShape.Circle
+        animate: true
+        transition: ui.Transition.Curve(motion.INSTANT.enter)
+    })
+    let ink = if active { t.colors.accent } else { t.colors.text_secondary }
+    v.row(key, ui.Box {
+        style: btn_st
+        w: .Fixed { pt: 22.0 }
+        h: .Fixed { pt: 22.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.on_click(move on_click)
+        if t.platform is .MacOs {
+            let ico_st = v.style(ui.Style { color: .Some(ink) })
+            v.icon_styled("ico", symbol, ui.Size { w: 14.0, h: 14.0 }, ui.IconSpec {
+                kind: ui.IconKind.Symbol
+                weight: 1u8
+                pt_size: 13.0
+                tint: ui.IconTint.StyleInk
+            }, ico_st)
+        } else {
+            let fb_st = v.style(ui.Style {
+                color: .Some(ink)
+                font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center)
+            })
+            v.text_box("fb", fallback, .Fixed { pt: 18.0 }, .Fixed { pt: 16.0 }, fb_st)
+        }
+    }
+}
+
+priv fn draw_picker_mood_emoji_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    emoji: str,
+    active: bool,
+    t: DesignTokens,
+    move on_click: Msg,
+) {
+    let active_bg = picker_active_highlight(t)
+    let btn_st = v.style(ui.Style {
+        bg: .Some(if active { active_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if active { active_bg } else { picker_cell_hover(t) })
+        pressed_opacity: .Some(0.72)
+        corners: ui.CornerShape.Circle
+        animate: true
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+    })
+    let em_st = v.style(ui.Style {
+        color: .Some(t.colors.text_primary)
+        font: ui.Font.aligned(19.0, ui.FACE_REGULAR, .Center)
+    })
+    v.row(key, ui.Box {
+        style: btn_st
+        w: .Fixed { pt: 32.0 }
+        h: .Fixed { pt: 32.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.on_click(move on_click)
+        v.describe_click_label(emoji.clone())
+        v.text_box("em", emoji, .Fixed { pt: 28.0 }, .Fixed { pt: 24.0 }, em_st)
+    }
+}
+
+priv fn draw_picker_pack_icon<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: PickerIconLabel,
+    active: bool,
+    t: DesignTokens,
+    move on_click: Msg,
+) {
+    let active_bg = picker_active_highlight(t)
+    let btn_st = v.style(ui.Style {
+        bg: .Some(if active { active_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if active { active_bg } else { picker_cell_hover(t) })
+        pressed_bg: .Some(picker_cell_pressed(t))
+        corners: ui.CornerShape.Rounded
+        radius: 8.0
+        animate: true
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+    })
+    let ink = if active { t.colors.text_primary } else { t.colors.text_secondary }
+    v.row(key, ui.Box {
+        style: btn_st
+        w: .Fixed { pt: 32.0 }
+        h: .Fixed { pt: 32.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.on_click(move on_click)
+        v.describe_click_label(icon.label)
+        if t.platform is .MacOs {
+            let ico_st = v.style(ui.Style { color: .Some(ink) })
+            v.icon_styled("ico", icon.symbol, ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec {
+                kind: ui.IconKind.Symbol
+                weight: 1u8
+                pt_size: 16.5
+                tint: ui.IconTint.StyleInk
+            }, ico_st)
+        } else {
+            let fb_st = v.style(ui.Style {
+                color: .Some(ink)
+                font: ui.Font.aligned(15.0, ui.FACE_REGULAR, .Center)
+            })
+            v.text_box("fb", icon.fallback, .Fixed { pt: 24.0 }, .Fixed { pt: 20.0 }, fb_st)
+        }
+    }
+}
+
+priv fn draw_picker_pack_thumb<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    raw_id: u32,
+    fallback_emoji: str,
+    title: str,
+    active: bool,
+    t: DesignTokens,
+    move on_click: Msg,
+) {
+    let active_bg = picker_active_highlight(t)
+    let btn_st = v.style(ui.Style {
+        bg: .Some(if active { active_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if active { active_bg } else { picker_cell_hover(t) })
+        pressed_opacity: .Some(0.76)
+        corners: ui.CornerShape.Rounded
+        radius: 8.0
+        clip_children: true
+        animate: true
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+    })
+    v.row(key, ui.Box {
+        style: btn_st
+        w: .Fixed { pt: 32.0 }
+        h: .Fixed { pt: 32.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.on_click(move on_click)
+        v.describe_click_label(title)
+        if raw_id != 0u32 {
+            v.image("pthumb", ui.Size { w: 26.0, h: 26.0 }, ui.ImageId { raw: raw_id })
+        } else {
+            let fb_st = v.style(ui.Style {
+                color: .Some(t.colors.text_primary)
+                font: ui.Font.aligned(18.0, ui.FACE_REGULAR, .Center)
+            })
+            v.text_box("pfb", fallback_emoji, .Fixed { pt: 26.0 }, .Fixed { pt: 22.0 }, fb_st)
+        }
+    }
+}
+
+priv fn draw_picker_section_header<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    t: DesignTokens,
+) {
+    let hdr_st = v.style(ui.Style {
+        color: .Some(t.colors.text_muted)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 22.0 }
+        pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 2.0 }
+        align: .Center
+    }) { mut v =>
+        v.text("lbl", title, hdr_st)
+    }
+}
+
+priv fn draw_picker_recent_stickers_header<Msg>(
+    mut v: ui.View<Msg>,
+    t: DesignTokens,
+    move on_clear: Msg,
+) {
+    let hdr_st = v.style(ui.Style {
+        color: .Some(t.colors.text_muted)
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let clr_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(picker_cell_hover(t))
+        pressed_opacity: .Some(0.70)
+        corners: ui.CornerShape.Circle
+    })
+    v.row("hdr_srec", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 22.0 }
+        pad: ui.Insets { left: 4.0, top: 4.0, right: 2.0, bottom: 2.0 }
+        align: .Center
+    }) { mut v =>
+        v.text_box("lbl", "RECENT", .Fill, .Fixed { pt: 14.0 }, hdr_st)
+        v.row("clear_recent", ui.Box {
+            style: clr_st
+            w: .Fixed { pt: 20.0 }
+            h: .Fixed { pt: 20.0 }
+            justify: .Center
+            align: .Center
+        }) { mut v =>
+            v.on_click(move on_clear)
+            v.describe_click_label("Clear recent stickers")
+            if t.platform is .MacOs {
+                let ico_st = v.style(ui.Style { color: .Some(t.colors.text_muted) })
+                v.icon_styled("x", "xmark", ui.Size { w: 11.0, h: 11.0 }, ui.IconSpec {
+                    kind: ui.IconKind.Symbol
+                    weight: 2u8
+                    pt_size: 10.5
+                    tint: ui.IconTint.StyleInk
+                }, ico_st)
+            } else {
+                let x_st = v.style(ui.Style {
+                    color: .Some(t.colors.text_muted)
+                    font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)
+                })
+                v.text_box("x_fb", "×", .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }, x_st)
+            }
+        }
+    }
+}
+
+priv fn draw_picker_empty_hint<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    t: DesignTokens,
+) {
+    let hint_st = v.style(ui.Style {
+        color: .Some(t.colors.text_muted)
+        font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center)
+    })
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 56.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        v.text("lbl", text, hint_st)
+    }
+}
+
+priv fn lookup_thumb_raw(thumb_images: Map<i64, u32>, file_id: i64) -> u32 {
+    if file_id <= 0 {
+        return 0u32
+    }
+    match thumb_images.lookup(file_id) {
+        .Some(raw) => raw
+        .None => 0u32
+    }
+}
+
+priv fn picker_search_fill(t: DesignTokens) -> ui.Color {
+    if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.06)
+    }
+}
+
+priv fn picker_active_highlight(t: DesignTokens) -> ui.Color {
+    if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.09)
+    }
+}
+
+priv fn picker_cell_hover(t: DesignTokens) -> ui.Color {
+    if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.06)
+    }
+}
+
+priv fn picker_cell_pressed(t: DesignTokens) -> ui.Color {
+    if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.11)
+    }
+}
+
+priv fn picker_ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 97 && ch <= 122 {
+            b.push_byte(ch - 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}

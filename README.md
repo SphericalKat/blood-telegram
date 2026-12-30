@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/icons/blood-telegram.png" width="96" height="96" alt="Blood Telegram icon" />
+</p>
+
 # Blood Telegram
 
 Blood Telegram is a native cross-platform Telegram desktop client written in Blood with TDLib.
@@ -63,3 +67,38 @@ blood build -o blood-telegram
 # Run the client
 ./blood-telegram
 ```
+
+On macOS you can package a double-clickable app bundle instead:
+
+```sh
+./scripts/bundle-macos.sh
+open "dist/Blood Telegram.app"
+```
+
+## Local Development and Testing
+
+Use `just` for one-command local workflows.
+Run `just` with no arguments to list every recipe.
+You can run the same workflows with `./scripts/dev.sh`.
+
+| Command | What it does | `dev.sh` equivalent |
+| --- | --- | --- |
+| `just check` | Run architecture checks, type checks, and lint. | `./scripts/dev.sh check` |
+| `just test` | Run the full test suite. | `./scripts/dev.sh test` |
+| `just test "copy toast"` | Run tests that match a filter. | `./scripts/dev.sh test "copy toast"` |
+| `just verify` | Run all checks and tests, build the release binary, and assemble the macOS app bundle. | `./scripts/dev.sh verify` |
+| `just run` | Build a dev binary, bundle the app, and relaunch it. | `./scripts/dev.sh run --dev` |
+| `just release` | Build an optimized release binary, bundle the app, and relaunch it. | `./scripts/dev.sh run --release` |
+| `just logs` | Build a dev binary and stream logs in the foreground. | `./scripts/dev.sh logs --dev` |
+| `just logs --release` | Build a release binary and stream logs in the foreground. | `./scripts/dev.sh logs --release` |
+| `just watch` | Rebuild and relaunch the app when source files change. | `./scripts/dev.sh watch --dev` |
+| `just watch --release` | Watch and relaunch using release builds. | `./scripts/dev.sh watch --release` |
+| `just install` | Build the release bundle and copy it to `/Applications/Blood Telegram.app`. | `./scripts/dev.sh install` |
+| `just bundle` | Rebuild the release binary and assemble `dist/Blood Telegram.app`. | `./scripts/bundle-macos.sh --build` |
+| `just stop` | Stop the running Blood Telegram process. | `./scripts/dev.sh stop` |
+
+`watch` uses `watchexec` or `fswatch` when installed.
+Without either tool it falls back to a one-second file snapshot loop.
+A failed check or build prints the error and leaves the running app alone.
+`logs` inherits environment variables, so you can run `BLOOD_TELEGRAM_TRACE_SCROLL=1 just logs`.
+Run `./scripts/dev.sh help` to see usage for every subcommand.

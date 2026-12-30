@@ -18,6 +18,27 @@ pub enum AuthState {
     Error(str)
 }
 
+@derive(Copy, Eq)
+pub enum ChatKind {
+    Private
+    BasicGroup
+    Supergroup
+    Channel
+}
+
+@derive(Eq)
+pub struct UserAdminTitle {
+    user_id: i64 = 0
+    title: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum SendingState {
+    Sent
+    Pending
+    Failed
+}
+
 @derive(Eq)
 pub struct Chat {
     id: i64
@@ -31,10 +52,14 @@ pub struct Chat {
     last_message_id: i64 = 0
     last_message_is_outgoing: bool = false
     last_message_sender_id: i64 = 0
+    last_message_sending_state: SendingState = SendingState.Sent
     last_read_outbox_id: i64 = 0
+    last_read_inbox_id: i64 = 0
     is_muted: bool = false
     is_pinned: bool = false
     is_archived: bool = false
+    chat_kind: ChatKind = ChatKind.Private
+    group_id: i64 = 0
 }
 
 @derive(Eq)
@@ -52,6 +77,11 @@ pub struct Message {
     text: str
     date: i64
     sender_user_id: i64 = 0
+    edit_date: i64 = 0
+    sender_tag: str = ""
+    author_signature: str = ""
+    sending_state: SendingState = SendingState.Sent
+    media_kind: str = ""
 }
 
 @derive(Eq)
@@ -70,8 +100,16 @@ pub enum TdEvent {
         unread_count: Option<i64>
         order: Option<i64>
         last_date: Option<i64>
+        last_message_id: Option<i64>
+        last_message_is_outgoing: Option<bool>
+        last_message_sender_id: Option<i64>
+        last_message_sending_state: Option<SendingState>
     }
     HistoryLoaded {
+        chat_id: i64
+        messages: Vec<Message>
+    }
+    HistoryLocalLoaded {
         chat_id: i64
         messages: Vec<Message>
     }
@@ -84,12 +122,28 @@ pub enum TdEvent {
         local_path: str
         downloaded: bool
     }
+    FileDownloadStopped {
+        file_id: i64
+    }
     ChatPhotoUpdated {
         chat_id: i64
         photo_file_id: i64
         local_path: str
     }
     NewMessage(Message)
+    MessageSendSucceeded {
+        old_message_id: i64
+        message: Message
+    }
+    MessageSendFailed {
+        old_message_id: i64
+        message: Message
+        error_message: str
+    }
+    MyUserIdLoaded(i64)
+    ChatsBatchLoaded {
+        archived: bool
+    }
     ErrorEvent {
         code: i64
         message: str
@@ -120,6 +174,12 @@ pub struct ReactionChip {
     is_chosen: bool = false
 }
 
+@derive(Copy, Eq)
+pub struct MessageViewer {
+    user_id: i64 = 0
+    view_date: i64 = 0
+}
+
 @derive(Eq)
 pub struct MediaAttachment {
     file_id: i64 = 0
@@ -128,6 +188,53 @@ pub struct MediaAttachment {
     height: i64 = 0
     kind: str = ""
     file_name: str = ""
+    mime_type: str = ""
+    size_bytes: i64 = 0
+    duration_secs: i32 = 0
+    thumb_file_id: i64 = 0
+    thumb_local_path: str = ""
+    waveform: Vec<u8> = []
+    performer: str = ""
+    title: str = ""
+}
+
+@derive(Eq)
+pub struct MessageLink {
+    label: str = ""
+    url: str = ""
+    start_byte: u64 = 0u64
+    end_byte: u64 = 0u64
+}
+
+@derive(Eq)
+pub enum TextEntityKind {
+    Bold
+    Italic
+    Code
+    Pre(str)
+    Strikethrough
+    Mention
+    Hashtag
+    Url(str)
+}
+
+@derive(Eq)
+pub struct MessageEntity {
+    start_byte: u64 = 0u64
+    end_byte: u64 = 0u64
+    kind: TextEntityKind = TextEntityKind.Bold
+}
+
+@derive(Eq)
+pub struct LinkPreviewData {
+    url: str = ""
+    site_name: str = ""
+    title: str = ""
+    description: str = ""
+    thumb_file_id: i64 = 0
+    thumb_local_path: str = ""
+    thumb_w: i64 = 0
+    thumb_h: i64 = 0
 }
 
 @derive(Eq)
@@ -144,6 +251,11 @@ pub enum RichTdEvent {
     ChatReadOutbox {
         chat_id: i64
         last_read_outbox_message_id: i64
+    }
+    ChatReadInbox {
+        chat_id: i64
+        last_read_inbox_message_id: i64
+        unread_count: i64
     }
     ChatFoldersUpdated {
         folders: Vec<ChatFolder>
@@ -166,6 +278,17 @@ pub enum RichTdEvent {
         chat_id: i64
         media: MediaAttachment
         reply_to_message_id: i64
+    }
+    MessageLinksParsed {
+        message_id: i64
+        chat_id: i64
+        links: Vec<MessageLink>
+        preview: Option<LinkPreviewData>
+    }
+    MessageEntitiesParsed {
+        message_id: i64
+        chat_id: i64
+        entities: Vec<MessageEntity>
     }
     MessageEdited {
         chat_id: i64
@@ -203,6 +326,39 @@ pub enum RichTdEvent {
         message_id: i64
         text: str
     }
+    MessagePinChanged {
+        chat_id: i64
+        message_id: i64
+        is_pinned: bool
+    }
+    ChatMemberCountUpdated {
+        is_supergroup: bool
+        group_id: i64
+        member_count: i64
+    }
+    ChatOnlineCountUpdated {
+        chat_id: i64
+        online_count: i64
+    }
+    ChatAdminsLoaded {
+        chat_id: i64
+        titles: Vec<UserAdminTitle>
+        member_count: i64
+    }
+    UserBotFlagUpdated {
+        user_id: i64
+        is_bot: bool
+    }
+    MessageEditDateUpdated {
+        chat_id: i64
+        message_id: i64
+        edit_date: i64
+    }
+    MessageViewersLoaded {
+        chat_id: i64
+        message_id: i64
+        viewers: Vec<MessageViewer>
+    }
     None
 }
 
@@ -229,12 +385,334 @@ pub fn format_smart_chat_time(unix_ts: i64, now_ts: i64) -> str {
     "$month/$day/$year_short"
 }
 
+/// Formats `unix_ts` shifted by `tz_offset_secs` as local `HH:MM` (24-hour, zero-padded).
+pub fn format_local_hh_mm(unix_ts: i64, tz_offset_secs: i64) -> str {
+    if (unix_ts <= 0) {
+        return ""
+    }
+    let shifted = unix_ts + tz_offset_secs
+    let day_secs = shifted % 86400
+    let norm = if (day_secs < 0) { day_secs + 86400 } else { day_secs }
+    let hh = pad_two(norm / 3600)
+    let mm = pad_two((norm % 3600) / 60)
+    "$hh:$mm"
+}
+
 priv fn format_hh_mm(unix_ts: i64) -> str {
     let day_secs = unix_ts % 86400
     let norm = if (day_secs < 0) { day_secs + 86400 } else { day_secs }
     let hh = pad_two(norm / 3600)
     let mm = pad_two((norm % 3600) / 60)
     "$hh:$mm"
+}
+
+pub fn is_safe_http_url(url: str) -> bool {
+    let prefix_len: u64 = if url.starts_with("https://") {
+        8
+    } else if url.starts_with("http://") {
+        7
+    } else {
+        return false
+    }
+    if url.len() <= prefix_len {
+        return false
+    }
+    let first = url.byte(prefix_len)
+    if first <= 32u8 || first == 127u8 || first == 47u8 {
+        return false
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Fast pre-check for whether plain message text may contain an inline HTTP(S) or `www.` URL.
+pub fn text_may_contain_url(text: str) -> bool {
+    text.contains("https://") || text.contains("http://") || text.contains("www.")
+}
+
+/// Scans `text` for inline `https://`, `http://`, and `www.` URLs, returning exact UTF-8 byte spans.
+pub fn scan_http_links(text: str) -> Vec<MessageLink> {
+    let out: Vec<MessageLink> = []
+    if !text_may_contain_url(text) {
+        return out
+    }
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let is_https = has_ascii_prefix_at(text, i, "https://") && i + 8 < n
+        let is_http = !is_https && has_ascii_prefix_at(text, i, "http://") && i + 7 < n
+        let is_www = !is_https
+            && !is_http
+            && has_ascii_prefix_at(text, i, "www.")
+            && i + 4 < n
+            && is_www_boundary(text, i)
+        if is_https || is_http || is_www {
+            let start = i
+            let prefix_len: u64 = if is_https { 8 } else if is_http { 7 } else { 4 }
+            let end = i + prefix_len
+            while end < n && is_inline_url_byte(text.byte(end)) {
+                end += 1
+            }
+            let raw = strip_url_trailing_punct(text[start..end])
+            let url = if is_www {
+                if raw.len() > 4 && raw[4..raw.len()].contains(".") {
+                    "https://$raw"
+                } else {
+                    ""
+                }
+            } else {
+                raw.clone()
+            }
+            if is_safe_http_url(url) {
+                let end_byte = start + raw.len()
+                out.push(MessageLink {
+                    label: raw,
+                    url,
+                    start_byte: start,
+                    end_byte,
+                })
+                i = end_byte
+            } else {
+                i = end
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn has_ascii_prefix_at(text: str, offset: u64, needle: str) -> bool {
+    let m = needle.len()
+    if offset + m > text.len() {
+        return false
+    }
+    for j in 0..m {
+        if text.byte(offset + j) != needle.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_www_boundary(text: str, offset: u64) -> bool {
+    if offset == 0 {
+        return true
+    }
+    let prev = text.byte(offset - 1)
+    prev <= 32u8 || prev == 40u8 || prev == 91u8 || prev == 60u8 || prev == 34u8 || prev == 39u8
+}
+
+priv fn is_inline_url_byte(b: u8) -> bool {
+    if b <= 32u8 || b == 127u8 {
+        return false
+    }
+    b != 34u8 && b != 39u8 && b != 60u8 && b != 62u8
+}
+
+priv fn strip_url_trailing_punct(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 {
+        let b = raw.byte(end - 1)
+        if b == 46u8
+            || b == 44u8
+            || b == 59u8
+            || b == 58u8
+            || b == 33u8
+            || b == 63u8
+            || b == 41u8
+            || b == 93u8
+            || b == 125u8
+        {
+            if b == 41u8 && raw[0..end].contains("(") {
+                break
+            }
+            end -= 1
+        } else {
+            break
+        }
+    }
+    raw[0..end].clone()
+}
+
+pub fn is_on_demand_media_kind(kind: str) -> bool {
+    kind == "document"
+        || kind == "video"
+        || kind == "video_note"
+        || kind == "voice_note"
+        || kind == "audio"
+}
+
+/// Formats a duration in seconds as `"0:42"`, `"3:07"`, or `"1:05:12"`.
+pub fn format_duration(secs: i32) -> str {
+    let total = if secs < 0 { 0 } else { secs }.to_i64()
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    let ss = pad_two(s)
+    if h > 0 {
+        let mm = pad_two(m)
+        "$h:$mm:$ss"
+    } else {
+        "$m:$ss"
+    }
+}
+
+/// Formats a byte count using compact binary units (`"842 B"`, `"14.2 KB"`, `"2.4 MB"`, `"1.5 GB"`).
+pub fn format_file_size(bytes: i64) -> str {
+    if bytes <= 0 {
+        return "0 B"
+    }
+    if bytes < 1024 {
+        return "$bytes B"
+    }
+    if bytes < 1_048_576 {
+        let tenths = (bytes * 10 + 512) / 1024
+        return "${tenths / 10}.${tenths % 10} KB"
+    }
+    if bytes < 1_073_741_824 {
+        let tenths = (bytes * 10 + 524_288) / 1_048_576
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    let tenths = (bytes * 10 + 536_870_912) / 1_073_741_824
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// Extracts a short uppercase file extension badge from `file_name` or `mime_type` (e.g. `"PDF"`).
+pub fn file_extension_label(file_name: str, mime_type: str) -> str {
+    let name = file_name.trim()
+    let last_dot: u64 = 0
+    let has_dot = false
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 {
+            last_dot = i
+            has_dot = true
+        }
+    }
+    if has_dot && last_dot + 1 < name.len() {
+        let ext = name[last_dot + 1..name.len()].trim()
+        if !ext.is_empty() && ext.len() <= 6 {
+            return ascii_upper(ext)
+        }
+    }
+    let mime = mime_type.trim()
+    let slash: u64 = 0
+    let has_slash = for i in 0..mime.len() {
+        if mime.byte(i) == 47u8 {
+            slash = i
+            break true
+        }
+    } else {
+        false
+    }
+    if has_slash && slash + 1 < mime.len() {
+        let sub = mime[slash + 1..mime.len()].trim()
+        if sub == "quicktime" {
+            return "MOV"
+        }
+        if sub == "mpeg" {
+            return "MP3"
+        }
+        if sub == "ogg" {
+            return "OGG"
+        }
+        if sub == "plain" {
+            return "TXT"
+        }
+        if sub == "x-zip-compressed" || sub == "zip" {
+            return "ZIP"
+        }
+        if !sub.is_empty() && sub.len() <= 6 {
+            return ascii_upper(sub)
+        }
+    }
+    ""
+}
+
+/// Decodes TDLib's base64-encoded 5-bit little-endian `voiceNote.waveform` into amplitude samples (`0..=31`).
+pub fn decode_tdlib_waveform(b64: str) -> Vec<u8> {
+    let raw = decode_base64_bytes(b64)
+    let out: Vec<u8> = []
+    if raw.is_empty() {
+        return out
+    }
+    let total_bits = raw.len() * 8
+    let sample_count = total_bits / 5
+    for i in 0..sample_count {
+        let bit_pos = i * 5
+        let byte_idx = bit_pos / 8
+        let shift = bit_pos % 8
+        let lo = (raw[byte_idx].to_u64() >> shift) & 0x1Fu64
+        let val = if shift > 3 && byte_idx + 1 < raw.len() {
+            (lo | ((raw[byte_idx + 1].to_u64() << (8 - shift)) & 0x1Fu64)) & 0x1Fu64
+        } else {
+            lo
+        }
+        out.push(val.to_u8())
+    }
+    out
+}
+
+priv fn decode_base64_bytes(input: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let buf: u64 = 0
+    let bits: u64 = 0
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if b == 61u8 {
+            break
+        }
+        let val: i64 = base64_sextet(b)
+        if val < 0 {
+            continue
+        }
+        buf = (buf << 6) | val.to_u64()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((buf >> bits) & 0xFFu64).to_u8())
+        }
+    }
+    out
+}
+
+priv fn base64_sextet(b: u8) -> i64 {
+    if b >= 65u8 && b <= 90u8 {
+        return (b - 65u8).to_i64()
+    }
+    if b >= 97u8 && b <= 122u8 {
+        return (b - 97u8).to_i64() + 26
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_i64() + 52
+    }
+    if b == 43u8 || b == 45u8 {
+        return 62
+    }
+    if b == 47u8 || b == 95u8 {
+        return 63
+    }
+    -1
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            bytes.push(b - 32u8)
+        } else {
+            bytes.push(b)
+        }
+    }
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => s.clone()
+    }
 }
 
 priv fn pad_two(n: i64) -> str {

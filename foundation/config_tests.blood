@@ -21,12 +21,21 @@ test "build_app_config parses api id and hash safely" {
     let cfg = build_app_config(.Some(" 123456 "), .Some(" deadbeef "), .Some("/data"), .None, .None, .None)
     assert cfg.api_id == 123456
     assert cfg.api_hash == "deadbeef"
+    assert cfg.data_dir == "/data/blood-telegram"
     assert cfg.db_dir == "/data/blood-telegram/db"
     assert cfg.files_dir == "/data/blood-telegram/files"
+    assert ui_cache_file_path(cfg.data_dir) == "/data/blood-telegram/ui_cache.json"
+    assert ui_cache_file_path("") == "ui_cache.json"
 
     let bad = build_app_config(.Some("not-a-num"), .None, .None, .None, .None, .None)
     assert bad.api_id == 0
     assert bad.api_hash == ""
+}
+
+test "dotenv_fallback_path resolves the data dir dotenv" {
+    assert dotenv_fallback_path("/home/u/.local/share/blood-telegram") == "/home/u/.local/share/blood-telegram/.env"
+    assert dotenv_fallback_path("") == ".env"
+    assert dotenv_fallback_path("blood-telegram-data") == "blood-telegram-data/.env"
 }
 
 test "parse_dotenv parses comments, quotes, export, and whitespace" {

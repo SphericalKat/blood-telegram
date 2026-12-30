@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- macOS Dock outer shadow, measured from the official Telegram icon (dy 8, sigma 16, 22% black) -->
+    <filter id="dockShadow" x="-12%" y="-12%" width="124%" height="126%">
+      <feDropShadow dx="0" dy="8" stdDeviation="16" flood-color="#000000" flood-opacity="0.22"/>
+    </filter>
+    <clipPath id="squircleClip">
+      <rect x="100" y="100" width="824" height="824" rx="185"/>
+    </clipPath>
+    <clipPath id="discClip">
+      <circle cx="512" cy="512" r="330"/>
+    </clipPath>
+    <clipPath id="primaryClip">
+      <path d="M 550 804 C 556 821 571 830 576 840 C 580 847 566 850 560 860 C 553 873 569 884 594 884 C 621 884 636 873 630 859 C 625 849 611 846 614 838 C 618 828 633 819 642 802 Z"/>
+    </clipPath>
+    <clipPath id="beadClip">
+      <path d="M 410 802 C 414 816 426 823 426 834 C 426 842 416 845 421 851 C 428 857 448 856 454 849 C 459 843 450 840 450 832 C 450 822 460 815 466 801 Z"/>
+    </clipPath>
+    <clipPath id="dropClip">
+      <path d="M 528 867 C 530 873 536 878 536 884 C 536 889 532 893 526 893 C 520 893 516 889 516 884 C 516 878 524 873 528 867 Z"/>
+    </clipPath>
+
+    <!-- White porcelain macOS squircle -->
+    <filter id="rimFeather" x="-5%" y="-5%" width="110%" height="110%">
+      <feGaussianBlur stdDeviation="3.5"/>
+    </filter>
+    <linearGradient id="porcelain" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="38%" stop-color="#ffffff"/>
+      <stop offset="56%" stop-color="#f8f8f9"/>
+      <stop offset="76%" stop-color="#f2f2f4"/>
+      <stop offset="100%" stop-color="#eaebed"/>
+    </linearGradient>
+
+    <!-- Soft crimson ambient glow on the porcelain -->
+    <radialGradient id="halo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff2a48" stop-opacity="0.22"/>
+      <stop offset="68%" stop-color="#dc1f3a" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#dc1f3a" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Liquid Glass crimson disc: #ff2a48 -> #dc1f3a -> #960622 -->
+    <linearGradient id="discBase" gradientUnits="userSpaceOnUse" x1="512" y1="186" x2="512" y2="900">
+      <stop offset="0%" stop-color="#ff334f"/>
+      <stop offset="10%" stop-color="#ff2a48"/>
+      <stop offset="32%" stop-color="#ee2441"/>
+      <stop offset="56%" stop-color="#dc1f3a"/>
+      <stop offset="82%" stop-color="#b3102b"/>
+      <stop offset="100%" stop-color="#960622"/>
+    </linearGradient>
+    <radialGradient id="discSheen" cx="45%" cy="45%" r="60%">
+      <stop offset="0%" stop-color="#ff9aa8" stop-opacity="0.24"/>
+      <stop offset="35%" stop-color="#ff5b72" stop-opacity="0.09"/>
+      <stop offset="65%" stop-color="#ff3c55" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#ff3c55" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="dripSheen" cx="45%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#ffb3bf" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#ff5b72" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#ff2a48" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="discRim" gradientUnits="userSpaceOnUse" x1="260" y1="190" x2="764" y2="834">
+      <stop offset="0%" stop-color="#fff2f4" stop-opacity="1"/>
+      <stop offset="10%" stop-color="#ffc2cc" stop-opacity="0.82"/>
+      <stop offset="25%" stop-color="#ff7a8c" stop-opacity="0.42"/>
+      <stop offset="42%" stop-color="#ff4760" stop-opacity="0.12"/>
+      <stop offset="60%" stop-color="#ff2a48" stop-opacity="0.03"/>
+      <stop offset="82%" stop-color="#ff5b72" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#ffb3bf" stop-opacity="0.50"/>
+    </linearGradient>
+    <linearGradient id="dropGrad" x1="0.3" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#c21530"/>
+      <stop offset="45%" stop-color="#a60d27"/>
+      <stop offset="100%" stop-color="#8f051f"/>
+    </linearGradient>
+
+    <!-- Liquid shadow + glass depth -->
+    <filter id="liquidShadow" x="-25%" y="-20%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="18" stdDeviation="26" flood-color="#b00d29" flood-opacity="0.36"/>
+    </filter>
+    <filter id="planeShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#4a0010" flood-opacity="0.24"/>
+    </filter>
+  </defs>
+
+  <!-- macOS HIG squircle 824x824 with measured Dock drop shadow -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#ffffff" filter="url(#dockShadow)"/>
+
+  <g clip-path="url(#squircleClip)">
+    <!-- White porcelain body with soft rim bevel -->
+    <rect x="100" y="100" width="824" height="824" fill="#ffffff"/>
+    <rect x="111" y="111" width="802" height="793" rx="174" fill="url(#porcelain)" filter="url(#rimFeather)"/>
+
+    <!-- Crimson ambient glow spilling onto the porcelain -->
+    <circle cx="512" cy="512" r="420" fill="url(#halo)"/>
+
+    <!-- Dripping crimson Liquid Glass disc, dead-centered at (512, 512), r=330 -->
+    <g filter="url(#liquidShadow)">
+      <circle cx="512" cy="512" r="330" fill="url(#discBase)"/>
+
+      <!-- Top-left luminous Liquid Glass sheen -->
+      <g clip-path="url(#discClip)">
+        <ellipse cx="490" cy="280" rx="330" ry="190" fill="url(#discSheen)"/>
+      </g>
+
+      <!-- Crisp specular rim: bright top-left, soft reflected light at bottom -->
+      <circle cx="512" cy="512" r="326" fill="none" stroke="url(#discRim)" stroke-width="7"/>
+
+      <!-- Small asymmetric secondary bead -->
+      <path d="M 410 802 C 414 816 426 823 426 834 C 426 842 416 845 421 851 C 428 857 448 856 454 849 C 459 843 450 840 450 832 C 450 822 460 815 466 801 Z" fill="url(#discBase)"/>
+      <ellipse cx="432" cy="840" rx="19" ry="14" fill="url(#dripSheen)" clip-path="url(#beadClip)"/>
+      <ellipse cx="430" cy="843" rx="2.8" ry="6" transform="rotate(-10 430 843)" fill="#ffffff" fill-opacity="0.34"/>
+
+      <!-- Primary viscous drip with pinched neck and plump bulb -->
+      <path d="M 550 804 C 556 821 571 830 576 840 C 580 847 566 850 560 860 C 553 873 569 884 594 884 C 621 884 636 873 630 859 C 625 849 611 846 614 838 C 618 828 633 819 642 802 Z" fill="url(#discBase)"/>
+      <ellipse cx="584" cy="860" rx="46" ry="30" fill="url(#dripSheen)" clip-path="url(#primaryClip)"/>
+      <path d="M 581 860 C 575 866 574 872 577 875 C 579 877 583 875 582 871 C 581 868 583 864 586 861 C 588 858 583 857 581 860 Z" fill="#ffffff" fill-opacity="0.38"/>
+
+      <!-- Subtle organic falling drop, suspended below the lower rim and clear of the squircle rim -->
+      <path d="M 528 867 C 530 873 536 878 536 884 C 536 889 532 893 526 893 C 520 893 516 889 516 884 C 516 878 524 873 528 867 Z" fill="url(#dropGrad)"/>
+      <ellipse cx="526" cy="882" rx="11" ry="12" fill="url(#dripSheen)" clip-path="url(#dropClip)"/>
+      <ellipse cx="523" cy="884" rx="2" ry="4.6" transform="rotate(-12 523 884)" fill="#ffffff" fill-opacity="0.44"/>
+    </g>
+
+    <!-- White Telegram paper plane: exact rounded silhouette from the official icon, optically centered -->
+    <g filter="url(#planeShadow)">
+      <path d="M 318.16 512.78 L 629.49 380.88 A 26 26 0 0 1 665.30 408.93 L 626.32 652.58 A 29 29 0 0 1 581.43 672.02 L 472.28 598.15 A 21 21 0 0 1 469.64 565.48 L 575.99 465.14 A 7 7 0 0 0 567.29 454.23 L 422.16 551.34 A 54 54 0 0 1 376.49 558.14 L 319.67 540.95 A 15 15 0 0 1 318.16 512.78 Z" fill="#ffffff"/>
+    </g>
+  </g>
+</svg>

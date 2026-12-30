@@ -1,0 +1,335 @@
+namespace blood_telegram
+
+test "bundled Telegram sound assets exist and resolve cleanly" {
+    provide { std.sys.SystemFs } {
+        let sent = resolve_sound_path(SoundEffect.MessageSent, "")
+        let recv = resolve_sound_path(SoundEffect.MessageReceived, "")
+        let react = resolve_sound_path(SoundEffect.Reaction, "")
+        assert sent == .Some("assets/sounds/sent.mp3")
+        assert recv == .Some("assets/sounds/100.m4a")
+        assert react == .Some("assets/sounds/confetti.mp3")
+
+        // Verify the bundled alert and classic tone files are present.
+        assert std.sys.Fs.exists("assets/sounds/100.m4a") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("assets/sounds/111.m4a") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("assets/sounds/2.m4a") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("assets/sounds/9.m4a") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("assets/sounds/sent.mp3") catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists("assets/sounds/confetti.mp3") catch { std.sys.IoError { .. } => false }
+
+        // Missing base_dir falls back cleanly to relative assets/sounds/<file>.
+        let fallback = resolve_sound_path(SoundEffect.MessageSent, "/nonexistent-blood-tg-dir")
+        assert fallback == .Some("assets/sounds/sent.mp3")
+    }
+}
+
+test "sound_player is disabled by default" {
+    let p = new_sound_player()
+    assert !p.enabled
+    let ready_at: u64 = 1_000_000_000
+    let after_grace: u64 = ready_at + SOUND_STARTUP_GRACE_NS + 1_000_000_000
+    let now_unix: i64 = 1_700_000_100
+    set_sound_ready_at(mut p, ready_at)
+    queue_sent_sound(mut p)
+    queue_incoming_sound(mut p, IncomingSoundEvent {
+        is_outgoing: false
+        is_muted: false
+        msg_date: now_unix
+        title: "Chat"
+        subtitle: ""
+        body: "Hello"
+    })
+    assert drain_ready_actions(mut p, SoundFrameContext {
+        is_ready: true
+        window_focused: false
+        now_unix
+        now_ns: after_grace
+    }).is_empty()
+}
+
+test "sound_player suppresses incoming notifications during startup grace window" {
+    let p = new_sound_player()
+    p.enabled = true
+    let ready_at: u64 = 10_000_000_000
+    let now_unix: i64 = 1_700_000_100
+
+    // Before AuthState.Ready is recorded, incoming notifications never fire.
+    assert !should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: false
+        is_ready: true
+        is_muted: false
+        window_focused: false
+        msg_date: now_unix
+        now_unix
+        now_ns: ready_at + 5_000_000_000
+    })
+
+    set_sound_ready_at(mut p, ready_at)
+
+    // Inside the 2.5s grace window -> suppressed.
+    assert !should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: false
+        is_ready: true
+        is_muted: false
+        window_focused: false
+        msg_date: now_unix
+        now_unix
+        now_ns: ready_at + SOUND_STARTUP_GRACE_NS - 1
+    })
+
+    // At exactly 2.5s after Ready while unfocused -> allowed.
+    assert should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: false
+        is_ready: true
+        is_muted: false
+        window_focused: false
+        msg_date: now_unix
+        now_unix
+        now_ns: ready_at + SOUND_STARTUP_GRACE_NS
+    })
+}
+
+test "focused window suppresses incoming system notifications and ping completely" {
+    let p = new_sound_player()
+    p.enabled = true
+    let ready_at: u64 = 1_000_000_000
+    let after_grace: u64 = ready_at + SOUND_STARTUP_GRACE_NS + 1_000_000_000
+    let now_unix: i64 = 1_700_000_150
+    set_sound_ready_at(mut p, ready_at)
+
+    // Default IncomingSoundCheck leaves window_focused = true -> suppressed.
+    assert !should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: false
+        is_ready: true
+        is_muted: false
+        msg_date: now_unix
+        now_unix
+        now_ns: after_grace
+    })
+
+    // Explicit focused window suppresses incoming message even when unmuted and live.
+    queue_incoming_sound(mut p, IncomingSoundEvent {
+        is_outgoing: false
+        is_muted: false
+        msg_date: now_unix
+        title: "Blood Dev"
+        subtitle: "Alice"
+        body: "Ping while focused"
+    })
+    let focused_actions = drain_ready_actions(mut p, SoundFrameContext {
+        is_ready: true
+        window_focused: true
+        now_unix
+        now_ns: after_grace
+    })
+    assert focused_actions.is_empty()
+
+    // Focused drop must not consume cooldown, so a message arriving right after blur notifies.
+    queue_incoming_sound(mut p, IncomingSoundEvent {
+        is_outgoing: false
+        is_muted: false
+        msg_date: now_unix
+        title: "Blood Dev"
+        subtitle: "Alice"
+        body: "Ping while unfocused"
+    })
+    let unfocused_actions = drain_ready_actions(mut p, SoundFrameContext {
+        is_ready: true
+        window_focused: false
+        now_unix
+        now_ns: after_grace + 1_000
+    })
+    assert unfocused_actions.len() == 1
+    match unfocused_actions[0] {
+        SoundAction.SystemNotification { sound, notification } => {
+            assert sound == SoundEffect.MessageReceived
+            assert notification.title == "Blood Dev"
+            assert notification.subtitle == "Alice"
+            assert notification.body == "Ping while unfocused"
+        }
+        _ => assert false
+    }
+}
+
+test "sound_player suppresses outgoing, muted, non-ready, disabled, and old messages" {
+    let p = new_sound_player()
+    p.enabled = true
+    let ready_at: u64 = 1_000_000_000
+    let after_grace: u64 = ready_at + SOUND_STARTUP_GRACE_NS + 1_000_000_000
+    let now_unix: i64 = 1_700_000_200
+    set_sound_ready_at(mut p, ready_at)
+
+    // Outgoing message.
+    assert !should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: true
+        is_ready: true
+        is_muted: false
+        window_focused: false
+        msg_date: now_unix
+        now_unix
+        now_ns: after_grace
+    })
+
+    // Muted chat.
+    assert !should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: false
+        is_ready: true
+        is_muted: true
+        window_focused: false
+        msg_date: now_unix
+        now_unix
+        now_ns: after_grace
+    })
+
+    // Auth not Ready.
+    assert !should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: false
+        is_ready: false
+        is_muted: false
+        window_focused: false
+        msg_date: now_unix
+        now_unix
+        now_ns: after_grace
+    })
+
+    // Historical sync message older than 60s.
+    assert !should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: false
+        is_ready: true
+        is_muted: false
+        window_focused: false
+        msg_date: now_unix - 61
+        now_unix
+        now_ns: after_grace
+    })
+
+    // Exactly 60s old is still accepted while unfocused.
+    assert should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: false
+        is_ready: true
+        is_muted: false
+        window_focused: false
+        msg_date: now_unix - 60
+        now_unix
+        now_ns: after_grace
+    })
+
+    // Disabled player suppresses everything.
+    p.enabled = false
+    assert !should_play_incoming(p, IncomingSoundCheck {
+        is_outgoing: false
+        is_ready: true
+        is_muted: false
+        window_focused: false
+        msg_date: now_unix
+        now_unix
+        now_ns: after_grace
+    })
+}
+
+test "sound_player rate-limits incoming bursts with 600ms cooldown and debounces sends" {
+    let p = new_sound_player()
+    p.enabled = true
+    let ready_at: u64 = 1_000_000_000
+    let t0: u64 = ready_at + SOUND_STARTUP_GRACE_NS + 500_000_000
+    let now_unix: i64 = 1_700_000_300
+    set_sound_ready_at(mut p, ready_at)
+
+    // Burst of 3 incoming messages while unfocused in the same tick -> only 1 notification+chime fires.
+    queue_incoming_sound(mut p, IncomingSoundEvent { is_outgoing: false, is_muted: false, msg_date: now_unix, title: "Alice", subtitle: "Alice", body: "One" })
+    queue_incoming_sound(mut p, IncomingSoundEvent { is_outgoing: false, is_muted: false, msg_date: now_unix, title: "Alice", subtitle: "Alice", body: "Two" })
+    queue_incoming_sound(mut p, IncomingSoundEvent { is_outgoing: false, is_muted: false, msg_date: now_unix, title: "Alice", subtitle: "Alice", body: "Three" })
+    let first = drain_ready_actions(mut p, SoundFrameContext {
+        is_ready: true
+        window_focused: false
+        now_unix
+        now_ns: t0
+    })
+    assert first.len() == 1
+    match first[0] {
+        SoundAction.SystemNotification { sound, notification } => {
+            assert sound == SoundEffect.MessageReceived
+            // Private DM drops duplicate subtitle equal to title.
+            assert notification.title == "Alice"
+            assert notification.subtitle == ""
+            assert notification.body == "One"
+        }
+        _ => assert false
+    }
+
+    // Within 600ms cooldown -> suppressed.
+    queue_incoming_sound(mut p, IncomingSoundEvent { is_outgoing: false, is_muted: false, msg_date: now_unix, title: "Alice", subtitle: "", body: "Four" })
+    assert drain_ready_actions(mut p, SoundFrameContext {
+        is_ready: true
+        window_focused: false
+        now_unix
+        now_ns: t0 + SOUND_INCOMING_COOLDOWN_NS - 1
+    }).len() == 0
+
+    // At 600ms -> allowed again.
+    queue_incoming_sound(mut p, IncomingSoundEvent { is_outgoing: false, is_muted: false, msg_date: now_unix, title: "Alice", subtitle: "", body: "Five" })
+    let second = drain_ready_actions(mut p, SoundFrameContext {
+        is_ready: true
+        window_focused: false
+        now_unix
+        now_ns: t0 + SOUND_INCOMING_COOLDOWN_NS
+    })
+    assert second.len() == 1
+    assert second[0] is SoundAction.SystemNotification { sound: SoundEffect.MessageReceived, .. }
+
+    // Outgoing sent pop still emits PlaySound(MessageSent), never SystemNotification.
+    queue_sent_sound(mut p)
+    let sent = drain_ready_actions(mut p, SoundFrameContext {
+        is_ready: true
+        window_focused: true
+        now_unix
+        now_ns: t0 + 1_000_000_000
+    })
+    assert sent.len() == 1
+    assert sent[0] == SoundAction.PlaySound(SoundEffect.MessageSent)
+
+    // Sent pop debounce (120ms).
+    assert !try_consume_sound(mut p, SoundEffect.MessageSent, t0 + 1_000_000_000 + SOUND_SENT_DEBOUNCE_NS - 1)
+    assert try_consume_sound(mut p, SoundEffect.MessageSent, t0 + 1_000_000_000 + SOUND_SENT_DEBOUNCE_NS)
+}
+
+test "pending_ready_mark suppresses incoming messages arriving in the same batch as Ready" {
+    let p = new_sound_player()
+    p.enabled = true
+    let now_unix: i64 = 1_700_000_400
+    let t0: u64 = 5_000_000_000
+
+    mark_sound_ready(mut p)
+    queue_incoming_sound(mut p, IncomingSoundEvent { is_outgoing: false, is_muted: false, msg_date: now_unix, title: "Chat", subtitle: "", body: "Catch-up" })
+    let got = drain_ready_actions(mut p, SoundFrameContext {
+        is_ready: true
+        window_focused: false
+        now_unix
+        now_ns: t0
+    })
+    assert got.len() == 0
+    assert p.ready_since_ns == t0
+
+    // Resetting session on logout clears the ready window.
+    reset_sound_session(mut p)
+    assert p.ready_since_ns == 0
+    assert !p.pending_ready_mark
+}
+
+test "notification payload sanitizes control chars, deduplicates DM subtitle, and supplies fallbacks" {
+    let dm = build_notification_payload("  Alice\nSmith ", "Alice Smith", "Line 1\r\n\tLine 2  ")
+    assert dm.title == "Alice Smith"
+    assert dm.subtitle == ""
+    assert dm.body == "Line 1 Line 2"
+
+    let empty = build_notification_payload("   ", "\n", "")
+    assert empty.title == "Blood Telegram"
+    assert empty.subtitle == ""
+    assert empty.body == "New message"
+
+    let truncated = sanitize_notification_text("hello world", 5, "New message")
+    assert truncated == "hello"
+
+    let utf8_truncated = sanitize_notification_text("hi 🎉", 4, "New message")
+    assert utf8_truncated == "hi"
+}

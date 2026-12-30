@@ -1,0 +1,76 @@
+namespace blood_telegram
+
+test "picker request builders emit exact TDLib JSON payloads" {
+    assert req_get_recent_stickers() == "{\"@type\":\"getRecentStickers\",\"@extra\":\"picker_recent_stickers\",\"is_attached\":false}"
+    assert req_get_favorite_stickers() == "{\"@type\":\"getFavoriteStickers\",\"@extra\":\"picker_fav_stickers\"}"
+    assert req_get_installed_sticker_sets() == "{\"@type\":\"getInstalledStickerSets\",\"@extra\":\"picker_installed_sets\",\"sticker_type\":{\"@type\":\"stickerTypeRegular\"}}"
+    assert req_get_sticker_set(9007199254740993) == "{\"@type\":\"getStickerSet\",\"@extra\":\"picker_set:9007199254740993\",\"set_id\":\"9007199254740993\"}"
+    assert req_search_stickers("happy \"cat\"", 24) == "{\"@type\":\"searchStickers\",\"@extra\":\"picker_search_stickers\",\"sticker_type\":{\"@type\":\"stickerTypeRegular\"},\"emojis\":\"\",\"query\":\"happy \\\"cat\\\"\",\"input_language_codes\":[],\"offset\":0,\"limit\":24}"
+    assert req_search_stickers("dog", -5).contains("\"limit\":0")
+    assert req_clear_recent_stickers() == "{\"@type\":\"clearRecentStickers\",\"is_attached\":false}"
+    assert req_get_saved_animations() == "{\"@type\":\"getSavedAnimations\",\"@extra\":\"picker_saved_gifs\"}"
+
+    let sticker_req = req_send_sticker_message(42, 701, 512, 512, 0)
+    assert sticker_req == "{\"@type\":\"sendMessage\",\"chat_id\":42,\"input_message_content\":{\"@type\":\"inputMessageSticker\",\"sticker\":{\"@type\":\"inputSticker\",\"sticker\":{\"@type\":\"inputFileId\",\"id\":701},\"width\":512,\"height\":512},\"emoji\":\"\"}}"
+
+    let sticker_reply = req_send_sticker_message(42, 701, 512, 256, 99)
+    assert sticker_reply.contains("\"reply_to\":{\"@type\":\"inputMessageReplyToMessage\",\"message_id\":99}")
+    assert sticker_reply.contains("\"width\":512,\"height\":256")
+
+    let anim_req = req_send_animation_message(42, 801, 320, 240, 0)
+    assert anim_req == "{\"@type\":\"sendMessage\",\"chat_id\":42,\"input_message_content\":{\"@type\":\"inputMessageAnimation\",\"animation\":{\"@type\":\"inputAnimation\",\"animation\":{\"@type\":\"inputFileId\",\"id\":801},\"added_sticker_file_ids\":[],\"duration\":0,\"width\":320,\"height\":240},\"show_caption_above_media\":false,\"has_spoiler\":false}}"
+
+    let anim_reply = req_send_animation_message(42, 801, -1, 240, 123)
+    assert anim_reply.contains("\"reply_to\":{\"@type\":\"inputMessageReplyToMessage\",\"message_id\":123}")
+    assert anim_reply.contains("\"width\":0,\"height\":240")
+}
+
+test "parse_picker_td_event parses stickers with best raster thumbnail" {
+    let raw = "{\"@type\":\"stickers\",\"@extra\":\"picker_recent_stickers\",\"stickers\":[{\"set_id\":\"1001\",\"width\":512,\"height\":512,\"emoji\":\"😂\",\"format\":{\"@type\":\"stickerFormatWebp\"},\"sticker\":{\"id\":10,\"local\":{\"is_downloading_completed\":true,\"path\":\"/tmp/s10.webp\"}}},{\"set_id\":\"1002\",\"width\":512,\"height\":512,\"emoji\":\"🎉\",\"format\":{\"@type\":\"stickerFormatTgs\"},\"thumbnail\":{\"width\":128,\"height\":128,\"file\":{\"id\":21,\"local\":{\"is_downloading_completed\":true,\"path\":\"/tmp/t21.webp\"}}},\"sticker\":{\"id\":20,\"local\":{\"is_downloading_completed\":true,\"path\":\"/tmp/s20.tgs\"}}},{\"set_id\":\"1003\",\"width\":512,\"height\":512,\"emoji\":\"🔥\",\"format\":{\"@type\":\"stickerFormatWebm\"},\"sticker\":{\"id\":30,\"local\":{\"is_downloading_completed\":true,\"path\":\"/tmp/s30.webm\"}}},{\"set_id\":\"1004\",\"width\":512,\"height\":512,\"emoji\":\"✨\",\"format\":{\"@type\":\"stickerFormatWebp\"},\"thumbnail\":{\"width\":128,\"height\":128,\"file\":{\"id\":41,\"local\":{\"is_downloading_completed\":false,\"path\":\"/tmp/partial.webp\"}}},\"sticker\":{\"id\":40,\"local\":{\"is_downloading_completed\":true,\"path\":\"/tmp/s40.webp\"}}}]}"
+    let ev = parse_picker_td_event(raw)
+    assert ev == PickerTdEvent.RecentStickersLoaded([
+        PickerSticker { file_id: 10, thumb_file_id: 10, thumb_path: "/tmp/s10.webp", emoji: "😂", set_id: 1001, width: 512, height: 512 },
+        PickerSticker { file_id: 20, thumb_file_id: 21, thumb_path: "/tmp/t21.webp", emoji: "🎉", set_id: 1002, width: 512, height: 512 },
+        PickerSticker { file_id: 30, thumb_file_id: 0, thumb_path: "", emoji: "🔥", set_id: 1003, width: 512, height: 512 },
+        PickerSticker { file_id: 40, thumb_file_id: 41, thumb_path: "", emoji: "✨", set_id: 1004, width: 512, height: 512 },
+    ])
+
+    let fav_raw = "{\"@type\":\"stickers\",\"@extra\":\"picker_fav_stickers\",\"stickers\":[{\"set_id\":55,\"width\":512,\"height\":512,\"emoji\":\"❤️\",\"format\":{\"@type\":\"stickerFormatWebp\"},\"sticker\":{\"id\":50}}]}"
+    assert parse_picker_td_event(fav_raw) == PickerTdEvent.FavoriteStickersLoaded([
+        PickerSticker { file_id: 50, thumb_file_id: 50, thumb_path: "", emoji: "❤️", set_id: 55, width: 512, height: 512 },
+    ])
+
+    let search_raw = "{\"@type\":\"stickers\",\"@extra\":\"picker_search_stickers\",\"stickers\":[]}"
+    assert parse_picker_td_event(search_raw) == PickerTdEvent.SearchStickersLoaded([])
+
+    let unrelated = "{\"@type\":\"stickers\",\"@extra\":\"other\",\"stickers\":[]}"
+    assert parse_picker_td_event(unrelated) == PickerTdEvent.None
+}
+
+test "parse_picker_td_event parses stickerSets, stickerSet, and saved animations" {
+    let sets_raw = "{\"@type\":\"stickerSets\",\"@extra\":\"picker_installed_sets\",\"total_count\":2,\"sets\":[{\"id\":\"9007199254740993\",\"title\":\"Cats\",\"thumbnail\":{\"width\":100,\"height\":100,\"file\":{\"id\":301,\"local\":{\"is_downloading_completed\":true,\"path\":\"/tmp/cats.webp\"}}}},{\"id\":\"2002\",\"title\":\"Dogs\",\"covers\":[{\"set_id\":\"2002\",\"width\":512,\"height\":512,\"emoji\":\"🐶\",\"format\":{\"@type\":\"stickerFormatWebp\"},\"sticker\":{\"id\":302,\"local\":{\"is_downloading_completed\":true,\"path\":\"/tmp/dog.webp\"}}}]}]}"
+    assert parse_picker_td_event(sets_raw) == PickerTdEvent.InstalledStickerSetsLoaded([
+        PickerStickerSet { id: 9007199254740993, title: "Cats", thumb_file_id: 301, thumb_path: "/tmp/cats.webp", stickers: [] },
+        PickerStickerSet { id: 2002, title: "Dogs", thumb_file_id: 302, thumb_path: "/tmp/dog.webp", stickers: [] },
+    ])
+
+    let set_raw = "{\"@type\":\"stickerSet\",\"@extra\":\"picker_set:2002\",\"id\":\"2002\",\"title\":\"Dogs\",\"stickers\":[{\"set_id\":\"2002\",\"width\":512,\"height\":512,\"emoji\":\"🐶\",\"format\":{\"@type\":\"stickerFormatWebp\"},\"sticker\":{\"id\":401,\"local\":{\"is_downloading_completed\":true,\"path\":\"/tmp/d1.webp\"}}}]}"
+    assert parse_picker_td_event(set_raw) == PickerTdEvent.StickerSetLoaded(PickerStickerSet {
+        id: 2002,
+        title: "Dogs",
+        thumb_file_id: 401,
+        thumb_path: "/tmp/d1.webp",
+        stickers: [
+            PickerSticker { file_id: 401, thumb_file_id: 401, thumb_path: "/tmp/d1.webp", emoji: "🐶", set_id: 2002, width: 512, height: 512 },
+        ],
+    })
+
+    let gifs_raw = "{\"@type\":\"animations\",\"@extra\":\"picker_saved_gifs\",\"animations\":[{\"width\":480,\"height\":270,\"file_name\":\"cat_laugh.mp4\",\"thumbnail\":{\"width\":160,\"height\":90,\"file\":{\"id\":501,\"local\":{\"is_downloading_completed\":true,\"path\":\"/tmp/g1.jpg\"}}},\"animation\":{\"id\":500}},{\"width\":0,\"height\":0,\"file_name\":\"wave.mp4\",\"thumbnail\":{\"width\":200,\"height\":200,\"file\":{\"id\":503}},\"animation\":{\"id\":502}}]}"
+    assert parse_picker_td_event(gifs_raw) == PickerTdEvent.SavedGifsLoaded([
+        PickerGif { file_id: 500, thumb_file_id: 501, thumb_path: "/tmp/g1.jpg", width: 480, height: 270, file_name: "cat_laugh.mp4" },
+        PickerGif { file_id: 502, thumb_file_id: 503, thumb_path: "", width: 200, height: 200, file_name: "wave.mp4" },
+    ])
+
+    assert parse_picker_td_event("not json") == PickerTdEvent.None
+    assert parse_picker_td_event("{\"@type\":\"updateOption\"}") == PickerTdEvent.None
+}

@@ -1,0 +1,790 @@
+namespace blood_telegram
+
+/// Official Telegram outgoing message confirmation pop (`sent.mp3`, ~0.13s, 2 KB).
+pub const SOUND_FILE_SENT: str = "sent.mp3"
+
+/// Default incoming message notification tone (`100.m4a`, Telegram "Note", 4.4s decay).
+/// Classic Telegram "Tri-tone" (`2.m4a`) and the full alert/classic tone sets
+/// (`100.m4a`..`111.m4a`, `2.m4a`..`9.m4a`) are also bundled in `assets/sounds/`.
+pub const SOUND_FILE_RECEIVED_DEFAULT: str = "100.m4a"
+
+/// Subtle reaction/celebration chime (`confetti.mp3`, ~0.31s, 5.5 KB).
+pub const SOUND_FILE_REACTION: str = "confetti.mp3"
+
+pub const SOUND_STARTUP_GRACE_NS: u64 = 2_500_000_000
+pub const SOUND_INCOMING_COOLDOWN_NS: u64 = 600_000_000
+pub const SOUND_SENT_DEBOUNCE_NS: u64 = 120_000_000
+pub const SOUND_REACTION_DEBOUNCE_NS: u64 = 120_000_000
+pub const SOUND_MAX_MESSAGE_AGE_SECS: i64 = 60
+pub const SOUND_MAX_FUTURE_SKEW_SECS: i64 = 30
+pub const SOUND_MAX_ACTIVE_CHILDREN: u64 = 8
+pub const NOTIFICATION_MAX_TEXT_BYTES: u64 = 200
+
+priv const SOUND_MACOS_RESOURCES_DIR: str = "/Applications/Telegram.app/Contents/Resources"
+
+@derive(Copy, Eq)
+pub enum SoundEffect {
+    MessageSent
+    MessageReceived
+    Reaction
+}
+
+@derive(Eq)
+pub struct NotificationPayload {
+    title: str
+    subtitle: str
+    body: str
+}
+
+@derive(Eq)
+pub enum SoundAction {
+    PlaySound(SoundEffect)
+    SystemNotification {
+        sound: SoundEffect
+        notification: NotificationPayload
+    }
+}
+
+@derive(Eq)
+pub enum PendingSound {
+    Sent
+    Reaction
+    Incoming {
+        is_outgoing: bool
+        is_muted: bool
+        msg_date: i64
+        title: str
+        subtitle: str
+        body: str
+    }
+}
+
+@derive(Eq)
+pub struct IncomingSoundEvent {
+    is_outgoing: bool
+    is_muted: bool
+    msg_date: i64
+    title: str = ""
+    subtitle: str = ""
+    body: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct IncomingSoundCheck {
+    is_outgoing: bool
+    is_ready: bool
+    is_muted: bool
+    window_focused: bool = true
+    msg_date: i64
+    now_unix: i64
+    now_ns: u64
+}
+
+@derive(Copy, Eq)
+pub struct SoundFrameContext {
+    is_ready: bool
+    window_focused: bool
+    now_unix: i64
+    now_ns: u64
+}
+
+pub struct SoundPlayer {
+    enabled: bool = false
+    last_incoming_ns: u64 = 0
+    last_sent_ns: u64 = 0
+    last_reaction_ns: u64 = 0
+    ready_since_ns: u64 = 0
+    pending_ready_mark: bool = false
+    pending: Vec<PendingSound> = []
+}
+
+pub struct SoundPlayback {
+    children: Vec<std.sys.IoChild> = []
+    base_dir: str = ""
+}
+
+/// Dedicated single-active player handle for explicit user-initiated voice note and audio playback.
+/// Completely independent of notification `SoundPlayer.enabled`.
+pub struct VoicePlayback {
+    children: Vec<std.sys.IoChild> = []
+    msg_id: i64 = 0
+}
+
+pub fn new_voice_playback() -> VoicePlayback {
+    VoicePlayback {}
+}
+
+pub fn start_voice_playback(
+    mut vp: VoicePlayback,
+    msg_id: i64,
+    path: str,
+) -> bool needs { std.sys.Process } {
+    stop_voice_playback(mut vp)
+    if path.is_empty() {
+        return false
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: false
+        reset_sigpipe: true
+        detached: false
+    }
+    match std.os.target() {
+        .MacOs => {
+            let cmd = std.sys.command("/usr/bin/afplay")
+            std.sys.arg(mut cmd, path)
+            let spawned: Option<std.sys.IoChild> = try {
+                .Some(std.sys.spawn_io(cmd, opts)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            match move spawned {
+                .Some(child) => {
+                    vp.children.push(move child)
+                    vp.msg_id = msg_id
+                    true
+                }
+                .None => false
+            }
+        }
+        .Windows => {
+            if !is_safe_win_sound_path(path) {
+                return false
+            }
+            let cmd = std.sys.command("powershell.exe")
+            std.sys.arg(mut cmd, "-NoProfile")
+            std.sys.arg(mut cmd, "-NonInteractive")
+            std.sys.arg(mut cmd, "-Command")
+            std.sys.arg(mut cmd, "(New-Object System.Media.SoundPlayer '${path}').PlaySync()")
+            let spawned: Option<std.sys.IoChild> = try {
+                .Some(std.sys.spawn_io(cmd, opts)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            match move spawned {
+                .Some(child) => {
+                    vp.children.push(move child)
+                    vp.msg_id = msg_id
+                    true
+                }
+                .None => false
+            }
+        }
+        _ => {
+            let candidates: Vec<str> = ["pw-play", "paplay", "aplay"]
+            for i in 0..candidates.len() {
+                let cmd = std.sys.command(candidates[i])
+                std.sys.arg(mut cmd, path)
+                let attempt: Option<std.sys.IoChild> = try {
+                    .Some(std.sys.spawn_io(cmd, opts)?)
+                } catch {
+                    std.sys.IoError { .. } => Option.None
+                }
+                match move attempt {
+                    .Some(child) => {
+                        vp.children.push(move child)
+                        vp.msg_id = msg_id
+                        return true
+                    }
+                    .None => {}
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn stop_voice_playback(mut vp: VoicePlayback) needs { std.sys.Process } {
+    vp.msg_id = 0
+    let active = std.mem.take(mut vp.children)
+    active.drain_with(|move child| {
+        child.abort()
+    })
+}
+
+/// Reaps an active voice player child if playback ended; returns `true` when playback finished.
+pub fn reap_finished_voice(mut vp: VoicePlayback) -> bool needs { std.sys.Process } {
+    if vp.children.is_empty() {
+        return false
+    }
+    let finished = false
+    let i: u64 = vp.children.len()
+    while i > 0 {
+        i -= 1
+        let status: Option<std.sys.Exit> = try {
+            vp.children[i].try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown)
+        }
+        if status is .Some(_) {
+            let maybe_child: Option<std.sys.IoChild> = try {
+                .Some(vp.children.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => Option.None
+            }
+            match move maybe_child {
+                .Some(child) => {
+                    let _ = try {
+                        child.close_exit()?
+                    } catch {
+                        std.sys.IoError { .. } => std.sys.Exit.Unknown
+                    }
+                }
+                .None => {}
+            }
+            finished = true
+        }
+    }
+    if finished && vp.children.is_empty() {
+        vp.msg_id = 0
+        return true
+    }
+    false
+}
+
+pub fn shutdown_voice_playback(move vp: VoicePlayback) needs { std.sys.Process } {
+    vp.children.drain_with(|move child| {
+        child.abort()
+    })
+}
+
+/// Opens a downloaded local media/document file with the OS default handler using direct argv
+/// (no shell interpolation).
+pub fn open_local_file_native(path: str) -> bool needs { std.sys.Process } {
+    if path.is_empty() {
+        return false
+    }
+    let cmd = match std.os.target() {
+        .MacOs => {
+            let c = std.sys.command("open")
+            std.sys.arg(mut c, path)
+            c
+        }
+        .Windows => {
+            let c = std.sys.command("cmd")
+            std.sys.arg(mut c, "/c")
+            std.sys.arg(mut c, "start")
+            std.sys.arg(mut c, "")
+            std.sys.arg(mut c, path)
+            c
+        }
+        _ => {
+            let c = std.sys.command("xdg-open")
+            std.sys.arg(mut c, path)
+            c
+        }
+    }
+    std.sys.timeout(mut cmd, 3_000_000_000)
+    let out_opt: Option<std.sys.Output> = try {
+        .Some(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => Option.None
+    }
+    out_opt is .Some(_)
+}
+
+pub fn new_sound_player() -> SoundPlayer {
+    SoundPlayer {}
+}
+
+pub fn new_sound_playback(move base_dir: str) -> SoundPlayback {
+    SoundPlayback { base_dir }
+}
+
+pub fn detect_sounds_base_dir() -> str needs { std.sys.Process } {
+    let exe_opt: Option<str> = try {
+        .Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    match move exe_opt {
+        .Some(exe) => parent_dir_of(exe)
+        .None => ""
+    }
+}
+
+pub fn sound_filename(effect: SoundEffect) -> str {
+    match effect {
+        SoundEffect.MessageSent => SOUND_FILE_SENT
+        SoundEffect.MessageReceived => SOUND_FILE_RECEIVED_DEFAULT
+        SoundEffect.Reaction => SOUND_FILE_REACTION
+    }
+}
+
+pub fn resolve_sound_path(effect: SoundEffect, base_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let file = sound_filename(effect)
+    if !base_dir.is_empty() {
+        let candidate = "${base_dir}/assets/sounds/${file}"
+        if file_exists_quiet(candidate) {
+            return .Some(move candidate)
+        }
+    }
+    let rel_candidate = "assets/sounds/${file}"
+    if file_exists_quiet(rel_candidate) {
+        return .Some(move rel_candidate)
+    }
+    if std.os.target() is .MacOs {
+        let mac_fallback = "${SOUND_MACOS_RESOURCES_DIR}/${file}"
+        if file_exists_quiet(mac_fallback) {
+            return .Some(move mac_fallback)
+        }
+    }
+    .None
+}
+
+pub fn mark_sound_ready(mut player: SoundPlayer) {
+    if player.ready_since_ns == 0 {
+        player.pending_ready_mark = true
+    }
+}
+
+pub fn reset_sound_session(mut player: SoundPlayer) {
+    player.ready_since_ns = 0
+    player.pending_ready_mark = false
+    player.pending = []
+}
+
+pub fn set_sound_ready_at(mut player: SoundPlayer, now_ns: u64) {
+    if player.ready_since_ns == 0 && now_ns > 0 {
+        player.ready_since_ns = now_ns
+    }
+    player.pending_ready_mark = false
+}
+
+pub fn queue_sent_sound(mut player: SoundPlayer) {
+    if player.enabled {
+        player.pending.push(PendingSound.Sent)
+    }
+}
+
+pub fn queue_reaction_sound(mut player: SoundPlayer) {
+    if player.enabled {
+        player.pending.push(PendingSound.Reaction)
+    }
+}
+
+pub fn queue_incoming_sound(mut player: SoundPlayer, move ev: IncomingSoundEvent) {
+    if player.enabled {
+        player.pending.push(PendingSound.Incoming {
+            is_outgoing: ev.is_outgoing
+            is_muted: ev.is_muted
+            msg_date: ev.msg_date
+            title: move ev.title
+            subtitle: move ev.subtitle
+            body: move ev.body
+        })
+    }
+}
+
+pub fn build_notification_payload(title: str, subtitle: str, body: str) -> NotificationPayload {
+    let final_title = sanitize_notification_text(title, NOTIFICATION_MAX_TEXT_BYTES, "Blood Telegram")
+    let clean_sub = sanitize_notification_text(subtitle, NOTIFICATION_MAX_TEXT_BYTES, "")
+    let final_sub = if clean_sub == final_title { "" } else { clean_sub }
+    let final_body = sanitize_notification_text(body, NOTIFICATION_MAX_TEXT_BYTES, "New message")
+    NotificationPayload {
+        title: final_title
+        subtitle: final_sub
+        body: final_body
+    }
+}
+
+pub fn sanitize_notification_text(raw: str, max_bytes: u64, fallback: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out: Vec<u8> = []
+    let prev_space = true
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 || b == 32u8 {
+            if !prev_space {
+                out.push(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push(b)
+            prev_space = false
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1] == 32u8 {
+        let _ = out.pop() catch {
+            std.NotFound { .. } => 0u8
+        }
+    }
+    if out.is_empty() {
+        return fallback.clone()
+    }
+    let end = out.len()
+    if max_bytes > 0 && end > max_bytes {
+        end = max_bytes
+        while end > 0 && (out[end] & 0xC0u8) == 0x80u8 {
+            end -= 1
+        }
+        while end > 0 && out[end - 1] == 32u8 {
+            end -= 1
+        }
+    }
+    while out.len() > end {
+        let _ = out.pop() catch {
+            std.NotFound { .. } => 0u8
+        }
+    }
+    std.text.from_utf8(out) catch {
+        std.Malformed { .. } => fallback.clone()
+    }
+}
+
+pub fn should_play_incoming(player: SoundPlayer, check: IncomingSoundCheck) -> bool {
+    // Only notify when the window is unfocused so in-app messages never trigger the notification ping.
+    if !player.enabled || check.window_focused || !check.is_ready || check.is_outgoing || check.is_muted {
+        return false
+    }
+    // Suppress notifications during the startup grace window after AuthState.Ready.
+    if player.ready_since_ns == 0 || check.now_ns < player.ready_since_ns {
+        return false
+    }
+    if check.now_ns - player.ready_since_ns < SOUND_STARTUP_GRACE_NS {
+        return false
+    }
+    // Suppress historical messages delivered during sync/catch-up.
+    if check.now_unix <= 0 || check.msg_date <= 0 {
+        return false
+    }
+    let age = check.now_unix - check.msg_date
+    if age > SOUND_MAX_MESSAGE_AGE_SECS || age < -SOUND_MAX_FUTURE_SKEW_SECS {
+        return false
+    }
+    // Rate-limit bursts so incoming chimes never pile up harshly.
+    if player.last_incoming_ns > 0 {
+        if check.now_ns < player.last_incoming_ns {
+            return false
+        }
+        if check.now_ns - player.last_incoming_ns < SOUND_INCOMING_COOLDOWN_NS {
+            return false
+        }
+    }
+    true
+}
+
+pub fn try_consume_sound(mut player: SoundPlayer, effect: SoundEffect, now_ns: u64) -> bool {
+    if !player.enabled {
+        return false
+    }
+    match effect {
+        SoundEffect.MessageSent => {
+            if player.last_sent_ns > 0 && (now_ns < player.last_sent_ns || now_ns - player.last_sent_ns < SOUND_SENT_DEBOUNCE_NS) {
+                return false
+            }
+            player.last_sent_ns = now_ns
+            true
+        }
+        SoundEffect.Reaction => {
+            if player.last_reaction_ns > 0 && (now_ns < player.last_reaction_ns || now_ns - player.last_reaction_ns < SOUND_REACTION_DEBOUNCE_NS) {
+                return false
+            }
+            player.last_reaction_ns = now_ns
+            true
+        }
+        SoundEffect.MessageReceived => {
+            if player.last_incoming_ns > 0 && (now_ns < player.last_incoming_ns || now_ns - player.last_incoming_ns < SOUND_INCOMING_COOLDOWN_NS) {
+                return false
+            }
+            player.last_incoming_ns = now_ns
+            true
+        }
+    }
+}
+
+pub fn drain_ready_actions(
+    mut player: SoundPlayer,
+    ctx: SoundFrameContext,
+) -> Vec<SoundAction> {
+    if player.pending_ready_mark {
+        set_sound_ready_at(mut player, ctx.now_ns)
+    }
+    let out: Vec<SoundAction> = []
+    if player.pending.is_empty() {
+        return out
+    }
+    let queued = std.mem.take(mut player.pending)
+    if !player.enabled {
+        return out
+    }
+    for item in move queued {
+        match move item {
+            PendingSound.Sent => {
+                if try_consume_sound(mut player, SoundEffect.MessageSent, ctx.now_ns) {
+                    out.push(SoundAction.PlaySound(SoundEffect.MessageSent))
+                }
+            }
+            PendingSound.Reaction => {
+                if try_consume_sound(mut player, SoundEffect.Reaction, ctx.now_ns) {
+                    out.push(SoundAction.PlaySound(SoundEffect.Reaction))
+                }
+            }
+            PendingSound.Incoming { is_outgoing, is_muted, msg_date, title, subtitle, body } => {
+                let check = IncomingSoundCheck {
+                    is_outgoing,
+                    is_ready: ctx.is_ready,
+                    is_muted,
+                    window_focused: ctx.window_focused,
+                    msg_date,
+                    now_unix: ctx.now_unix,
+                    now_ns: ctx.now_ns,
+                }
+                if should_play_incoming(player, check) {
+                    player.last_incoming_ns = ctx.now_ns
+                    out.push(SoundAction.SystemNotification {
+                        sound: SoundEffect.MessageReceived
+                        notification: build_notification_payload(title, subtitle, body)
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn flush_sound_playback(
+    mut player: SoundPlayer,
+    mut playback: SoundPlayback,
+    ctx: SoundFrameContext,
+) needs { std.sys.Fs, std.sys.Process } {
+    reap_finished_sounds(mut playback)
+    let actions = drain_ready_actions(mut player, ctx)
+    for i in 0..actions.len() {
+        match actions[i] {
+            SoundAction.PlaySound(effect) => {
+                if resolve_sound_path(effect, playback.base_dir) is .Some(path) {
+                    play_sound_async(mut playback, path)
+                }
+            }
+            SoundAction.SystemNotification { sound, notification } => {
+                send_system_notification_async(mut playback, notification)
+                if resolve_sound_path(sound, playback.base_dir) is .Some(path) {
+                    play_sound_async(mut playback, path)
+                }
+            }
+        }
+    }
+}
+
+pub fn send_system_notification_async(
+    mut playback: SoundPlayback,
+    note: NotificationPayload,
+) needs { std.sys.Process } {
+    if playback.children.len() >= SOUND_MAX_ACTIVE_CHILDREN {
+        reap_finished_sounds(mut playback)
+        if playback.children.len() >= SOUND_MAX_ACTIVE_CHILDREN {
+            return
+        }
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: false
+        reset_sigpipe: true
+        detached: false
+    }
+    match std.os.target() {
+        .MacOs => {
+            // Pass notification text via direct argv (`on run argv` + `--`) to prevent script/shell injection.
+            let cmd = std.sys.command("/usr/bin/osascript")
+            std.sys.arg(mut cmd, "-e")
+            std.sys.arg(mut cmd, "on run argv")
+            if !note.subtitle.is_empty() {
+                std.sys.arg(mut cmd, "-e")
+                std.sys.arg(mut cmd, "display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)")
+                std.sys.arg(mut cmd, "-e")
+                std.sys.arg(mut cmd, "end run")
+                std.sys.arg(mut cmd, "--")
+                std.sys.arg(mut cmd, note.body)
+                std.sys.arg(mut cmd, note.title)
+                std.sys.arg(mut cmd, note.subtitle)
+            } else {
+                std.sys.arg(mut cmd, "-e")
+                std.sys.arg(mut cmd, "display notification (item 1 of argv) with title (item 2 of argv)")
+                std.sys.arg(mut cmd, "-e")
+                std.sys.arg(mut cmd, "end run")
+                std.sys.arg(mut cmd, "--")
+                std.sys.arg(mut cmd, note.body)
+                std.sys.arg(mut cmd, note.title)
+            }
+            spawn_into(mut playback, cmd, opts)
+        }
+        .Windows => {}
+        _ => {
+            let cmd = std.sys.command("notify-send")
+            std.sys.arg(mut cmd, "--app-name=Blood Telegram")
+            std.sys.arg(mut cmd, "--")
+            let summary = if !note.subtitle.is_empty() {
+                "${note.title}: ${note.subtitle}"
+            } else {
+                note.title.clone()
+            }
+            std.sys.arg(mut cmd, summary)
+            std.sys.arg(mut cmd, note.body)
+            spawn_into(mut playback, cmd, opts)
+        }
+    }
+}
+
+pub fn reap_finished_sounds(mut playback: SoundPlayback) needs { std.sys.Process } {
+    let i: u64 = playback.children.len()
+    while i > 0 {
+        i -= 1
+        let status: Option<std.sys.Exit> = try {
+            playback.children[i].try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown)
+        }
+        if status is .Some(_) {
+            let maybe_child: Option<std.sys.IoChild> = try {
+                .Some(playback.children.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => Option.None
+            }
+            match move maybe_child {
+                .Some(child) => {
+                    let _ = try {
+                        child.close_exit()?
+                    } catch {
+                        std.sys.IoError { .. } => std.sys.Exit.Unknown
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+pub fn stop_all_sounds(move playback: SoundPlayback) needs { std.sys.Process } {
+    playback.children.drain_with(|move child| {
+        child.abort()
+    })
+}
+
+pub fn play_sound_async(mut playback: SoundPlayback, path: str) needs { std.sys.Process } {
+    if path.is_empty() {
+        return
+    }
+    if playback.children.len() >= SOUND_MAX_ACTIVE_CHILDREN {
+        reap_finished_sounds(mut playback)
+        if playback.children.len() >= SOUND_MAX_ACTIVE_CHILDREN {
+            return
+        }
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: false
+        reset_sigpipe: true
+        detached: false
+    }
+    match std.os.target() {
+        .MacOs => {
+            let cmd = std.sys.command("/usr/bin/afplay")
+            std.sys.arg(mut cmd, path)
+            spawn_into(mut playback, cmd, opts)
+        }
+        .Windows => {
+            if !is_safe_win_sound_path(path) {
+                return
+            }
+            let cmd = std.sys.command("powershell.exe")
+            std.sys.arg(mut cmd, "-NoProfile")
+            std.sys.arg(mut cmd, "-NonInteractive")
+            std.sys.arg(mut cmd, "-Command")
+            std.sys.arg(mut cmd, "(New-Object System.Media.SoundPlayer '${path}').PlaySync()")
+            spawn_into(mut playback, cmd, opts)
+        }
+        _ => {
+            if try_spawn_linux_player(mut playback, "pw-play", path, opts) {
+                return
+            }
+            if try_spawn_linux_player(mut playback, "paplay", path, opts) {
+                return
+            }
+            let _ = try_spawn_linux_player(mut playback, "aplay", path, opts)
+        }
+    }
+}
+
+priv fn try_spawn_linux_player(
+    mut playback: SoundPlayback,
+    player_bin: str,
+    path: str,
+    opts: std.sys.SpawnOptions,
+) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(player_bin)
+    std.sys.arg(mut cmd, path)
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    match move spawned {
+        .Some(child) => {
+            playback.children.push(move child)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn spawn_into(
+    mut playback: SoundPlayback,
+    cmd: std.sys.Command,
+    opts: std.sys.SpawnOptions,
+) needs { std.sys.Process } {
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    match move spawned {
+        .Some(child) => playback.children.push(move child)
+        .None => {}
+    }
+}
+
+priv fn is_safe_win_sound_path(path: str) -> bool {
+    let bs = std.bytes.of_str(path)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        // Reject control chars, single/double quotes, and PowerShell expansion/statement delimiters.
+        if b < 32u8 || b == 39u8 || b == 34u8 || b == 36u8 || b == 59u8 || b == 96u8 || b == 124u8 || b == 38u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let bs = std.bytes.of_str(path)
+    let last_sep: u64 = 0
+    let found = false
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 || bs[i] == 92u8 {
+            last_sep = i
+            found = true
+        }
+    }
+    if found && last_sep > 0 {
+        path[0..last_sep].clone()
+    } else if found {
+        "/"
+    } else {
+        ""
+    }
+}

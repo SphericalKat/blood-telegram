@@ -29,12 +29,107 @@ pub struct ChatRowMeta {
     is_pinned: bool = false
     is_muted: bool = false
     typing_label: str = ""
+    anim_tick: u64 = 0u64
+    reduced_motion: bool = false
+}
+
+/// Three small circular typing dots pulsing in a six-beat wave (`660ms` cycle at `110ms` per beat)
+/// with high-contrast opacity and a subtle `3.5..4.5pt` size pulse centered in fixed `5pt` slots.
+pub fn typing_dots<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    color: ui.Color,
+    anim_tick: u64,
+    reduced_motion: bool,
+) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
+        for i in 0..3 {
+            let dot_op = typing_dot_opacity(anim_tick, i, reduced_motion)
+            let dot_size = typing_dot_size(anim_tick, i, reduced_motion)
+            let dot_st = v.style(ui.Style {
+                bg: .Some(color)
+                corners: ui.CornerShape.Circle
+                opacity: dot_op
+                animate: !reduced_motion
+                transition: if reduced_motion {
+                    ui.Transition.Snap
+                } else {
+                    ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+                }
+            })
+            v.row("dot_slot_${i}", ui.Box {
+                w: .Fixed { pt: 5.0 }
+                h: .Fixed { pt: 5.0 }
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                v.rect("dot_${i}", ui.Box {
+                    style: dot_st
+                    w: .Fixed { pt: dot_size }
+                    h: .Fixed { pt: dot_size }
+                })
+            }
+        }
+    }
+}
+
+priv fn typing_dot_phase(anim_tick: u64, dot_ix: u64) -> u64 {
+    (anim_tick + dot_ix * 2u64) % 6u64
+}
+
+priv fn typing_dot_opacity(anim_tick: u64, dot_ix: u64, reduced_motion: bool) -> f32 {
+    if reduced_motion {
+        return match dot_ix {
+            0u64 => 0.90
+            1u64 => 0.65
+            _ => 0.45
+        }
+    }
+    match typing_dot_phase(anim_tick, dot_ix) {
+        0u64 => 1.00
+        1u64 => 0.82
+        2u64 => 0.62
+        3u64 => 0.45
+        4u64 => 0.28
+        _ => 0.45
+    }
+}
+
+priv fn typing_dot_size(anim_tick: u64, dot_ix: u64, reduced_motion: bool) -> f32 {
+    if reduced_motion {
+        return 3.5
+    }
+    match typing_dot_phase(anim_tick, dot_ix) {
+        0u64 => 4.5
+        1u64 => 4.1
+        2u64 => 3.8
+        3u64 => 3.5
+        4u64 => 3.5
+        _ => 3.7
+    }
+}
+
+/// Removes any legacy leading `"•••"` prefix from a typing indicator label.
+pub fn strip_typing_dots_prefix(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("••• ") {
+        trimmed["••• ".len()..trimmed.len()].trim()
+    } else if trimmed.starts_with("•••") {
+        trimmed["•••".len()..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
 }
 
 /// Display metadata for a message bubble (grouping, read receipts, reply quote, media).
 pub struct BubbleMeta {
     grouped_with_prev: bool = false
     is_read: bool = false
+    show_receipt: bool = true
+    receipt: ReceiptKind = ReceiptKind.None
+    sender_badge: str = ""
+    is_edited: bool = false
+    reply_to_msg_id: i64 = 0
     reply_sender: str = ""
     reply_snippet: str = ""
     has_media: bool = false
@@ -43,6 +138,51 @@ pub struct BubbleMeta {
     media_h: i64 = 0
     media_kind: str = ""
     media_file_name: str = ""
+    media_status: str = ""
+    media_card: Option<MediaCardSpec> = .None
+    links: Vec<MessageLink> = []
+    entities: Vec<MessageEntity> = []
+    link_preview: Option<LinkPreviewData> = .None
+    link_preview_thumb_raw_id: u32 = 0u32
+}
+
+/// Subtle tinted capsule badge for group/channel sender labels (e.g. `owner`, `admin`, custom title, `bot`).
+pub fn sender_badge_pill<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    t: DesignTokens,
+) {
+    let trimmed = label.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let is_bot = trimmed == "bot"
+    let tint = if is_bot {
+        if t.dark { ui.Color.from_rgb(0x52a8ffu32, 1.0) } else { t.colors.accent }
+    } else {
+        if t.dark { ui.Color.from_rgb(0x52c46au32, 1.0) } else { t.colors.success }
+    }
+    let bg_alpha: f32 = if t.dark { 0.16 } else { 0.12 }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(tint.with_alpha(bg_alpha))
+        corners: ui.CornerShape.Rounded
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 1.5)
+    })
+    v.row(key, ui.Box {
+        style: pill_st
+        w: .Hug
+        h: .Hug
+        align: .Center
+    }) { mut v =>
+        let lbl_st = v.style(ui.Style {
+            color: .Some(tint)
+            font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+            text_trim: .Cap
+        })
+        v.text("badge_txt", trimmed, lbl_st)
+    }
 }
 
 /// Platform-native messenger row for the chat list rail.
@@ -78,7 +218,7 @@ pub fn chat_row<Msg>(
             bottom: SPACE_SM
         }
         animate: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
 
     let key = "chat_${chat.id}"
@@ -169,23 +309,25 @@ pub fn chat_row<Msg>(
 
             v.row("bottom", ui.Box { w: .Fill, h: .Hug, gap: SPACE_SM, align: .Center }) { mut v =>
                 let has_typing = !meta.typing_label.trim().is_empty()
-                let preview = if has_typing {
-                    meta.typing_label.clone()
+                if has_typing {
+                    let typing_c = if selected && t.selected_row_accent_fill { p.selected_text } else { p.accent }
+                    let typing_st = v.style(ui.Style {
+                        color: .Some(typing_c)
+                        font: ui.Font.sized(t.font_body - 0.5, ui.FACE_MEDIUM)
+                        text_trim: .Cap
+                    })
+                    v.row("typing_row", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, gap: 5.0, align: .Center }) { mut v =>
+                        typing_dots(mut v, "typing_dots", typing_c, meta.anim_tick, meta.reduced_motion)
+                        v.text_box("preview", strip_typing_dots_prefix(meta.typing_label), .Fill, .Fixed { pt: 18.0 }, typing_st)
+                    }
                 } else {
-                    collapse_newlines(chat.last_message)
+                    let preview_st = v.style(ui.Style {
+                        color: .Some(preview_color)
+                        font: ui.Font.sized(t.font_body - 0.5, ui.FACE_REGULAR)
+                        text_trim: .Cap
+                    })
+                    v.text_box("preview", collapse_newlines(chat.last_message), .Fill, .Fixed { pt: 18.0 }, preview_st)
                 }
-                let prev_c = if has_typing {
-                    if selected && t.selected_row_accent_fill { p.selected_text } else { p.accent }
-                } else {
-                    preview_color
-                }
-                let prev_face = if has_typing { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
-                let preview_st = v.style(ui.Style {
-                    color: .Some(prev_c)
-                    font: ui.Font.sized(t.font_body - 0.5, prev_face)
-                    text_trim: .Cap
-                })
-                v.text_box("preview", preview, .Fill, .Fixed { pt: 18.0 }, preview_st)
 
                 if chat.unread_count > 0 {
                     let muted_bg = if t.dark {
@@ -211,8 +353,6 @@ pub fn chat_row<Msg>(
                         bg: .Some(badge_bg)
                         corners: ui.CornerShape.Capsule
                         pad: ui.Insets.xy(7.0, 2.0)
-                        animate: true
-                        transition: ui.Transition.Curve(motion.POP.enter)
                     })
                     v.row("unread", ui.Box { style: badge_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
                         let count_font = ui.Font {
@@ -241,6 +381,11 @@ pub fn message_bubble<Msg>(
     meta: BubbleMeta,
     t: DesignTokens,
     move on_click: Msg,
+    move on_jump_reply: Option<Msg>,
+    move on_open_photo: Option<Msg>,
+    move on_open_media: Option<Msg>,
+    on_open_url: |str| -> Msg,
+    on_copy_code: |str| -> Msg,
 ) {
     let p = t.colors
     let grouped_with_prev = meta.grouped_with_prev
@@ -271,13 +416,28 @@ pub fn message_bubble<Msg>(
 
     let row_st = v.style(ui.Style {
         pad: ui.Insets { left: SPACE_LG, top: top_pad, right: SPACE_LG, bottom: 2.0 }
-        animate: true
-        fade_enter: true
-        enter_dy: 8.0
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
     })
 
     let key = "msg_${msg.id}"
+    let is_sticker = meta.has_media && is_sticker_media(meta.media_kind)
+    let raw_ts = format_timestamp(msg.date)
+    let ts = if meta.is_edited {
+        if !raw_ts.is_empty() { "edited $raw_ts" } else { "edited" }
+    } else {
+        raw_ts
+    }
+    let has_badge = !meta.sender_badge.trim().is_empty()
+    let show_sender = !msg.is_outgoing && !grouped_with_prev && (!msg.sender_name.is_empty() || has_badge)
+    let has_newlines = msg.text.contains("\n") || msg.text.contains("\r")
+    let has_links = !meta.links.is_empty() || !meta.entities.is_empty() || meta.link_preview is .Some(_) || text_may_contain_url(msg.text)
+    let use_inline_pill = !msg.text.is_empty()
+        && msg.text.len() <= 28
+        && !has_newlines
+        && meta.reply_snippet.trim().is_empty()
+        && !meta.has_media
+        && !has_links
+        && !show_sender
+
     v.row(key, ui.Box {
         style: row_st
         w: .Fill
@@ -285,6 +445,94 @@ pub fn message_bubble<Msg>(
         justify
         align: .End
     }) { mut v =>
+        if is_sticker {
+            let sticker_align: ui.Align = if msg.is_outgoing { .End } else { .Start }
+            v.col("sticker_col", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: 4.0
+                align: sticker_align
+            }) { mut v =>
+                if show_sender {
+                    let av_seed = if msg.sender_user_id != 0 { msg.sender_user_id } else { msg.id }
+                    let sender_color = avatar_color(av_seed, t.dark)
+                    sticker_sender_pill(mut v, "sticker_sender", msg.sender_name, sender_color, meta.sender_badge, t)
+                }
+
+                if !meta.reply_snippet.is_empty() {
+                    sticker_reply_pill(mut v, "sticker_reply", meta.reply_sender, meta.reply_snippet, p.accent, t, move on_jump_reply)
+                }
+
+                sticker_media_box(
+                    mut v,
+                    "sticker",
+                    StickerBoxSpec {
+                        img_raw_id: meta.media_raw_id
+                        w_px: meta.media_w
+                        h_px: meta.media_h
+                        fallback_text: msg.text.clone()
+                        ts
+                        is_outgoing: meta.show_receipt && msg.is_outgoing
+                        is_read: meta.is_read
+                        receipt: meta.receipt
+                    },
+                    t,
+                    move on_click,
+                )
+            }
+            return
+        }
+
+        if use_inline_pill {
+            let pill_st = v.style(ui.Style {
+                bg: .Some(bubble_bg)
+                border_w
+                border: .Some(border_color)
+                radii: .Some(radii)
+                pad: ui.Insets { left: 12.0, top: 7.0, right: 10.0, bottom: 7.0 }
+            })
+            v.row("bubble_inline", ui.Box {
+                style: pill_st
+                w: .Hug
+                h: .Hug
+                min_h: 34.0
+                max_w: 480.0
+                gap: 8.0
+                align: .Center
+            }) { mut v =>
+                v.on_click(move on_click)
+                let body_st = v.style(ui.Style {
+                    color: .Some(text_color)
+                    font: ui.Font.sized(t.font_body, ui.FACE_REGULAR)
+                    text_trim: .Cap
+                })
+                v.text("body", msg.text, body_st)
+                let receipt_kind = resolve_receipt(meta.show_receipt && msg.is_outgoing, meta.receipt, meta.is_read)
+                if !ts.is_empty() || !(receipt_kind is .None) {
+                    let ts_font = ui.Font {
+                        size_pt: t.font_meta
+                        face: ui.FACE_REGULAR
+                        align: .Right
+                        tabular_digits: true
+                    }
+                    let ts_st = v.style(ui.Style {
+                        color: .Some(meta_color)
+                        font: ts_font
+                        text_trim: .Cap
+                    })
+                    v.row("stamp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                        if !ts.is_empty() {
+                            v.text("time", ts, ts_st)
+                        }
+                        if !(receipt_kind is .None) {
+                            draw_receipt_icon(mut v, "receipt", receipt_kind, meta_color, t.font_meta, t)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         let bubble_st = v.style(ui.Style {
             bg: .Some(bubble_bg)
             border_w
@@ -302,30 +550,59 @@ pub fn message_bubble<Msg>(
         }) { mut v =>
             v.on_click(move on_click)
 
-            if !msg.is_outgoing && !grouped_with_prev && !msg.sender_name.is_empty() {
+            if show_sender {
                 let sender_color = avatar_color(msg.id, t.dark)
                 let sender_st = v.style(ui.Style {
                     color: .Some(sender_color)
                     font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_SEMIBOLD)
                 })
-                v.text("sender", msg.sender_name, sender_st)
+                if has_badge {
+                    v.row("sender_row", ui.Box {
+                        w: .Fill
+                        h: .Hug
+                        gap: SPACE_SM
+                        justify: .SpaceBetween
+                        align: .Center
+                    }) { mut v =>
+                        if !msg.sender_name.is_empty() {
+                            v.text("sender", msg.sender_name, sender_st)
+                        }
+                        sender_badge_pill(mut v, "sender_badge", meta.sender_badge, t)
+                    }
+                } else {
+                    v.text("sender", msg.sender_name, sender_st)
+                }
             }
 
             if !meta.reply_snippet.is_empty() {
-                reply_quote_inline(mut v, "reply_q", meta.reply_sender, meta.reply_snippet, msg.is_outgoing, t)
+                reply_quote_inline(mut v, "reply_q", meta.reply_sender, meta.reply_snippet, msg.is_outgoing, t, move on_jump_reply)
             }
 
             if meta.has_media {
-                inline_photo_box(
-                    mut v,
-                    "media",
-                    meta.media_raw_id,
-                    meta.media_w,
-                    meta.media_h,
-                    meta.media_kind,
-                    meta.media_file_name,
-                    t,
-                )
+                match meta.media_card {
+                    .Some(card) => {
+                        media_content_card(mut v, "media", card, t, move on_open_media)
+                    }
+                    .None => {
+                        let photo_click: Option<Msg> = if is_photo_media_kind(meta.media_kind) {
+                            move on_open_photo
+                        } else {
+                            .None
+                        }
+                        inline_photo_box(
+                            mut v,
+                            "media",
+                            meta.media_raw_id,
+                            meta.media_w,
+                            meta.media_h,
+                            meta.media_kind,
+                            meta.media_file_name,
+                            meta.media_status,
+                            t,
+                            move photo_click,
+                        )
+                    }
+                }
             }
 
             if !msg.text.is_empty() {
@@ -334,15 +611,40 @@ pub fn message_bubble<Msg>(
                     face: ui.FACE_REGULAR
                     line_height: t.font_body * 1.38
                 }
-                let body_st = v.style(ui.Style {
-                    color: .Some(text_color)
-                    font: body_font
-                })
-                v.text("body", msg.text, body_st)
+                inline_rich_message_text(
+                    mut v,
+                    "body",
+                    msg.text,
+                    meta.entities,
+                    meta.links,
+                    body_font,
+                    text_color,
+                    msg.is_outgoing,
+                    452.0,
+                    t,
+                    on_open_url,
+                    on_copy_code,
+                )
             }
 
-            let ts = format_timestamp(msg.date)
-            if !ts.is_empty() || msg.is_outgoing {
+            match meta.link_preview {
+                .Some(lp) => {
+                    let lp_url = lp.url.clone()
+                    link_preview_card(
+                        mut v,
+                        "link_preview",
+                        lp,
+                        meta.link_preview_thumb_raw_id,
+                        msg.is_outgoing,
+                        t,
+                        on_open_url(lp_url),
+                    )
+                }
+                .None => {}
+            }
+
+            let receipt_kind = resolve_receipt(meta.show_receipt && msg.is_outgoing, meta.receipt, meta.is_read)
+            if !ts.is_empty() || !(receipt_kind is .None) {
                 let ts_font = ui.Font {
                     size_pt: t.font_meta
                     face: ui.FACE_REGULAR
@@ -352,18 +654,14 @@ pub fn message_bubble<Msg>(
                 let ts_st = v.style(ui.Style {
                     color: .Some(meta_color)
                     font: ts_font
+                    text_trim: .Cap
                 })
                 v.row("time_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, justify: .End, align: .Center }) { mut v =>
                     if !ts.is_empty() {
                         v.text("time", ts, ts_st)
                     }
-                    if msg.is_outgoing {
-                        let receipt = read_receipt_label(meta.is_read)
-                        let receipt_st = v.style(ui.Style {
-                            color: .Some(meta_color)
-                            font: ui.Font.sized(t.font_meta, ui.FACE_SEMIBOLD)
-                        })
-                        v.text("receipt", receipt, receipt_st)
+                    if !(receipt_kind is .None) {
+                        draw_receipt_icon(mut v, "receipt", receipt_kind, meta_color, t.font_meta, t)
                     }
                 }
             }
@@ -394,7 +692,7 @@ pub fn alert_banner<Msg>(
         fade_enter: true
         fade_exit: true
         enter_dy: -6.0
-        transition: ui.Transition.Curve(motion.SNAP.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
 
     v.row("status_banner", ui.Box {
@@ -435,7 +733,7 @@ pub fn primary_button<Msg>(
         radius: t.control_radius
         pad: ui.Insets.xy(SPACE_LG, SPACE_SM)
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.button_box(key, label, w, .Fixed { pt: t.button_h + 4.0 }, st, move msg)
 }
@@ -460,7 +758,7 @@ pub fn ghost_button<Msg>(
         radius: t.control_radius
         pad: ui.Insets.xy(SPACE_SM, 6.0)
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.button_box(key, label, .Hug, .Fixed { pt: 30.0 }, st, move msg)
 }
@@ -493,7 +791,7 @@ pub fn icon_toggle_button<Msg>(
         radius: t.control_radius
         pad: ui.Insets.xy(SPACE_SM, 6.0)
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.button_box(key, label, .Hug, .Fixed { pt: 30.0 }, st, move msg)
 }
@@ -516,7 +814,7 @@ pub fn sf_symbol_button<Msg>(
         corners: t.corner_shape
         radius: t.control_radius
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.row(key, ui.Box {
         style: st
@@ -553,7 +851,7 @@ pub fn sf_send_button<Msg>(
         pressed_bg: .Some(p.accent_pressed)
         corners: ui.CornerShape.Circle
         focus_for: id
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     v.row(key, ui.Box {
         style: st
@@ -575,32 +873,45 @@ pub fn sf_send_button<Msg>(
     }
 }
 
-/// Centered subtle translucent date separator capsule between messages from different days.
+/// Centered translucent date separator capsule between messages from different local calendar days.
+/// Intentionally has no enter/exit animation so scroll offsets stay deterministic.
 pub fn date_separator_pill<Msg>(
     mut v: ui.View<Msg>,
     key: str,
     unix_secs: i64,
+    now_unix: i64,
+    tz_offset_secs: i64,
     t: DesignTokens,
 ) {
-    let label = format_date_label(unix_secs)
+    let label = format_date_pill_label(unix_secs, now_unix, tz_offset_secs)
     if label.is_empty() {
         return
     }
     let p = t.colors
     let outer_st = v.style(ui.Style {
-        pad: ui.Insets { left: 0.0, top: SPACE_MD, right: 0.0, bottom: SPACE_SM }
-        fade_enter: true
-        transition: ui.Transition.Curve(motion.SWIFT.enter)
+        pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 10.0 }
     })
     let pill_bg = if t.dark {
+        ui.Color.srgb(30u8, 34u8, 42u8, 0.76)
+    } else {
+        ui.Color.srgb(245u8, 247u8, 250u8, 0.84)
+    }
+    let pill_border = if t.dark {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
     } else {
-        ui.Color.srgb(0u8, 0u8, 0u8, 0.07)
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
+    }
+    let pill_ink = if t.dark {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.92)
+    } else {
+        p.text_primary.with_alpha(0.86)
     }
     let pill_st = v.style(ui.Style {
         bg: .Some(pill_bg)
+        border: .Some(pill_border)
+        border_w: 0.5
         corners: ui.CornerShape.Capsule
-        pad: ui.Insets.xy(SPACE_MD, 4.0)
+        pad: ui.Insets.xy(10.0, 4.0)
     })
     v.row(key, ui.Box {
         style: outer_st
@@ -611,8 +922,12 @@ pub fn date_separator_pill<Msg>(
     }) { mut v =>
         v.row("pill", ui.Box { style: pill_st, w: .Hug, h: .Hug }) { mut v =>
             let lbl_st = v.style(ui.Style {
-                color: .Some(p.text_secondary)
-                font: ui.Font.sized(t.font_meta, ui.FACE_SEMIBOLD)
+                color: .Some(pill_ink)
+                font: ui.Font {
+                    size_pt: 12.0
+                    face: ui.FACE_SEMIBOLD
+                    tabular_digits: true
+                }
             })
             v.text("date", label, lbl_st)
         }
@@ -621,37 +936,6 @@ pub fn date_separator_pill<Msg>(
 
 priv fn collapse_newlines(text: str) -> str {
     text.trim().replace("\n", " ").replace("\r", " ")
-}
-
-priv fn format_date_label(unix_secs: i64) -> str {
-    if unix_secs <= 0 {
-        return ""
-    }
-    let z = (unix_secs / 86400) + 719468
-    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
-    let doe = z - era * 146097
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-    let y_base = yoe + era * 400
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-    let mp = (5 * doy + 2) / 153
-    let d = doy - (153 * mp + 2) / 5 + 1
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }
-    let year = if m <= 2 { y_base + 1 } else { y_base }
-    let mon = match m {
-        1 => "Jan"
-        2 => "Feb"
-        3 => "Mar"
-        4 => "Apr"
-        5 => "May"
-        6 => "Jun"
-        7 => "Jul"
-        8 => "Aug"
-        9 => "Sep"
-        10 => "Oct"
-        11 => "Nov"
-        _ => "Dec"
-    }
-    "$mon $d, $year"
 }
 
 priv fn format_timestamp(unix_secs: i64) -> str {

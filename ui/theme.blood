@@ -498,18 +498,18 @@ pub fn design_tokens(platform: PlatformStyle, dark: bool) -> DesignTokens {
             row_radius: 12.0
             control_radius: 8.0
             card_radius: 14.0
-            card_outer_radius: 18.0
-            bubble_outer_radius: 16.0
+            card_outer_radius: 16.0
+            bubble_outer_radius: 17.0
             bubble_inner_radius: 5.0
-            search_radius: 10.0
-            composer_radius: 18.0
-            folder_rail_w: 82.0
+            search_radius: 17.0
+            composer_radius: 19.0
+            folder_rail_w: 78.0
             sidebar_w: 292.0
             header_h: 52.0
-            row_h: 70.0
+            row_h: 67.0
             avatar_row: 48.0
             avatar_msg: 30.0
-            avatar_header: 34.0
+            avatar_header: 36.0
             button_h: 32.0
             font_title: 22.0
             font_headline: 13.0

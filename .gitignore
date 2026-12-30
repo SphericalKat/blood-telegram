@@ -8,4 +8,5 @@
 *.obj
 /blood_telegram
 /blood-telegram
+/dist/
 .env

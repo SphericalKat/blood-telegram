@@ -1,0 +1,212 @@
+namespace blood_telegram
+
+test "lightbox save writes the photo into ~/Downloads and never clobbers an earlier file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/tester")
+
+        let s = new_app_state()
+        register_message_media(mut s.rich, 55, InlineMedia {
+            file_id: 900
+            local_path: "/ridge.jpg"
+            width: 1200
+            height: 800
+            kind: "Photo"
+        })
+        open_lightbox(mut s, 7, 55)
+        assert is_lightbox_open(s)
+
+        let payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+        std.sys.Fs.write("/ridge.jpg", payload) catch {
+            std.sys.IoError { .. } => assert false
+        }
+
+        assert handle_save_lightbox_photo(mut s, 1_000_000_000u64)
+        assert s.lightbox_save_status == "Saved to Downloads"
+        assert s.lightbox_save_status_until_ns == 1_000_000_000u64 + LIGHTBOX_SAVE_STATUS_DURATION_NS
+
+        let written: Vec<u8> = try {
+            std.sys.Fs.read("/home/tester/Downloads/telegram_photo_55.jpg")?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        assert written.len() == 4u64
+        assert written[0] == 1u8
+        assert written[3] == 4u8
+
+        assert handle_save_lightbox_photo(mut s, 2_000_000_000u64)
+        let second: Vec<u8> = try {
+            std.sys.Fs.read("/home/tester/Downloads/telegram_photo_55_1.jpg")?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        assert second.len() == 4u64
+    }
+}
+
+/// Drives the real controller (`on_app`) from a headless scene so focus commands are exercised
+/// end to end instead of being asserted against a mock.
+priv struct FocusProbe {
+    st: AppState
+    sounds: SoundPlayer
+}
+
+priv fn focus_probe_draw(p: FocusProbe, mut v: ui.View<AppMsg>) {
+    draw_app(p.st, mut v)
+}
+
+/// Routes one input through the real `on_app` controller.
+priv fn focus_input(mut scene: ui.Scene<AppMsg>, mut probe: FocusProbe, ev: ui.Input) needs { TdJson } {
+    scene.input_with(mut probe, ev, focus_probe_draw, { mut p, move m, move c =>
+        let sink = move c
+        on_app(mut p.st, move m, mut sink, mut p.sounds)
+        move sink
+    })
+}
+
+/// Dispatches one message through the real `on_app` controller.
+priv fn focus_dispatch(mut scene: ui.Scene<AppMsg>, mut probe: FocusProbe, move msg: AppMsg) needs { TdJson } {
+    ui.dispatch_with(mut scene, mut probe, move msg, focus_probe_draw, { mut p, move m, move c =>
+        let sink = move c
+        on_app(mut p.st, move m, mut sink, mut p.sounds)
+        move sink
+    })
+}
+
+test "reply, edit, search, and in-chat search focus their fields and accept typing" {
+    provide { TdJson } {
+        let s = sample_messenger_state(true)
+        let probe = FocusProbe { st: move s, sounds: new_sound_player() }
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+
+        // Every focus helper names a control the real draw registered.
+        let composer_id = composer_field_id(.MacOs)
+        let search_id = search_field_id(.MacOs)
+        assert scene.control(composer_id) is .Some(_)
+        assert scene.control(search_id) is .Some(_)
+
+        // Right-click a message, then click the "Reply" row with real pointer events.
+        focus_dispatch(mut scene, mut probe, AppMsg.OpenMessageMenu {
+            chat_id: 101
+            message_id: 3
+            anchor_x: 620.0
+            anchor_y: 300.0
+        })
+        scene.invalidate()
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+        assert !(probe.st.rich.context_menu is ContextMenuState.None)
+        // Let the menu card's compositor entrance settle before pointer hit-testing.
+        let settle_ns = 500_000_000u64
+        focus_input(mut scene, mut probe, ui.Input.Tick { now_ns: settle_ns })
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+        let items = message_menu_items(probe.st, 101, 3)
+        let reply_ix = 0u64
+        for i in 0..items.len() {
+            if items[i].label == "Reply" {
+                reply_ix = i
+            }
+        }
+        let reply_id = ui.key("root").child("ctx_scrim").child("ctx_anchor").child("ctx_menu").child("mi_${reply_ix}")
+        let reply_rect = match scene.rect_of(reply_id) {
+            .Some(r) => r
+            .None => ui.Rect.zero()
+        }
+        assert reply_rect.w > 0.0
+        let rx = reply_rect.x + reply_rect.w * 0.5
+        let ry = reply_rect.y + reply_rect.h * 0.5
+        focus_input(mut scene, mut probe, ui.Input.Move { x: rx, y: ry })
+        scene.invalidate()
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+        focus_input(mut scene, mut probe, ui.Input.Down { x: rx, y: ry })
+        focus_input(mut scene, mut probe, ui.Input.Up { x: rx, y: ry })
+        // The menu scrim occludes the composer until it closes, so focus lands on the next frame.
+        scene.invalidate()
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+
+        // Clicking Reply opened reply mode, focused the draft, and typing reaches it immediately.
+        assert probe.st.rich.context_menu is ContextMenuState.None
+        assert probe.st.rich.composer_mode is ComposerMode.Replying { .. }
+        assert scene.focused() == composer_id
+        focus_input(mut scene, mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'h' } })
+        focus_input(mut scene, mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'i' } })
+        assert probe.st.composer_text == "hi"
+
+        // Cancel, then Edit from the menu focuses the same draft with the original text loaded.
+        focus_dispatch(mut scene, mut probe, AppMsg.CancelComposerMode)
+        assert probe.st.rich.composer_mode is ComposerMode.Normal
+        focus_dispatch(mut scene, mut probe, AppMsg.StartEdit { message_id: 3, original_text: "Both palettes pass." })
+        assert probe.st.rich.composer_mode is ComposerMode.Editing { .. }
+        assert scene.focused() == composer_id
+        focus_input(mut scene, mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: '!' } })
+        assert probe.st.composer_text == "Both palettes pass.!"
+
+        // Cmd+K focuses the sidebar search field and typing filters chats.
+        focus_dispatch(mut scene, mut probe, AppMsg.FocusSearch)
+        assert scene.focused() == search_id
+        focus_input(mut scene, mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'M' } })
+        focus_input(mut scene, mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'a' } })
+        assert probe.st.search_query == "Ma"
+
+        // Cmd+F opens the in-chat search strip. The strip fades in, so its field only becomes a
+        // live control a few frames later; the queued focus lands then.
+        focus_dispatch(mut scene, mut probe, AppMsg.ToggleChatSearch)
+        assert probe.st.rich.chat_search_open
+        let chat_search_id = chat_search_field_id(.MacOs)
+        let tt = 1_000_000_000u64
+        let frames = 0u64
+        while !(scene.control(chat_search_id) is .Some(_)) && frames < 60u64 {
+            tt += 16_666_667u64
+            focus_input(mut scene, mut probe, ui.Input.Tick { now_ns: tt })
+            scene.invalidate()
+            let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+            frames += 1u64
+        }
+        assert scene.control(chat_search_id) is .Some(_)
+        assert scene.focused() == chat_search_id
+        focus_input(mut scene, mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'r' } })
+        assert probe.st.rich.chat_search_query == "r"
+    }
+}
+
+test "non-macOS focus helpers name live fields and typing reaches them" {
+    provide { TdJson } {
+        let s = sample_messenger_state(true)
+        s.platform = .Windows
+        let probe = FocusProbe { st: move s, sounds: new_sound_player() }
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+
+        let composer_id = composer_field_id(.Windows)
+        let search_id = search_field_id(.Windows)
+        assert scene.control(composer_id) is .Some(_)
+        assert scene.control(search_id) is .Some(_)
+
+        focus_dispatch(mut scene, mut probe, AppMsg.StartReply { message_id: 3, sender: "You", snippet: "hi" })
+        assert scene.focused() == composer_id
+        focus_input(mut scene, mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'o' } })
+        assert probe.st.composer_text == "o"
+
+        focus_dispatch(mut scene, mut probe, AppMsg.FocusSearch)
+        assert scene.focused() == search_id
+        focus_input(mut scene, mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'b' } })
+        assert probe.st.search_query == "b"
+
+        focus_dispatch(mut scene, mut probe, AppMsg.ToggleChatSearch)
+        let chat_search_id = chat_search_field_id(.Windows)
+        let tt = 1_000_000_000u64
+        let frames = 0u64
+        while !(scene.control(chat_search_id) is .Some(_)) && frames < 60u64 {
+            tt += 16_666_667u64
+            focus_input(mut scene, mut probe, ui.Input.Tick { now_ns: tt })
+            scene.invalidate()
+            let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+            frames += 1u64
+        }
+        assert scene.control(chat_search_id) is .Some(_)
+        assert scene.focused() == chat_search_id
+        focus_input(mut scene, mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'c' } })
+        assert probe.st.rich.chat_search_query == "c"
+    }
+}
