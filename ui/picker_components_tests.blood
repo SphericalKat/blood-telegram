@@ -42,6 +42,15 @@ test "picker popover renders all three tabs headlessly on macOS and Linux" {
             draw_picker_popover(mut v, st, thumbs, t_mac) { move act => act }
         }
         assert !(k_mac is .Idle)
+        let card_id = ui.key("picker_overlay_root").child("picker_anchor").child("picker_shadow")
+        let card = match scene_mac.rect_of(card_id) {
+            .Some(r) => r
+            .None => ui.Rect.zero()
+        }
+        assert card.w == 350.0
+        assert card.h == 330.0
+        assert card.x == 511.0
+        assert card.y == 183.0
 
         let scene_lin = ui.Scene.open<PickerAction>(512, 918.0, 584.0)
         let t_lin = design_tokens(.Linux, false)

@@ -3,7 +3,7 @@ namespace blood_telegram
 /// Raw 24-bit sRGB color tokens for dark and light themes on each platform.
 /// Kept as `u32` constants so contrast tests can verify every pair directly.
 pub struct PaletteHex {
-    window_bg: u32 = 0x0d141bu32
+    window_bg: u32 = 0x10181eu32
     folder_rail_bg: u32 = 0x19212au32
     canvas: u32
     sidebar: u32
@@ -127,6 +127,33 @@ pub struct DesignTokens {
     selected_row_accent_fill: bool
     selected_row_left_bar: bool
     shortcut_label: str
+    muted_badge: MutedBadgeColors = MutedBadgeColors { bg: ui.Color.clear(), fg: ui.Color.clear() }
+    quote_default: ReplyQuoteColors = ReplyQuoteColors {
+        bar: ui.Color.clear()
+        title: ui.Color.clear()
+        text: ui.Color.clear()
+        bg: ui.Color.clear()
+        hover_bg: ui.Color.clear()
+        pressed_bg: ui.Color.clear()
+    }
+}
+
+/// Colors for an in-bubble quoted reply: accent bar, sender title, snippet text,
+/// resting fill, hover fill, and pressed fill.
+pub struct ReplyQuoteColors {
+    pub bar: ui.Color
+    pub title: ui.Color
+    pub text: ui.Color
+    pub bg: ui.Color
+    pub hover_bg: ui.Color
+    pub pressed_bg: ui.Color
+}
+
+/// Colors for a muted unread-count badge.
+@derive(Copy)
+pub struct MutedBadgeColors {
+    pub bg: ui.Color
+    pub fg: ui.Color
 }
 
 /// Shared 4px-grid spacing constants.
@@ -140,27 +167,27 @@ pub const BUBBLE_MAX_WIDTH: f32 = 520.0
 
 // --- macOS (Apple HIG + Telegram macOS Tahoe) ---
 pub const MACOS_DARK_HEX: PaletteHex = PaletteHex {
-    window_bg: 0x0d141bu32
+    window_bg: 0x10181eu32
     folder_rail_bg: 0x19212au32
-    canvas: 0x0d141bu32
-    sidebar: 0x131b24u32
+    canvas: 0x10181eu32
+    sidebar: 0x19222du32
     surface: 0x1d2631u32
     surface_elevated: 0x232e3bu32
     glass_pill_bg: 0x1d2631u32
     surface_hover: 0x1b2633u32
     surface_pressed: 0x243242u32
-    surface_selected: 0x3b679eu32
+    surface_selected: 0x3b6aa6u32
     selected_text: 0xffffffu32
-    selected_meta: 0xeaf2ffu32
+    selected_meta: 0xd9f0ffu32
 
     border: 0x273341u32
     border_strong: 0x334254u32
     border_focus: 0x3898ffu32
 
-    text_primary: 0xf5f7fau32
-    text_secondary: 0x8e9aa6u32
-    // Nudged slightly lighter than #6E7B88 so muted text stays >= 4.5:1 on rail/sidebar.
-    text_muted: 0x7c8997u32
+    text_primary: 0xfeffffu32
+    text_secondary: 0xb7c3d1u32
+    // Keeps muted text >= 4.5:1 on the dark slate rail (#19212A) and sidebar (#19222D).
+    text_muted: 0xb3c0cdu32
     text_on_accent: 0x0d141bu32
 
     accent: 0x3898ffu32
@@ -173,12 +200,13 @@ pub const MACOS_DARK_HEX: PaletteHex = PaletteHex {
     success: 0x4cd964u32
     warning: 0xffb340u32
 
-    bubble_out_bg: 0x3f72afu32
+    bubble_out_bg: 0x3e6aa9u32
     bubble_out_text: 0xffffffu32
-    bubble_out_meta: 0xf2f7ffu32
-    bubble_in_bg: 0x1c2632u32
-    bubble_in_text: 0xf5f7fau32
-    bubble_in_meta: 0x8e9aa6u32
+    // Cool ice-blue meta ink that stays >= 4.5:1 on the #3E6AA9 outgoing fill.
+    bubble_out_meta: 0xdceeffu32
+    bubble_in_bg: 0x1f2c3cu32
+    bubble_in_text: 0xfbffffu32
+    bubble_in_meta: 0xb7c7d6u32
     bubble_in_border: 0x253241u32
 
     unread_bg: 0x3898ffu32
@@ -188,51 +216,51 @@ pub const MACOS_DARK_HEX: PaletteHex = PaletteHex {
 }
 
 pub const MACOS_LIGHT_HEX: PaletteHex = PaletteHex {
-    window_bg: 0xf2f4f7u32
-    folder_rail_bg: 0xeaecefu32
-    canvas: 0xebf0f5u32
+    window_bg: 0xeef1f5u32
+    folder_rail_bg: 0xe6ebf2u32
+    canvas: 0xe7ecf2u32
     sidebar: 0xffffffu32
-    surface: 0xf6f8fau32
+    surface: 0xf5f7fau32
     surface_elevated: 0xffffffu32
     glass_pill_bg: 0xffffffu32
-    surface_hover: 0xf0f3f7u32
-    surface_pressed: 0xe4e9efu32
-    // Deepened slightly from #3390EC/#2B7CD3 so white text meets WCAG AA (>= 4.5:1).
-    surface_selected: 0x246fc4u32
+    surface_hover: 0xeef2f7u32
+    surface_pressed: 0xe2e8f0u32
+    // Crisp saturated Telegram Day blue: white text >= 5.7:1, selected_meta >= 5.2:1.
+    surface_selected: 0x1e67bau32
     selected_text: 0xffffffu32
-    selected_meta: 0xf2f7ffu32
+    selected_meta: 0xedf5ffu32
 
-    border: 0xdce1e8u32
-    border_strong: 0xc5cdd7u32
-    border_focus: 0x3390ecu32
+    border: 0xdce2eau32
+    border_strong: 0xc2cbd6u32
+    border_focus: 0x1e67bau32
 
     text_primary: 0x1a1d21u32
     text_secondary: 0x535f6cu32
-    text_muted: 0x5c6875u32
+    text_muted: 0x5b6775u32
     text_on_accent: 0xffffffu32
 
-    accent: 0x246fc4u32
-    accent_hover: 0x1e5ea8u32
-    accent_pressed: 0x184f8fu32
-    accent_subtle: 0xe3f0ffu32
+    accent: 0x1e67bau32
+    accent_hover: 0x18579fu32
+    accent_pressed: 0x134783u32
+    accent_subtle: 0xe8f2ffu32
 
-    danger: 0xd70015u32
+    danger: 0xc91d22u32
     danger_subtle: 0xfdececu32
-    success: 0x1e7e34u32
+    success: 0x19732eu32
     warning: 0x9a5800u32
 
-    bubble_out_bg: 0x246fc4u32
+    bubble_out_bg: 0x1e67bau32
     bubble_out_text: 0xffffffu32
-    bubble_out_meta: 0xf2f7ffu32
+    bubble_out_meta: 0xe8f3ffu32
     bubble_in_bg: 0xffffffu32
     bubble_in_text: 0x1a1d21u32
-    bubble_in_meta: 0x5c6875u32
-    bubble_in_border: 0xdce1e8u32
+    bubble_in_meta: 0x5b6775u32
+    bubble_in_border: 0xd6dfe8u32
 
-    unread_bg: 0x246fc4u32
+    unread_bg: 0x1e67bau32
     unread_text: 0xffffffu32
     unread_selected_bg: 0xffffffu32
-    unread_selected_text: 0x246fc4u32
+    unread_selected_text: 0x1e67bau32
 }
 
 // --- Windows 11 (Fluent 2 / WinUI 3 + Unigram) ---
@@ -286,7 +314,7 @@ pub const WINDOWS_DARK_HEX: PaletteHex = PaletteHex {
 pub const WINDOWS_LIGHT_HEX: PaletteHex = PaletteHex {
     window_bg: 0xefefefu32
     folder_rail_bg: 0xefefefu32
-    canvas: 0xf3f3f3u32
+    canvas: 0xf0f2f5u32
     sidebar: 0xefefefu32
     surface: 0xffffffu32
     surface_elevated: 0xffffffu32
@@ -322,7 +350,7 @@ pub const WINDOWS_LIGHT_HEX: PaletteHex = PaletteHex {
     bubble_in_bg: 0xffffffu32
     bubble_in_text: 0x1b1b1bu32
     bubble_in_meta: 0x616161u32
-    bubble_in_border: 0xdfdfdfu32
+    bubble_in_border: 0xdadfe6u32
 
     unread_bg: 0x005fb8u32
     unread_text: 0xffffffu32
@@ -381,9 +409,9 @@ pub const LINUX_DARK_HEX: PaletteHex = PaletteHex {
 pub const LINUX_LIGHT_HEX: PaletteHex = PaletteHex {
     window_bg: 0xffffffu32
     folder_rail_bg: 0xebebedu32
-    canvas: 0xffffffu32
+    canvas: 0xf2f4f8u32
     sidebar: 0xebebedu32
-    surface: 0xebebedu32
+    surface: 0xf5f5f7u32
     surface_elevated: 0xffffffu32
     glass_pill_bg: 0xffffffu32
     surface_hover: 0xe0e0e4u32
@@ -401,27 +429,27 @@ pub const LINUX_LIGHT_HEX: PaletteHex = PaletteHex {
     text_muted: 0x595960u32
     text_on_accent: 0xffffffu32
 
-    accent: 0x1c71d8u32
-    accent_hover: 0x1861bcu32
-    accent_pressed: 0x13519eu32
-    accent_subtle: 0xd6e7fcu32
+    accent: 0x165bb3u32
+    accent_hover: 0x124c96u32
+    accent_pressed: 0x0e3d7au32
+    accent_subtle: 0xe4f0ffu32
 
     danger: 0xc01c28u32
     danger_subtle: 0xf9e3e5u32
-    success: 0x26a269u32
+    success: 0x197343u32
     warning: 0x9c6500u32
 
-    bubble_out_bg: 0xd6e7fcu32
+    bubble_out_bg: 0xdceafcu32
     bubble_out_text: 0x1a1a1eu32
     bubble_out_meta: 0x3b526du32
-    bubble_in_bg: 0xf2f2f4u32
+    bubble_in_bg: 0xffffffu32
     bubble_in_text: 0x1a1a1eu32
     bubble_in_meta: 0x595960u32
-    bubble_in_border: 0xdddddfu32
+    bubble_in_border: 0xd6dae0u32
 
-    unread_bg: 0x1c71d8u32
+    unread_bg: 0x165bb3u32
     unread_text: 0xffffffu32
-    unread_selected_bg: 0x1c71d8u32
+    unread_selected_bg: 0x165bb3u32
     unread_selected_text: 0xffffffu32
 }
 
@@ -489,25 +517,25 @@ priv fn palette_from_hex(h: PaletteHex, dark: bool) -> Palette {
 
 pub fn design_tokens(platform: PlatformStyle, dark: bool) -> DesignTokens {
     let colors = palette_from_hex(palette_hex_for(platform, dark), dark)
-    match platform {
+    let base = match platform {
         .MacOs => DesignTokens {
             platform: .MacOs
             dark
             colors
             corner_shape: ui.CornerShape.Squircle
-            row_radius: 12.0
+            row_radius: 14.0
             control_radius: 8.0
             card_radius: 14.0
             card_outer_radius: 16.0
-            bubble_outer_radius: 17.0
-            bubble_inner_radius: 5.0
-            search_radius: 17.0
+            bubble_outer_radius: 15.0
+            bubble_inner_radius: 7.0
+            search_radius: 15.0
             composer_radius: 19.0
-            folder_rail_w: 78.0
+            folder_rail_w: 82.0
             sidebar_w: 292.0
-            header_h: 52.0
-            row_h: 67.0
-            avatar_row: 48.0
+            header_h: 50.0
+            row_h: 70.0
+            avatar_row: 50.0
             avatar_msg: 30.0
             avatar_header: 36.0
             button_h: 32.0
@@ -581,6 +609,11 @@ pub fn design_tokens(platform: PlatformStyle, dark: bool) -> DesignTokens {
             shortcut_label: "Ctrl+K"
         }
     }
+    DesignTokens {
+        muted_badge: muted_badge_colors(base, false)
+        quote_default: reply_quote_colors(base, false, 0)
+        ..base
+    }
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -633,29 +666,37 @@ pub fn avatar_color(seed: i64, dark: bool) -> ui.Color {
     rgb(avatar_color_hex(seed, dark))
 }
 
-/// Deterministic per-sender quote palette (rose, emerald, sky, amber, violet, teal)
-/// tuned for readable accent names on dark and light incoming bubbles.
+/// Deterministic per-sender quote palette tuned for readable accent names on dark and light incoming bubbles.
+/// Official Telegram dark-mode peer hues sampled from the macOS reference captures.
+/// Reply quote fills are derived from these at 14% over the incoming bubble fill.
 priv const QUOTE_ACCENTS_DARK: [u32; 6] = [
-    0xff86b0u32,
-    0x4cd964u32,
-    0x5ac8fau32,
-    0xffb340u32,
-    0xd49cffu32,
-    0x40d9c8u32,
+    0x4187c3u32,
+    0xb3588bu32,
+    0xc6508cu32,
+    0x3eaa1fu32,
+    0x8c62ccu32,
+    0xbc7a40u32,
 ]
 
-priv const QUOTE_ACCENTS_LIGHT: [u32; 6] = [
-    0xb51650u32,
-    0x147032u32,
-    0x0b64a0u32,
-    0x8f5000u32,
-    0x722cadu32,
-    0x0c6b62u32,
+/// Official Telegram 7 light-mode peer hues, all >= 4.5:1 on white and on their own 10% quote fill.
+priv const QUOTE_ACCENTS_LIGHT: [u32; 7] = [
+    0xc03d33u32,
+    0xad4f08u32,
+    0x7b3fd1u32,
+    0x1f7a37u32,
+    0x0e748au32,
+    0x1d68b8u32,
+    0xb8326au32,
 ]
 
 pub fn sender_quote_accent_hex(seed: i64, dark: bool) -> u32 {
-    let idx = abs_seed(seed) % 6
-    if dark { QUOTE_ACCENTS_DARK[idx] } else { QUOTE_ACCENTS_LIGHT[idx] }
+    if dark {
+        let idx = abs_seed(seed) % 6
+        QUOTE_ACCENTS_DARK[idx]
+    } else {
+        let idx = abs_seed(seed) % 7
+        QUOTE_ACCENTS_LIGHT[idx]
+    }
 }
 
 pub fn sender_quote_accent(seed: i64, dark: bool) -> ui.Color {
@@ -663,8 +704,88 @@ pub fn sender_quote_accent(seed: i64, dark: bool) -> ui.Color {
 }
 
 pub fn sender_quote_bg(seed: i64, dark: bool) -> ui.Color {
-    let alpha: f32 = if dark { 0.14 } else { 0.11 }
+    // The renderer composites in linear light, so 4% of an official dark peer hue over
+    // #1F2C3C lands on the sampled official fills (#333043 pink, #223B39 green, #223346 blue).
+    let alpha: f32 = if dark { 0.04 } else { 0.10 }
     ui.Color.from_rgb(sender_quote_accent_hex(seed, dark), alpha)
+}
+
+/// Returns true when an outgoing bubble uses light ink on a saturated accent fill
+/// (all dark-mode outgoing bubbles and macOS Light blue outgoing bubbles).
+pub fn bubble_uses_light_ink(t: DesignTokens, is_outgoing: bool) -> bool {
+    t.dark || (is_outgoing && (t.platform is .MacOs))
+}
+
+/// Shared reply-quote color rule for outgoing and incoming bubbles on every platform.
+pub fn reply_quote_colors(t: DesignTokens, is_outgoing: bool, seed: i32) -> ReplyQuoteColors {
+    let p = t.colors
+    if is_outgoing && bubble_uses_light_ink(t, true) {
+        ReplyQuoteColors {
+            bar: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            title: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            text: ui.Color.srgb(255u8, 255u8, 255u8, 0.88)
+            bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
+            hover_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.25)
+            pressed_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.32)
+        }
+    } else if is_outgoing {
+        ReplyQuoteColors {
+            bar: p.accent
+            title: p.accent
+            text: p.bubble_out_text
+            bg: p.accent.with_alpha(0.11)
+            hover_bg: p.accent.with_alpha(0.17)
+            pressed_bg: p.accent.with_alpha(0.23)
+        }
+    } else {
+        let accent = sender_quote_accent(seed.to_i64(), t.dark)
+        ReplyQuoteColors {
+            bar: accent
+            title: accent
+            text: p.bubble_in_text
+            bg: sender_quote_bg(seed.to_i64(), t.dark)
+            hover_bg: accent.with_alpha(if t.dark { 0.08 } else { 0.16 })
+            pressed_bg: accent.with_alpha(if t.dark { 0.12 } else { 0.22 })
+        }
+    }
+}
+
+/// Shared muted unread-badge colors. Light unselected badges use `#6c7682` with white
+/// text (4.61:1). Selected rows use a frosted pill, or the palette's selected unread
+/// pill on accent-filled rows (macOS), so the label stays >= 4.5:1.
+pub fn muted_badge_colors(t: DesignTokens, selected: bool) -> MutedBadgeColors {
+    if selected && t.selected_row_accent_fill {
+        MutedBadgeColors {
+            bg: t.colors.unread_selected_bg
+            fg: t.colors.unread_selected_text
+        }
+    } else if selected {
+        MutedBadgeColors {
+            bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.26)
+            fg: if t.dark {
+                ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            } else {
+                t.colors.accent
+            }
+        }
+    } else if t.dark {
+        if t.platform is .MacOs {
+            MutedBadgeColors {
+                bg: ui.Color.from_rgb(0xb2c3d6u32, 1.0)
+                fg: ui.Color.from_rgb(0x19222du32, 1.0)
+            }
+        } else {
+            MutedBadgeColors {
+                bg: ui.Color.srgb(120u8, 128u8, 138u8, 0.90)
+                fg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            }
+        }
+    } else {
+        MutedBadgeColors {
+            bg: ui.Color.from_rgb(0x6c7682u32, 1.0)
+            fg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        }
+    }
 }
 
 priv fn abs_seed(seed: i64) -> u64 {

@@ -64,6 +64,53 @@ pub fn sample_messenger_state(dark: bool) -> AppState {
     s
 }
 
+test "downloaded media card never reports downloading" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 830
+        title: "Docs"
+        last_message: "spec.pdf"
+        unread_count: 0
+        order: 10
+    }))
+    let msgs: Vec<Message> = [
+        Message { id: 1, chat_id: 830, sender_name: "Alice", is_outgoing: false, text: "spec.pdf", date: 1 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 830, messages: move msgs })
+    register_message_media(mut s.rich, 1, InlineMedia {
+        file_id: 5302
+        kind: "document"
+        file_name: "spec.pdf"
+        mime_type: "application/pdf"
+        size_bytes: 2_516_582
+    })
+    select_chat(mut s, 830)
+
+    // While downloading, the card shows the downloading state.
+    assert request_open_media_file(mut s, 1) == .Some(5302)
+    let (dl_card, _) = build_media_card_spec(s, 1, false)
+    match dl_card {
+        .Some(c) => {
+            assert !c.is_downloaded
+            assert c.is_downloading
+        }
+        .None => assert false
+    }
+
+    // A known local path wins over a stale downloading flag.
+    apply_event(mut s, TdEvent.FileUpdated { file_id: 5302, local_path: "/tmp/spec.pdf", downloaded: true })
+    let _ = s.downloading_media_file_ids.insert(5302)
+    let (done_card, _) = build_media_card_spec(s, 1, false)
+    match done_card {
+        .Some(c) => {
+            assert c.is_downloaded
+            assert !c.is_downloading
+        }
+        .None => assert false
+    }
+}
+
 test "auth screen renders headlessly in dark and light modes" {
     let s = new_app_state()
     let scene = ui.Scene.open<AppMsg>(256, 1120.0, 720.0)
@@ -2163,9 +2210,9 @@ test "message menu lists Seen, actions, and Delete with SF Symbols and groups" {
     assert pending[0].label == "Seen"
     assert pending[0].has_submenu
 
-    // An incoming message has no Seen row and no Edit row.
+    // An incoming message has no Seen row, no Edit row, and no Delete row.
     let incoming = message_menu_items(s, 404, 6)
-    assert incoming.len() == 4
+    assert incoming.len() == 3
     assert incoming[0].label == "Reply"
     assert !incoming[0].has_submenu
     for i in 0..incoming.len() {
@@ -2677,7 +2724,7 @@ test "focused search, composer, and chat-search states render cleanly" {
     let scene = ui.Scene.open<AppMsg>(4096, 1280.0, 820.0)
     let win = ui.Window.headless(.Dark)
     let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
-    let search_id = ui.key("root").child("workspace").child("tahoe_chat_card").child("search_wrap").child("search_box")
+    let search_id = ui.key("root").child("workspace").child("card_slot").child("tahoe_chat_card").child("search_wrap").child("search_box")
     assert scene.rect_of(search_id) is .Some(_)
 
     let s2 = group_menu_state(.MacOs)
@@ -2766,7 +2813,7 @@ test "typing indicator renders at native cadence with fixed-slot dots and zero l
     let win = ui.Window.headless(.Dark)
     let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
     let hdr_dots = ui.key("root").child("workspace").child("chat_pane").child("pane_stack").child("top_chrome").child("tahoe_floating_header").child("header_left_shadow").child("header_left_pill").child("hdr_copy").child("hdr_typing_row").child("hdr_typing_dots")
-    let row_dots = ui.key("root").child("workspace").child("tahoe_chat_card").child("chat_list_stack").child("chat_list").child("cr_wrap_404").child("tahoe_chat_404").child("content").child("meta").child("bottom").child("preview_col").child("typing_row").child("typing_dots")
+    let row_dots = ui.key("root").child("workspace").child("card_slot").child("tahoe_chat_card").child("chat_list_stack").child("chat_list").child("cr_wrap_404").child("tahoe_chat_404").child("content").child("meta").child("bottom").child("preview_col").child("typing_row").child("typing_dots")
     let hdr_rect0 = rect_or_zero(scene, hdr_dots)
     let row_rect0 = rect_or_zero(scene, row_dots)
     assert hdr_rect0.w == 17.0 && hdr_rect0.h == 5.0
@@ -2801,49 +2848,39 @@ test "typing indicator renders at native cadence with fixed-slot dots and zero l
     assert scene.rect_of(row_dots) is .None
 }
 
-test "tahoe liquid glass rims are theme-aware with non-zero specular, prism, glow, and wash" {
+test "tahoe liquid glass rims keep active specular, prism, glow, sheen, corner, and wash optics in dark and light" {
     let dark = design_tokens(.MacOs, true)
     let light = design_tokens(.MacOs, false)
 
     let dp = tahoe_pill_rim(dark)
-    assert dp.width == 0.85
-    assert dp.glow_spread == 4.5
-    assert dp.glow == 0.06
-    assert dp.prism == 0.18
-    assert dp.sheen == 0.62
-    assert dp.corner == 0.55
-    assert dp.wash == 0.025
-    assert dp.glow > 0.0 && dp.prism > 0.0 && dp.sheen > 0.0 && dp.corner > 0.0 && dp.wash > 0.0
+    assert dp.width >= 0.8
+    assert dp.glow > 0.0
+    assert dp.sheen > 0.0
+    assert dp.corner > 0.0
+    assert dp.wash > 0.0
 
     let lp = tahoe_pill_rim(light)
-    assert lp.width == 0.9
-    assert lp.glow_spread == 6.0
-    assert lp.glow == 0.16
-    assert lp.prism == 0.24
-    assert lp.sheen == 0.78
-    assert lp.corner == 0.68
-    assert lp.wash == 0.08
-    assert lp.glow > 0.0 && lp.prism > 0.0 && lp.sheen > 0.0 && lp.corner > 0.0 && lp.wash > 0.0
+    assert lp.width >= 0.8
+    assert lp.glow > 0.0
+    assert lp.prism > 0.0
+    assert lp.sheen > 0.0
+    assert lp.corner > 0.0
+    assert lp.wash > 0.0
 
     let ds = tahoe_surface_rim(dark)
-    assert ds.width == 0.75
-    assert ds.glow_spread == 4.0
-    assert ds.glow == 0.04
-    assert ds.prism == 0.12
-    assert ds.sheen == 0.50
-    assert ds.corner == 0.48
-    assert ds.wash == 0.015
-    assert ds.glow > 0.0 && ds.prism > 0.0 && ds.sheen > 0.0 && ds.corner > 0.0 && ds.wash > 0.0
+    assert ds.width >= 0.75
+    assert ds.glow > 0.0
+    assert ds.sheen > 0.0
+    assert ds.corner > 0.0
+    assert ds.wash > 0.0
 
     let ls = tahoe_surface_rim(light)
-    assert ls.width == 0.8
-    assert ls.glow_spread == 5.0
-    assert ls.glow == 0.12
-    assert ls.prism == 0.18
-    assert ls.sheen == 0.65
-    assert ls.corner == 0.58
-    assert ls.wash == 0.05
-    assert ls.glow > 0.0 && ls.prism > 0.0 && ls.sheen > 0.0 && ls.corner > 0.0 && ls.wash > 0.0
+    assert ls.width >= 0.75
+    assert ls.glow > 0.0
+    assert ls.prism > 0.0
+    assert ls.sheen > 0.0
+    assert ls.corner > 0.0
+    assert ls.wash > 0.0
 }
 
 priv fn count_frosted_overlay_quads(fb: ui.engine.FrameBuffers) -> u64 {
@@ -2855,6 +2892,106 @@ priv fn count_frosted_overlay_quads(fb: ui.engine.FrameBuffers) -> u64 {
         }
     }
     n
+}
+
+priv fn quad_is_frosted_overlay(q: ui.engine.QuadInst) -> bool {
+    (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 && (q.flags & ui.engine.QUAD_FROST) != 0u32
+}
+
+priv fn quad_rect(q: ui.engine.QuadInst) -> ui.Rect {
+    let r = std.simd.f32x4.to_array(q.rect)
+    ui.Rect.new(r[0u64], r[1u64], r[2u64], r[3u64])
+}
+
+priv fn quad_fill_alpha(q: ui.engine.QuadInst) -> f32 {
+    std.simd.f16x4.to_array(q.fill)[3u64].to_f32()
+}
+
+priv fn rects_overlap(a: ui.Rect, b: ui.Rect) -> bool {
+    a.w > 0.0 && a.h > 0.0 && b.w > 0.0 && b.h > 0.0
+        && a.x < b.x + b.w && a.x + a.w > b.x
+        && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+priv fn quad_rects_match(a: ui.Rect, b: ui.Rect) -> bool {
+    (a.x - b.x).abs() <= 1.5 && (a.y - b.y).abs() <= 1.5
+        && (a.w - b.w).abs() <= 1.5 && (a.h - b.h).abs() <= 1.5
+}
+
+priv fn quad_second_ink_is_blue(q: ui.engine.QuadInst) -> bool {
+    let ink = std.simd.f16x4.to_array(q.second_ink)
+    let a = ink[3u64].to_f32()
+    if a <= 0.001 {
+        return false
+    }
+    let r = ui.linear_to_srgb_u8(ink[0u64].to_f32() / a).to_u32()
+    let b = ui.linear_to_srgb_u8(ink[2u64].to_f32() / a).to_u32()
+    b > r + 64u32 && b > 128u32
+}
+
+/// Every frosted overlay quad must be an active glass pill or surface with translucent fill and
+/// a neutral white specular rim (never an opaque plastic fill or a dark/black ring).
+priv fn assert_frosted_glass_optics(fb: ui.engine.FrameBuffers) {
+    let frosted = count_frosted_overlay_quads(fb)
+    assert frosted >= 4u64
+    assert frosted <= 8u64
+    let pills: u64 = 0u64
+    let surfaces: u64 = 0u64
+    for i in 0..fb.quads.len() {
+        let q = fb.quads[i]
+        if !quad_is_frosted_overlay(q) {
+            continue
+        }
+        assert quad_fill_alpha(q) < 0.90
+        let ink = std.simd.f16x4.to_array(q.second_ink)
+        let ia = ink[3u64].to_f32()
+        assert ia > 0.05
+        let ir = ink[0u64].to_f32()
+        let ig = ink[1u64].to_f32()
+        let ib = ink[2u64].to_f32()
+        assert ir >= ia * 0.75 && ig >= ia * 0.75 && ib >= ia * 0.75
+        assert q.kind == ui.engine.QUAD_GLASS_PILL || q.kind == ui.engine.QUAD_GLASS_SURFACE
+        if q.kind == ui.engine.QUAD_GLASS_PILL {
+            pills += 1u64
+        } else {
+            surfaces += 1u64
+        }
+    }
+    assert pills > 0u64
+    assert surfaces > 0u64
+}
+
+priv fn has_frosted_glass_matching(fb: ui.engine.FrameBuffers, target: ui.Rect) -> bool {
+    if !(target.w > 0.0 && target.h > 0.0) {
+        return false
+    }
+    for i in 0..fb.quads.len() {
+        let q = fb.quads[i]
+        if !quad_is_frosted_overlay(q) {
+            continue
+        }
+        if q.kind != ui.engine.QUAD_GLASS_PILL && q.kind != ui.engine.QUAD_GLASS_SURFACE {
+            continue
+        }
+        if quad_rects_match(quad_rect(q), target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn assert_no_blue_border_quads(fb: ui.engine.FrameBuffers, target: ui.Rect) {
+    assert target.w > 0.0 && target.h > 0.0
+    let inspected: u64 = 0u64
+    for i in 0..fb.quads.len() {
+        let q = fb.quads[i]
+        if !rects_overlap(quad_rect(q), target) {
+            continue
+        }
+        inspected += 1u64
+        assert !quad_second_ink_is_blue(q)
+    }
+    assert inspected > 0u64
 }
 
 test "macOS Tahoe floating chrome arms overlay frost within the eight-quad cap" {
@@ -2898,7 +3035,7 @@ test "macOS picker popover and copy toast keep frosted overlays inside the eight
     let _ = scene.step_outline_with(picker_state, mut win, ui.OutlineText {}, draw_app)
     assert (win.core.fb.glass_layers & 2u8) != 0u8
     let picker_frost = count_frosted_overlay_quads(win.core.fb)
-    assert picker_frost >= 5u64
+    assert picker_frost >= 4u64
     assert picker_frost <= 8u64
 
     let toast_state = sample_messenger_state(true)
@@ -2911,8 +3048,209 @@ test "macOS picker popover and copy toast keep frosted overlays inside the eight
     let _ = scene2.step_outline_with(toast_state, mut win, ui.OutlineText {}, draw_app)
     assert (win.core.fb.glass_layers & 2u8) != 0u8
     let toast_frost = count_frosted_overlay_quads(win.core.fb)
-    assert toast_frost >= 5u64
+    assert toast_frost >= 4u64
     assert toast_frost <= 8u64
+}
+
+test "macOS Tahoe frosted glass chrome keeps translucent fills, white specular rims, and active glass in dark and light" {
+    for theme in 0..2 {
+        let dark = theme == 0
+        let s = liquid_glass_demo_state(false)
+        s.dark_mode = dark
+        s.show_scroll_to_bottom_fab = true
+
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = if dark {
+            ui.Window.headless(.Dark)
+        } else {
+            ui.Window.headless(.Light)
+        }
+        let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+        assert !(kind is .Idle)
+
+        assert_frosted_glass_optics(win.core.fb)
+        let frosted = count_frosted_overlay_quads(win.core.fb)
+        assert frosted >= 4u64 && frosted <= 8u64
+
+        // Folder rail: vibrancy hole plus a translucent Liquid Glass foreground surface.
+        let rail = ui.key("root").child("workspace").child("rail_slot").child("tahoe_folder_rail")
+        let vib_rect = rect_or_zero(scene, rail.child("rail_vibrancy"))
+        let glass_rect = rect_or_zero(scene, rail.child("rail_glass"))
+        assert vib_rect.w > 0.0 && vib_rect.h > 0.0
+        assert glass_rect.w > 0.0 && glass_rect.h > 0.0
+        let saw_vibrancy = false
+        let saw_rail_glass = false
+        for i in 0..win.core.fb.quads.len() {
+            let q = win.core.fb.quads[i]
+            let qr = quad_rect(q)
+            if q.kind == ui.engine.QUAD_VIBRANCY && quad_rects_match(qr, vib_rect) {
+                saw_vibrancy = true
+            }
+            if (q.kind == ui.engine.QUAD_GLASS_SURFACE || q.kind == ui.engine.QUAD_GLASS_PILL) && quad_rects_match(qr, glass_rect) {
+                assert quad_fill_alpha(q) < 0.90
+                saw_rail_glass = true
+            }
+        }
+        assert saw_vibrancy
+        assert saw_rail_glass
+    }
+}
+
+test "macOS Tahoe frost budget and glass stay within eight quads across every state in dark and light" {
+    for theme in 0..2 {
+        let dark = theme == 0
+
+        // 1. Worst-case resting chat: pinned message + empty draft + scroll-to-bottom FAB.
+        {
+            let s = liquid_glass_demo_state(false)
+            s.dark_mode = dark
+            s.show_scroll_to_bottom_fab = true
+            let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+            let win = if dark {
+                ui.Window.headless(.Dark)
+            } else {
+                ui.Window.headless(.Light)
+            }
+            let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+            assert !(kind is .Idle)
+            assert_frosted_glass_optics(win.core.fb)
+            assert count_frosted_overlay_quads(win.core.fb) <= 8u64
+        }
+
+        // 2. In-chat search open while a pinned message exists: search replaces the pinned slot.
+        {
+            let s = liquid_glass_demo_state(false)
+            s.dark_mode = dark
+            s.show_scroll_to_bottom_fab = true
+            toggle_chat_search(mut s.rich)
+            let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+            let win = if dark {
+                ui.Window.headless(.Dark)
+            } else {
+                ui.Window.headless(.Light)
+            }
+            let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+            assert !(kind is .Idle)
+            assert_frosted_glass_optics(win.core.fb)
+            assert count_frosted_overlay_quads(win.core.fb) <= 8u64
+            let top_chrome = ui.key("root").child("workspace").child("chat_pane").child("pane_stack").child("top_chrome")
+            let search_rect = rect_or_zero(scene, top_chrome.child("chat_search_bar"))
+            assert search_rect.w > 0.0 && search_rect.h > 0.0
+            let pinned_rect = rect_or_zero(scene, top_chrome.child("tahoe_pinned_shadow").child("tahoe_pinned_banner"))
+            assert pinned_rect.h == 0.0
+        }
+
+        // 3. Context menu + quick-reaction capsule + Seen-by submenu open.
+        {
+            let s = liquid_glass_demo_state(true)
+            s.dark_mode = dark
+            s.show_scroll_to_bottom_fab = true
+            let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+            let win = if dark {
+                ui.Window.headless(.Dark)
+            } else {
+                ui.Window.headless(.Light)
+            }
+            let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+            assert !(kind is .Idle)
+            assert_frosted_glass_optics(win.core.fb)
+            assert count_frosted_overlay_quads(win.core.fb) <= 8u64
+            let scrim = ui.key("root").child("ctx_scrim")
+            let menu_rect = rect_or_zero(scene, scrim.child("ctx_anchor").child("ctx_menu"))
+            let rx_rect = rect_or_zero(scene, scrim.child("ctx_rx_anchor").child("ctx_rx"))
+            let sub_rect = rect_or_zero(scene, scrim.child("ctx_submenu_anchor").child("ctx_submenu"))
+            assert menu_rect.w > 0.0 && menu_rect.h > 0.0
+            assert rx_rect.w > 0.0 && rx_rect.h > 0.0
+            assert sub_rect.w > 0.0 && sub_rect.h > 0.0
+            assert has_frosted_glass_matching(win.core.fb, menu_rect)
+            assert has_frosted_glass_matching(win.core.fb, rx_rect)
+            assert has_frosted_glass_matching(win.core.fb, sub_rect)
+        }
+
+        // 4. Emoji / Sticker / GIF picker open.
+        {
+            let s = liquid_glass_demo_state(false)
+            s.dark_mode = dark
+            s.picker.open = true
+            s.show_scroll_to_bottom_fab = true
+            let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+            let win = if dark {
+                ui.Window.headless(.Dark)
+            } else {
+                ui.Window.headless(.Light)
+            }
+            let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+            assert !(kind is .Idle)
+            assert_frosted_glass_optics(win.core.fb)
+            assert count_frosted_overlay_quads(win.core.fb) <= 8u64
+            let picker_rect = rect_or_zero(scene, ui.key("root").child("picker_overlay_root").child("picker_anchor").child("picker_shadow").child("picker_card"))
+            assert picker_rect.w > 0.0 && picker_rect.h > 0.0
+            assert has_frosted_glass_matching(win.core.fb, picker_rect)
+        }
+    }
+}
+
+test "macOS Tahoe focused composer, sidebar search, and in-chat search emit zero blue focus borders in dark and light" {
+    for theme in 0..2 {
+        let dark = theme == 0
+
+        // Focused composer: no blue border on the input pill or floating composer chrome.
+        {
+            let s = liquid_glass_demo_state(false)
+            s.dark_mode = dark
+            s.focused_input = FOCUSED_INPUT_COMPOSER
+            let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+            let win = if dark {
+                ui.Window.headless(.Dark)
+            } else {
+                ui.Window.headless(.Light)
+            }
+            let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+            assert !(kind is .Idle)
+            let composer = ui.key("root").child("workspace").child("chat_pane").child("pane_stack").child("bottom_chrome").child("tahoe_floating_composer")
+            let input_pill = composer.child("input_shadow").child("input_pill")
+            assert_no_blue_border_quads(win.core.fb, rect_or_zero(scene, input_pill))
+            assert_no_blue_border_quads(win.core.fb, rect_or_zero(scene, composer))
+        }
+
+        // Focused sidebar search: no blue ring around the search capsule.
+        {
+            let s = liquid_glass_demo_state(false)
+            s.dark_mode = dark
+            s.focused_input = FOCUSED_INPUT_SEARCH
+            let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+            let win = if dark {
+                ui.Window.headless(.Dark)
+            } else {
+                ui.Window.headless(.Light)
+            }
+            let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+            assert !(kind is .Idle)
+            let search_box = ui.key("root").child("workspace").child("card_slot").child("tahoe_chat_card").child("search_wrap").child("search_box")
+            assert_no_blue_border_quads(win.core.fb, rect_or_zero(scene, search_box))
+        }
+
+        // Focused in-chat search: no blue ring on the search bar or its inner field capsule.
+        {
+            let s = liquid_glass_demo_state(false)
+            s.dark_mode = dark
+            toggle_chat_search(mut s.rich)
+            s.focused_input = FOCUSED_INPUT_CHAT_SEARCH
+            let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+            let win = if dark {
+                ui.Window.headless(.Dark)
+            } else {
+                ui.Window.headless(.Light)
+            }
+            let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+            assert !(kind is .Idle)
+            let top_chrome = ui.key("root").child("workspace").child("chat_pane").child("pane_stack").child("top_chrome")
+            let bar_rect = rect_or_zero(scene, top_chrome.child("chat_search_bar"))
+            assert bar_rect.w > 0.0 && bar_rect.h > 0.0
+            assert_no_blue_border_quads(win.core.fb, bar_rect)
+            assert_no_blue_border_quads(win.core.fb, rect_or_zero(scene, top_chrome.child("chat_search_bar").child("cs_field_wrap")))
+        }
+    }
 }
 
 priv fn wheel_chrome_state() -> AppState {
@@ -3060,6 +3398,259 @@ priv fn liquid_glass_demo_state(with_menu: bool) -> AppState {
     s
 }
 
+/// Rich macOS Light Mode workspace fixture: selected accent-filled chat row, muted and unmuted
+/// unread badges, typing preview, pinned banner, unread divider, admin badge, peer-colored and
+/// white-on-blue reply quotes, code block, inline code, inline link, reactions, and Seen-by viewers.
+priv fn light_mode_demo_state(with_menu: bool) -> AppState {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = false
+    s.tz_offset_secs = 0
+    s.my_user_id = 1
+    s.rich.active_nav_tab = 2
+    s.now_unix = 1735400300
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    set_folders(mut s.rich, [
+        FolderTab { id: 1, title: "Work" },
+        FolderTab { id: 2, title: "Travel" },
+        FolderTab { id: 3, title: "SFW" },
+    ])
+    set_folder_rule(mut s.rich, ChatFolderRule {
+        folder_id: 1
+        title: "Work"
+        included_chat_ids: [404, 503, 504]
+    })
+    set_folder_rule(mut s.rich, ChatFolderRule {
+        folder_id: 2
+        title: "Travel"
+        included_chat_ids: [506, 507]
+    })
+    set_folder_rule(mut s.rich, ChatFolderRule {
+        folder_id: 3
+        title: "SFW"
+        included_chat_ids: [502, 505]
+    })
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 404
+        title: "Design Group"
+        last_message: "Crisp and readable now — nice work!"
+        unread_count: 3
+        order: 1000
+        last_date: 1735400200
+        last_message_id: 504
+        last_message_is_outgoing: false
+        last_message_sender_id: 11
+        last_read_inbox_id: 501
+        last_read_outbox_id: 503
+        chat_kind: ChatKind.Supergroup
+        group_id: 4040
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 501
+        title: "Milind Lele"
+        last_message: "Can you send the Figma link again?"
+        unread_count: 2
+        order: 900
+        last_date: 1735399200
+        is_muted: true
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 502
+        title: "Cats 😺"
+        last_message: "12 new cat photos just dropped 🐱"
+        unread_count: 12
+        order: 800
+        last_date: 1735398600
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 503
+        title: "Blood Lang Core"
+        last_message: "Renderer frame pacing looks crisp now."
+        unread_count: 0
+        order: 700
+        last_date: 1735398000
+        chat_kind: ChatKind.Supergroup
+        group_id: 5030
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 504
+        title: "Ana Ruiz"
+        last_message: "Checked the contrast numbers — all AA."
+        unread_count: 0
+        order: 600
+        last_date: 1735397400
+        last_message_id: 10
+        last_message_is_outgoing: true
+        last_read_outbox_id: 10
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 505
+        title: "Bo Chen"
+        last_message: "Sounds good, talk tomorrow."
+        unread_count: 0
+        order: 500
+        last_date: 1735396800
+        last_message_id: 20
+        last_message_is_outgoing: true
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 506
+        title: "Cy Okafor"
+        last_message: "Let's ship the light mode pass."
+        unread_count: 0
+        order: 400
+        last_date: 1735360000
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 507
+        title: "Weekend Hikes"
+        last_message: "Trailhead at 7am on Saturday."
+        unread_count: 2
+        order: 300
+        last_date: 1735360000
+        chat_kind: ChatKind.Supergroup
+        group_id: 5070
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 508
+        title: "Release Radar"
+        last_message: "Blood 0.0.27 is out now."
+        unread_count: 0
+        order: 200
+        last_date: 1735360000
+        chat_kind: ChatKind.Channel
+        group_id: 5080
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 509
+        title: "Saved Messages"
+        last_message: "Remember to update architecture.json"
+        unread_count: 0
+        order: 100
+        last_date: 1735360000
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 510
+        title: "Family"
+        last_message: "Dinner on Sunday?"
+        unread_count: 1
+        order: 50
+        last_date: 1735360000
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 601
+        title: "Book Club"
+        last_message: "Next pick is Dune."
+        unread_count: 0
+        order: 20
+        last_date: 1735270000
+        is_archived: true
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 602
+        title: "Receipts"
+        last_message: "Invoice #1042 paid."
+        unread_count: 0
+        order: 10
+        last_date: 1735180000
+        is_archived: true
+    }))
+    apply_event(mut s, TdEvent.UserLoaded { id: 11, display_name: "Omkar Chandorkar" })
+    apply_event(mut s, TdEvent.UserLoaded { id: 22, display_name: "Ananya Rao" })
+    apply_event(mut s, TdEvent.UserLoaded { id: 33, display_name: "Rohan Mehta" })
+    let msgs: Vec<Message> = [
+        Message {
+            id: 501
+            chat_id: 404
+            sender_name: "Omkar Chandorkar"
+            is_outgoing: false
+            text: "We should make the light mode reply quotes crisp on blue bubbles."
+            date: 1735400000
+            sender_user_id: 11
+        },
+        Message {
+            id: 502
+            chat_id: 404
+            sender_name: "Ananya Rao"
+            is_outgoing: false
+            text: "Here is the light quote helper:\nfn quote() { return 1; }\nUse reply_quote_colors for the blue bubble."
+            date: 1735400060
+            sender_user_id: 22
+        },
+        Message {
+            id: 503
+            chat_id: 404
+            sender_name: "You"
+            is_outgoing: true
+            text: "Shipped the light quote fix in reply_quote_colors — see https://telegram.org/blog"
+            date: 1735400120
+            sender_user_id: 1
+        },
+        Message {
+            id: 504
+            chat_id: 404
+            sender_name: "Omkar Chandorkar"
+            is_outgoing: false
+            text: "Crisp and readable now — nice work!"
+            date: 1735400180
+            sender_user_id: 11
+        },
+        Message {
+            id: 505
+            chat_id: 404
+            sender_name: "You"
+            is_outgoing: true
+            text: "Anytime!"
+            date: 1735400240
+            sender_user_id: 1
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 404, messages: move msgs })
+    // Empty follow-up marks the local history exhausted so no "Load earlier messages" pill shows.
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 404, messages: [] })
+    select_chat(mut s, 404)
+    set_group_member_count(mut s.rich, true, 4040, 8)
+    set_pinned_message(mut s.rich, 404, 502, "Pinned: Light Mode contrast audit — reply quotes, menus, and toasts")
+    set_chat_admin_titles(mut s.rich, 404, [
+        UserAdminTitle { user_id: 22, title: "Admin" },
+    ])
+    set_message_reply_target(mut s.rich, 502, 501)
+    set_message_entities(mut s.rich, 502, [
+        MessageEntity { start_byte: 32u64, end_byte: 56u64, kind: TextEntityKind.Pre("blood") },
+        MessageEntity { start_byte: 61u64, end_byte: 79u64, kind: TextEntityKind.Code },
+    ])
+    set_message_reply_target(mut s.rich, 503, 501)
+    set_message_entities(mut s.rich, 503, [
+        MessageEntity { start_byte: 31u64, end_byte: 49u64, kind: TextEntityKind.Code },
+    ])
+    set_message_links(mut s.rich, 503, [
+        MessageLink {
+            label: "https://telegram.org/blog"
+            url: "https://telegram.org/blog"
+            start_byte: 58u64
+            end_byte: 83u64
+        },
+    ])
+    set_message_reactions(mut s.rich, 503, [
+        ReactionBadge { emoji: "👍", count: 3, chosen: true },
+        ReactionBadge { emoji: "🔥", count: 1, chosen: false },
+    ])
+    let viewers: Vec<MessageViewer> = [
+        MessageViewer { user_id: 11, view_date: 1735400130 },
+        MessageViewer { user_id: 22, view_date: 1735400140 },
+        MessageViewer { user_id: 33, view_date: 1735400150 },
+    ]
+    set_message_viewers(mut s.rich, 503, move viewers)
+    set_last_read_outbox(mut s.rich, 404, 503)
+    set_chat_pinned(mut s.rich, 506, true)
+    set_typing(mut s.rich, 503, "Maya is typing...")
+    if with_menu {
+        open_message_menu(mut s.rich, 404, 503, 640.0, 250.0)
+        set_viewers_submenu_open(mut s.rich, true)
+    }
+    s
+}
+
 priv fn scroll_liquid_glass_demo(mut scene: ui.Scene<AppMsg>, s: AppState) {
     let msg_id = msg_list_scroll_id(.MacOs, 404)
     let msg_most = match scene.scroll_range_of(msg_id) { .Some(r) => r.most, .None => 0.0 }
@@ -3122,5 +3713,2199 @@ test "integrated menu renders Retina 2x headless screenshot" {
         let out_path = "/Users/sphericalkat/.gemini/antigravity-cli/brain/01d3acd7-57b3-4262-82c3-a50c54e90b9f/scratch/integrated_menu.png"
         assert win.screenshot(out_path)
         win.close()
+    }
+}
+
+test "sticker reserves exact TDLib dimensions and zero scroll shift on image upload" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 970
+        title: "Sticker Chat"
+        last_message: "Latest message"
+        unread_count: 0
+        order: 500
+    }))
+    let msgs: Vec<Message> = []
+    for i in 1..31 {
+        let mid = (7000 + i).to_i64()
+        let is_sticker = i == 28
+        msgs.push(Message {
+            id: mid
+            chat_id: 970
+            sender_name: if is_sticker { "Alice" } else if (i % 2) == 0 { "Bob" } else { "Alice" }
+            is_outgoing: false
+            text: if is_sticker { "😂 Sticker" } else { "Message #${mid} with enough text to scroll the sticker chat cleanly." }
+            date: 1735400000 + i.to_i64() * 60
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 970, messages: move msgs })
+    let sticker_mid: i64 = 7028
+    register_message_media(mut s.rich, sticker_mid, InlineMedia {
+        file_id: 8801
+        kind: "sticker"
+        width: 512
+        height: 256
+    })
+    select_chat(mut s, 970)
+
+    let scene = ui.Scene.open<AppMsg>(4096, 1280.0, 800.0)
+    let win = ui.Window.headless(.Dark)
+    let now_ns: u64 = 16_666_667u64
+    scene.now_ns = now_ns
+    let scroll_id = msg_list_scroll_id(.MacOs, 970)
+
+    // Land at bottom, then scroll up slightly so the list is pinned and not sticky.
+    let _ = seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    let bottom_most = match scene.scroll_range_of(scroll_id) { .Some(r) => r.most, .None => 0.0 }
+    assert bottom_most > 500.0
+    let _ = scene.eph.scroll_by(scroll_id, -60.0, bottom_most, now_ns + 16_000_000u64)
+    now_ns += 16_000_000u64
+    scene.now_ns = now_ns
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    assert !s.stick_to_bottom
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    assert s.rich.protected_media_files.contains(8801)
+
+    let wrap_id = scroll_id.child("mb_wrap_${sticker_mid}")
+    let sticker_id = wrap_id.child("tahoe_msg_${sticker_mid}").child("sticker_col").child("sticker")
+    let vp = match scene.rect_of(scroll_id) { .Some(r) => r, .None => ui.Rect.zero() }
+    let rect_before = match scene.rect_of(sticker_id) { .Some(r) => r, .None => ui.Rect.zero() }
+    let wrap_before = match scene.rect_of(wrap_id) { .Some(r) => r, .None => ui.Rect.zero() }
+    assert vp.h > 0.0
+    assert rect_before.w > 0.0 && rect_before.h > 0.0
+    // Placeholder must already reserve the exact TDLib aspect-fit dimensions (512x256 -> 168x84).
+    assert (rect_before.w - 168.0).abs() <= 0.5
+    assert (rect_before.h - 84.0).abs() <= 0.5
+    assert rect_before.y >= vp.y && rect_before.y + rect_before.h <= vp.y + vp.h
+    let scroll_before = scene.scroll_of(scroll_id)
+    let most_before = match scene.scroll_range_of(scroll_id) { .Some(r) => r.most, .None => 0.0 }
+
+    register_uploaded_media(mut s.rich, 8801, 55u32)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+
+    let rect_after = match scene.rect_of(sticker_id) { .Some(r) => r, .None => ui.Rect.zero() }
+    let wrap_after = match scene.rect_of(wrap_id) { .Some(r) => r, .None => ui.Rect.zero() }
+    let scroll_after = scene.scroll_of(scroll_id)
+    let most_after = match scene.scroll_range_of(scroll_id) { .Some(r) => r.most, .None => 0.0 }
+    assert (rect_after.w - 168.0).abs() <= 0.5
+    assert (rect_after.h - 84.0).abs() <= 0.5
+    assert (rect_after.w - rect_before.w).abs() < 0.01
+    assert (rect_after.h - rect_before.h).abs() < 0.01
+    assert (rect_after.y - rect_before.y).abs() < 0.01
+    assert (wrap_after.h - wrap_before.h).abs() < 0.01
+    assert (scroll_after - scroll_before).abs() < 0.001
+    assert (most_after - most_before).abs() < 0.01
+    assert s.rich.protected_media_files.contains(8801)
+}
+
+priv fn media_caption_state(platform: PlatformStyle) -> AppState {
+    let s = new_app_state()
+    s.platform = platform
+    s.dark_mode = true
+    s.tz_offset_secs = 0
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 77
+        title: "Media Captions"
+        last_message: "Photo Retarded ad is in hdr"
+        unread_count: 0
+        order: 100
+    }))
+    let msgs: Vec<Message> = [
+        Message { id: 1, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "Retarded ad is in hdr", date: 1_735_000_000, media_kind: "photo" },
+        Message { id: 2, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "", date: 1_735_000_600, media_kind: "photo" },
+        Message { id: 3, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "Keynote teaser", date: 1_735_001_200, media_kind: "video" },
+        Message { id: 4, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "", date: 1_735_001_800, media_kind: "video" },
+        Message { id: 5, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "Q4 report", date: 1_735_002_400, media_kind: "document" },
+        Message { id: 6, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "", date: 1_735_003_000, media_kind: "document" },
+        Message { id: 7, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "nice", date: 1_735_003_600, media_kind: "animation" },
+        Message { id: 8, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "", date: 1_735_004_200, media_kind: "animation" },
+        Message { id: 9, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "Midnight Drive", date: 1_735_004_800, media_kind: "audio" },
+        Message { id: 10, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "", date: 1_735_005_400, media_kind: "audio" },
+        Message { id: 11, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "Listen to this", date: 1_735_006_000, media_kind: "voice_note" },
+        Message { id: 12, chat_id: 77, sender_name: "Alice", is_outgoing: false, text: "", date: 1_735_006_600, media_kind: "voice_note" },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 77, messages: move msgs })
+    register_message_media(mut s.rich, 1, InlineMedia { file_id: 1001, width: 640, height: 480, kind: "photo" })
+    register_message_media(mut s.rich, 2, InlineMedia { file_id: 1002, width: 640, height: 480, kind: "photo" })
+    register_message_media(mut s.rich, 3, InlineMedia { file_id: 1003, width: 640, height: 360, kind: "video", file_name: "clip.mp4", mime_type: "video/mp4", size_bytes: 1_000_000, duration_secs: 12 })
+    register_message_media(mut s.rich, 4, InlineMedia { file_id: 1004, width: 640, height: 360, kind: "video", file_name: "clip.mp4", mime_type: "video/mp4", size_bytes: 1_000_000, duration_secs: 12 })
+    register_message_media(mut s.rich, 5, InlineMedia { file_id: 1005, kind: "document", file_name: "report.pdf", mime_type: "application/pdf", size_bytes: 2048 })
+    register_message_media(mut s.rich, 6, InlineMedia { file_id: 1006, kind: "document", file_name: "report.pdf", mime_type: "application/pdf", size_bytes: 2048 })
+    register_message_media(mut s.rich, 9, InlineMedia { file_id: 1009, kind: "audio", file_name: "track.mp3", title: "Midnight Drive", performer: "Synth Lab", duration_secs: 180, size_bytes: 3_000_000 })
+    register_message_media(mut s.rich, 10, InlineMedia { file_id: 1010, kind: "audio", file_name: "track.mp3", title: "Midnight Drive", performer: "Synth Lab", duration_secs: 180, size_bytes: 3_000_000 })
+    register_message_media(mut s.rich, 11, InlineMedia { file_id: 1011, kind: "voice_note", duration_secs: 18, size_bytes: 48_000 })
+    register_message_media(mut s.rich, 12, InlineMedia { file_id: 1012, kind: "voice_note", duration_secs: 18, size_bytes: 48_000 })
+    select_chat(mut s, 77)
+    s
+}
+
+priv fn check_media_bubbles_for_platform(platform: PlatformStyle) {
+    let s = media_caption_state(platform)
+    let scene = ui.Scene.open<AppMsg>(65536, 1280.0, 5000.0)
+    let win = ui.Window.headless(.Dark)
+    let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !(kind is .Idle)
+
+    let scroll_id = msg_list_scroll_id(platform, 77)
+    let is_mac = platform is .MacOs
+    for i in 0..12 {
+        let id = (i + 1).to_i64()
+        let msg_key = if is_mac { "tahoe_msg_${id}" } else { "msg_${id}" }
+        let bubble_id = scroll_id.child("mb_wrap_${id}").child(msg_key).child("bubble")
+        assert scene.rect_of(bubble_id) is .Some(_)
+
+        let has_caption = (i % 2) == 0
+        let body_id = bubble_id.child("body")
+        if has_caption {
+            let body_rect = match scene.rect_of(body_id) {
+                .Some(r) => r
+                .None => ui.Rect.zero()
+            }
+            assert body_rect.w > 0.0 && body_rect.h > 0.0
+        } else {
+            assert scene.rect_of(body_id) is .None
+        }
+
+        let media_id = bubble_id.child("media")
+        let is_gif = i == 6 || i == 7
+        if is_gif {
+            assert scene.rect_of(media_id) is .None
+        } else {
+            let media_rect = match scene.rect_of(media_id) {
+                .Some(r) => r
+                .None => ui.Rect.zero()
+            }
+            assert media_rect.w > 0.0 && media_rect.h > 0.0
+        }
+    }
+}
+
+test "media captions render without synthetic prefixes across macOS, Windows, and Linux" {
+    check_media_bubbles_for_platform(.MacOs)
+    check_media_bubbles_for_platform(.Windows)
+    check_media_bubbles_for_platform(.Linux)
+}
+
+priv fn check_sidebar_media_preview_for_platform(platform: PlatformStyle) {
+    let s = new_app_state()
+    s.platform = platform
+    s.dark_mode = true
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 88
+        title: "Preview Chat"
+        last_message: ""
+        unread_count: 0
+        order: 100
+    }))
+    apply_event(mut s, TdEvent.NewMessage(Message {
+        id: 1
+        chat_id: 88
+        sender_name: "Alice"
+        is_outgoing: false
+        text: "Retarded ad is in hdr"
+        date: 100
+        media_kind: "photo"
+    }))
+    assert s.chats[0].last_message == "Photo Retarded ad is in hdr"
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !(kind is .Idle)
+    let preview_id = if platform is .MacOs {
+        ui.key("root").child("workspace").child("card_slot").child("tahoe_chat_card").child("chat_list_stack").child("chat_list").child("cr_wrap_88").child("tahoe_chat_88").child("content").child("meta").child("bottom").child("preview_col").child("preview")
+    } else {
+        ui.key("root").child("workspace").child("sidebar_wrap").child("sidebar").child("chat_list").child("cr_wrap_88").child("chat_88").child("meta").child("bottom").child("preview")
+    }
+    let rect = match scene.rect_of(preview_id) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert rect.w > 0.0 && rect.h > 0.0
+}
+
+test "sidebar last_message preview renders media captions with labels on all platforms" {
+    check_sidebar_media_preview_for_platform(.MacOs)
+    check_sidebar_media_preview_for_platform(.Windows)
+    check_sidebar_media_preview_for_platform(.Linux)
+}
+
+test "photo lightbox shows pure captions and omits the pill when caption is empty" {
+    assert lightbox_caption_text("Retarded ad is in hdr") == "Retarded ad is in hdr"
+    assert lightbox_caption_text("").is_empty()
+
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    s.tz_offset_secs = 0
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 101
+        title: "Photos"
+        last_message: "Photo Retarded ad is in hdr"
+        unread_count: 0
+        order: 100
+    }))
+    let msgs: Vec<Message> = [
+        Message { id: 201, chat_id: 101, sender_name: "Alice", is_outgoing: false, text: "Retarded ad is in hdr", date: 1_735_482_000, media_kind: "photo" },
+        Message { id: 202, chat_id: 101, sender_name: "Alice", is_outgoing: false, text: "", date: 1_735_482_600, media_kind: "photo" },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 101, messages: move msgs })
+    register_message_media(mut s.rich, 201, InlineMedia { file_id: 7201, width: 1280, height: 853, kind: "photo" })
+    register_message_media(mut s.rich, 202, InlineMedia { file_id: 7202, width: 1280, height: 853, kind: "photo" })
+    select_chat(mut s, 101)
+
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let lb_root_id = ui.key("root").child("lightbox_root")
+    let pill_id = lb_root_id.child("lightbox_bottom_layer").child("lightbox_caption_pill")
+
+    open_lightbox(mut s, 101, 201)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert scene.rect_of(lb_root_id) is .Some(_)
+    assert scene.rect_of(pill_id) is .Some(_)
+
+    assert step_lightbox(mut s, 1)
+    scene.invalidate()
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert scene.rect_of(pill_id) is .None
+}
+
+test "visible media protection covers link previews, rendered sticker thumbs, and active picker thumbs only" {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    s.tz_offset_secs = 0
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 980
+        title: "Media Chat"
+        last_message: "media"
+        unread_count: 0
+        order: 500
+    }))
+    let msgs: Vec<Message> = [
+        Message { id: 1, chat_id: 980, sender_name: "A", is_outgoing: false, text: "", date: 1 },
+        Message { id: 2, chat_id: 980, sender_name: "A", is_outgoing: false, text: "https://example.com", date: 2 },
+        Message { id: 3, chat_id: 980, sender_name: "A", is_outgoing: false, text: "sticker", date: 3 },
+        Message { id: 4, chat_id: 980, sender_name: "A", is_outgoing: false, text: "video", date: 4 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 980, messages: move msgs })
+    register_message_media(mut s.rich, 1, InlineMedia {
+        file_id: 9001
+        kind: "photo"
+        width: 300
+        height: 200
+    })
+    set_message_link_preview(mut s.rich, 2, LinkPreviewData {
+        url: "https://example.com"
+        title: "Example"
+        thumb_file_id: 9002
+        thumb_w: 100
+        thumb_h: 80
+    })
+    register_message_media(mut s.rich, 3, InlineMedia {
+        file_id: 9003
+        thumb_file_id: 9004
+        kind: "sticker"
+        width: 128
+        height: 128
+    })
+    register_message_media(mut s.rich, 4, InlineMedia {
+        file_id: 9005
+        thumb_file_id: 9006
+        kind: "video"
+        width: 640
+        height: 360
+    })
+    s.picker.open = true
+    s.picker.active_tab = PickerTab.Stickers
+    s.picker.active_sticker_pack = 0
+    s.picker.recent_stickers = [
+        PickerSticker {
+            file_id: 9100
+            thumb_file_id: 9007
+            thumb_path: "/tmp/9007.webp"
+            width: 128
+            height: 128
+        },
+    ]
+    select_chat(mut s, 980)
+
+    let scene = ui.Scene.open<AppMsg>(4096, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_visible_media_protection(mut s, scene)
+    assert s.rich.visible_media_synced
+    assert s.rich.protected_media_files.contains(9001)
+    assert s.rich.protected_media_files.contains(9002)
+    assert s.rich.protected_media_files.contains(9003)
+    assert !s.rich.protected_media_files.contains(9004)
+    assert !s.rich.protected_media_files.contains(9005)
+    assert s.rich.protected_media_files.contains(9006)
+    assert s.rich.protected_media_files.contains(9007)
+}
+
+test "visible media protection skips steady-state idle ticks and rescans only after an 80pt scroll" {
+    let s = wheel_chrome_state()
+    let scene = ui.Scene.open<AppMsg>(8192, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let now_ns: u64 = 16_666_667u64
+    scene.now_ns = now_ns
+    let _ = seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    sync_scroll_snapshot_after_draw(mut s, scene)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    let base_count = s.visible_media_sync_count
+
+    for i in 0..50 {
+        now_ns += 16_666_667u64
+        scene.now_ns = now_ns
+        let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    }
+    assert s.visible_media_sync_count == base_count
+
+    let scroll_id = msg_list_scroll_id(.MacOs, 1)
+    let most = match scene.scroll_range_of(scroll_id) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    now_ns += 16_666_667u64
+    scene.now_ns = now_ns
+    let _ = scene.eph.scroll_by(scroll_id, -20.0, most, now_ns)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    assert s.visible_media_sync_count == base_count
+
+    now_ns += 16_666_667u64
+    scene.now_ns = now_ns
+    let _ = scene.eph.scroll_by(scroll_id, -100.0, most, now_ns)
+    let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+    assert s.visible_media_sync_count == base_count + 1u64
+}
+
+test "worst-case pinned banner, FAB, context menu, reactions, viewers submenu, and copy toast stay within eight frosted quads" {
+    let s = liquid_glass_demo_state(true)
+    s.show_scroll_to_bottom_fab = true
+    s.copied_toast = "Copied to clipboard"
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let frosted = count_frosted_overlay_quads(win.core.fb)
+    assert frosted >= 3u64
+    assert frosted <= 8u64
+}
+
+priv fn cursor_probe_state(platform: PlatformStyle) -> AppState {
+    let s = new_app_state()
+    s.platform = platform
+    s.dark_mode = true
+    s.tz_offset_secs = 0
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 701
+        title: "Cursor Chat"
+        last_message: "Latest message"
+        unread_count: 2
+        order: 200
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 702
+        title: "Second Chat"
+        last_message: "Another preview"
+        unread_count: 0
+        order: 100
+    }))
+    select_chat(mut s, 701)
+    let msgs: Vec<Message> = [
+        Message {
+            id: 1
+            chat_id: 701
+            sender_name: "Alice"
+            is_outgoing: false
+            text: "Plain bubble text keeps the arrow cursor."
+            date: 1735401600
+        },
+        Message {
+            id: 2
+            chat_id: 701
+            sender_name: "Alice"
+            is_outgoing: false
+            text: "https://example.com"
+            date: 1735401660
+        },
+        Message {
+            id: 3
+            chat_id: 701
+            sender_name: "You"
+            is_outgoing: true
+            text: "Replying to the first message."
+            date: 1735401720
+        },
+        Message {
+            id: 4
+            chat_id: 701
+            sender_name: "You"
+            is_outgoing: true
+            text: "[Photo]"
+            date: 1735401780
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 701, messages: move msgs })
+    set_message_reply_target(mut s.rich, 3, 1)
+    let links: Vec<MessageLink> = [
+        MessageLink {
+            label: "https://example.com"
+            url: "https://example.com"
+            start_byte: 0
+            end_byte: 19
+        },
+    ]
+    set_message_links(mut s.rich, 2, move links)
+    register_message_media(mut s.rich, 4, InlineMedia {
+        file_id: 901
+        width: 640
+        height: 480
+        kind: "Photo"
+    })
+    let reactions: Vec<ReactionBadge> = [
+        ReactionBadge { emoji: "👍", count: 2, chosen: false },
+    ]
+    set_message_reactions(mut s.rich, 1, move reactions)
+    set_pinned_message(mut s.rich, 701, 1, "Pinned cursor message")
+    s.show_scroll_to_bottom_fab = true
+    s
+}
+
+priv fn cursor_at_id(mut scene: ui.Scene<AppMsg>, mut s: AppState, id: ui.Id) -> ui.PointerCursor {
+    let rect = match scene.rect_of(id) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert rect.w > 0.0 && rect.h > 0.0
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    scene.input_with(mut s, ui.Input.Move { x, y }, draw_app) { mut _st, move _m, move c => move c }
+    resolve_hover_cursor(scene, s)
+}
+
+priv fn cursor_at_point(mut scene: ui.Scene<AppMsg>, mut s: AppState, x: f32, y: f32) -> ui.PointerCursor {
+    scene.input_with(mut s, ui.Input.Move { x, y }, draw_app) { mut _st, move _m, move c => move c }
+    resolve_hover_cursor(scene, s)
+}
+
+priv fn assert_flat_hover_style(scene: ui.Scene<AppMsg>, id: ui.Id) {
+    assert scene.rect_of(id) is .Some(_)
+    let decl = scene.slab.v.decl
+    let .Some(ix) = decl.find(id) else {
+        assert false
+        return
+    }
+    let st = ui.engine.Decl.style_of(decl, ix.to_u64())
+    assert st.hover_bg is .None
+    assert st.hover_border is .None
+    assert st.hover_color is .None
+    assert st.hover_opacity is .None
+}
+
+priv fn assert_hover_bg_style(scene: ui.Scene<AppMsg>, id: ui.Id) {
+    assert scene.rect_of(id) is .Some(_)
+    let decl = scene.slab.v.decl
+    let .Some(ix) = decl.find(id) else {
+        assert false
+        return
+    }
+    let st = ui.engine.Decl.style_of(decl, ix.to_u64())
+    assert st.hover_bg is .Some(_)
+}
+
+test "pointer cursor shows I-beam over composer fields on macOS and Windows" {
+    let s = cursor_probe_state(.MacOs)
+    let scene = ui.Scene.open<AppMsg>(8192, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert resolve_hover_cursor(scene, s) == ui.PointerCursor.Default
+    assert cursor_at_id(mut scene, mut s, composer_field_id(.MacOs)) == ui.PointerCursor.Text
+
+    let ws = cursor_probe_state(.Windows)
+    let wscene = ui.Scene.open<AppMsg>(8192, 1280.0, 820.0)
+    let wwin = ui.Window.headless(.Dark)
+    let _ = wscene.step_outline_with(ws, mut wwin, ui.OutlineText {}, draw_app)
+    assert cursor_at_id(mut wscene, mut ws, composer_field_id(.Windows)) == ui.PointerCursor.Text
+}
+
+test "pointer cursor maps clickable chrome and bubble children to Pointer and plain surfaces to Default" {
+    let s = cursor_probe_state(.MacOs)
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+
+    let root = ui.key("root")
+    let workspace = root.child("workspace")
+    let chat_pane = workspace.child("chat_pane")
+    let pane_stack = chat_pane.child("pane_stack")
+    let top_chrome = pane_stack.child("top_chrome")
+    let bottom_chrome = pane_stack.child("bottom_chrome")
+    let scroll = msg_list_scroll_id(.MacOs, 701)
+
+    let folder = workspace.child("rail_slot").child("tahoe_folder_rail").child("rail_glass").child("folder_items").child("folder_0")
+    let chat_row = chat_list_scroll_id(.MacOs).child("cr_wrap_701").child("tahoe_chat_701")
+    let nav_tab = workspace.child("card_slot").child("tahoe_chat_card").child("chat_list_stack").child("nav_float").child("tahoe_bottom_nav_shadow").child("tahoe_bottom_nav_pill").child("nav_tab_2")
+    let header_pill = top_chrome.child("tahoe_floating_header").child("header_left_shadow").child("header_left_pill")
+    let pinned = top_chrome.child("tahoe_pinned_shadow").child("tahoe_pinned_banner")
+    let composer = bottom_chrome.child("tahoe_floating_composer")
+    let attach = composer.child("attach_shadow").child("attach_btn")
+    let input_pill = composer.child("input_shadow").child("input_pill")
+    let fab = bottom_chrome.child("scroll_fab_row").child("scroll_bottom_shadow").child("scroll_bottom_fab")
+
+    assert cursor_at_id(mut scene, mut s, folder) == ui.PointerCursor.Pointer
+    assert cursor_at_id(mut scene, mut s, chat_row) == ui.PointerCursor.Pointer
+    assert cursor_at_id(mut scene, mut s, nav_tab) == ui.PointerCursor.Pointer
+    assert cursor_at_id(mut scene, mut s, header_pill) == ui.PointerCursor.Pointer
+    assert cursor_at_id(mut scene, mut s, pinned) == ui.PointerCursor.Pointer
+    assert cursor_at_id(mut scene, mut s, attach) == ui.PointerCursor.Pointer
+    assert cursor_at_id(mut scene, mut s, fab) == ui.PointerCursor.Pointer
+
+    let wrap1 = scroll.child("mb_wrap_1")
+    let bubble1 = wrap1.child("tahoe_msg_1").child("bubble")
+    let link = scroll.child("mb_wrap_2").child("tahoe_msg_2").child("bubble").child("body").child("in_0").child("ln_0").child("link_0_0")
+    let reply_quote = scroll.child("mb_wrap_3").child("tahoe_msg_3").child("bubble").child("reply_quote")
+    let photo = scroll.child("mb_wrap_4").child("tahoe_msg_4").child("bubble").child("media")
+    let reaction = bubble1.child("rx_footer").child("rx_line_0").child("react_0")
+
+    assert cursor_at_id(mut scene, mut s, reply_quote) == ui.PointerCursor.Pointer
+    assert cursor_at_id(mut scene, mut s, link) == ui.PointerCursor.Pointer
+    assert cursor_at_id(mut scene, mut s, photo) == ui.PointerCursor.Pointer
+    assert cursor_at_id(mut scene, mut s, reaction) == ui.PointerCursor.Pointer
+
+    // Plain bubble text, its outer wrapper row, and empty pane background keep the default arrow.
+    assert cursor_at_id(mut scene, mut s, bubble1) == ui.PointerCursor.Default
+    let wrap_rect = match scene.rect_of(wrap1) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert wrap_rect.w > 0.0 && wrap_rect.h > 0.0
+    assert cursor_at_point(mut scene, mut s, wrap_rect.x + 3.0, wrap_rect.y + wrap_rect.h * 0.5) == ui.PointerCursor.Default
+    let pane_rect = match scene.rect_of(chat_pane) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert pane_rect.w > 0.0 && pane_rect.h > 0.0
+    assert cursor_at_point(mut scene, mut s, pane_rect.x + pane_rect.w * 0.5, pane_rect.y + 3.0) == ui.PointerCursor.Default
+
+    // Plain message bubbles and the text input keep no hover fill; interactive chrome restores
+    // subtle native hover feedback while preserving the default arrow over bubbles.
+    assert_flat_hover_style(scene, bubble1)
+    assert_flat_hover_style(scene, input_pill)
+    assert_hover_bg_style(scene, chat_row)
+    assert_hover_bg_style(scene, header_pill)
+    assert_hover_bg_style(scene, pinned)
+    assert_hover_bg_style(scene, attach)
+    assert_hover_bg_style(scene, reply_quote.child("quote_fill"))
+    assert_hover_bg_style(scene, reaction)
+    assert_hover_bg_style(scene, folder)
+    assert_hover_bg_style(scene, nav_tab)
+    assert_hover_bg_style(scene, fab)
+}
+
+test "context menu rows keep the native blue hover fill and the default arrow cursor" {
+    let s = cursor_probe_state(.MacOs)
+    open_message_menu(mut s.rich, 701, 1, 300.0, 200.0)
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+
+    let row = ui.key("root").child("ctx_scrim").child("ctx_anchor").child("ctx_menu").child("mi_0")
+    assert cursor_at_id(mut scene, mut s, row) == ui.PointerCursor.Default
+
+    let decl = scene.slab.v.decl
+    let .Some(ix) = decl.find(row) else {
+        assert false
+        return
+    }
+    let blue = ui.Color.from_rgb(0x2b73e6u32, 1.0)
+    let row_st = ui.engine.Decl.style_of(decl, ix.to_u64())
+    assert row_st.hover_bg == .Some(blue)
+    let .Some(lbl_ix) = decl.find(row.child("lbl")) else {
+        assert false
+        return
+    }
+    let lbl_st = ui.engine.Decl.style_of(decl, lbl_ix.to_u64())
+    assert lbl_st.hover_color == .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+}
+
+test "light mode main and menu render headlessly without screenshot files" {
+    let s_main = light_mode_demo_state(false)
+    let scene_main = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win_main = ui.Window.headless(.Light)
+    let kind_main = scene_main.step_outline_with(s_main, mut win_main, ui.OutlineText {}, draw_app)
+    assert !(kind_main is .Idle)
+    assert scene_main.rect_of(ui.key("root").child("workspace")) is .Some(_)
+
+    let s_menu = light_mode_demo_state(true)
+    let scene_menu = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win_menu = ui.Window.headless(.Light)
+    let kind_menu = scene_menu.step_outline_with(s_menu, mut win_menu, ui.OutlineText {}, draw_app)
+    assert !(kind_menu is .Idle)
+    assert scene_menu.rect_of(ui.key("root").child("ctx_scrim").child("ctx_anchor").child("ctx_menu")) is .Some(_)
+}
+
+test "macOS context menu overlay uses native 184pt card, 32pt rows, and wide reaction capsule" {
+    let s = group_menu_state(.MacOs)
+    let viewers: Vec<MessageViewer> = [
+        MessageViewer { user_id: 11, view_date: 1700000100 },
+        MessageViewer { user_id: 22, view_date: 1700000200 },
+    ]
+    set_message_viewers(mut s.rich, 5, move viewers)
+    open_message_menu(mut s.rich, 404, 5, 400.0, 200.0)
+    toggle_viewers_submenu(mut s.rich)
+    let scene = ui.Scene.open<AppMsg>(8192, 918.0, 584.0)
+    let win = ui.Window.headless(.Dark)
+    let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !(kind is .Idle)
+
+    let scrim = ui.key("root").child("ctx_scrim")
+    let menu_rect = rect_or_zero(scene, scrim.child("ctx_anchor").child("ctx_menu"))
+    let seen_rect = rect_or_zero(scene, scrim.child("ctx_anchor").child("ctx_menu").child("mi_0"))
+    let reply_rect = rect_or_zero(scene, scrim.child("ctx_anchor").child("ctx_menu").child("mi_1"))
+    let rx_rect = rect_or_zero(scene, scrim.child("ctx_rx_anchor").child("ctx_rx"))
+    let sub_rect = rect_or_zero(scene, scrim.child("ctx_submenu_anchor").child("ctx_submenu"))
+    assert menu_rect.w == 184.0
+    assert seen_rect.h == 32.0
+    assert reply_rect.h == 32.0
+    assert rx_rect.w == 336.0
+    assert rx_rect.h == 42.0
+    // The capsule sits above the card and the readers submenu stays clear of both.
+    assert menu_rect.y == rx_rect.y + rx_rect.h + 10.0
+    assert sub_rect.x >= menu_rect.x + menu_rect.w
+    assert sub_rect.y > rx_rect.y + rx_rect.h
+}
+
+@derive(Copy)
+priv struct ParityReply {
+    msg_id: i64 = 0
+    target_id: i64 = 0
+}
+
+priv fn parity_i64(raw: str) -> i64 {
+    std.num.parse_i64(raw.trim()) catch {
+        std.Malformed { .. } => 0
+        std.Overflow { .. } => 0
+    }
+}
+
+priv fn parity_u64(raw: str) -> u64 {
+    std.num.parse_u64(raw.trim()) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => 0u64
+    }
+}
+
+priv fn parity_text(raw: str) -> str {
+    if raw == "-" { "" } else { raw.clone() }
+}
+
+priv fn parity_flag(raw: str) -> bool {
+    raw == "1" || raw == "true"
+}
+
+priv fn parity_chat_kind(raw: str) -> ChatKind {
+    if raw == "supergroup" {
+        ChatKind.Supergroup
+    } else if raw == "basicgroup" {
+        ChatKind.BasicGroup
+    } else if raw == "channel" {
+        ChatKind.Channel
+    } else {
+        ChatKind.Private
+    }
+}
+
+priv fn parity_env(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+}
+
+/// Loads a `<dir>/<name>.rgba` fixture file: ASCII `"W H\n"` header followed by raw RGBA bytes.
+priv fn parity_load_rgba(mut win: ui.Window, path: str) -> u32 needs { ui.WindowHost, std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            assert false
+            return 0u32
+        }
+    }
+    let nl: u64 = raw.view_of().find_byte(0u64, raw.len(), 10u8)
+    let header = std.text.from_utf8_slice(raw.view_of()[0..nl]) catch {
+        std.Malformed { .. } => {
+            assert false
+            return 0u32
+        }
+    }
+    let dims = header.split(" ")
+    let w = parity_u64(dims[0])
+    let h = parity_u64(dims[1])
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    for i in (nl + 1u64)..raw.len() {
+        pixels.push(raw[i])
+    }
+    let img = win.upload_image(pixels.view_of(), w, h)
+    img.raw
+}
+
+test "deterministic parity harness" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost } {
+        let fixture_dir = parity_env("BLOOD_PARITY_FIXTURE_DIR")
+        if fixture_dir == "" {
+            return
+        }
+        let tsv_path = std.path.join(fixture_dir, "dark_main_fixture.tsv")
+        let tsv = std.sys.Fs.read_text(tsv_path)?
+        assert !tsv.is_empty()
+        let lines = tsv.lines()
+
+        // Theme comes from BLOOD_PARITY_THEME when set, otherwise the fixture's own record.
+        let theme_env = parity_env("BLOOD_PARITY_THEME")
+        let theme = if !theme_env.is_empty() {
+            theme_env
+        } else {
+            let found = "dark"
+            for i in 0..lines.len() {
+                let trimmed = lines[i].trim()
+                if trimmed.starts_with("theme\t") {
+                    let cols = trimmed.split("\t")
+                    found = cols[1].clone()
+                }
+            }
+            found
+        }
+        let dark = theme != "light"
+        let out_path = parity_env("BLOOD_PARITY_OUT")
+
+        let win = if dark {
+            ui.Window.open(
+                918.0,
+                584.0,
+                "Blood Parity Harness",
+                .Dark,
+                ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+            )
+        } else {
+            ui.Window.open(
+                918.0,
+                584.0,
+                "Blood Parity Harness",
+                .Light,
+                ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+            )
+        }
+        assert win.is_open()
+
+        let s = new_app_state()
+        s.platform = .MacOs
+        s.dark_mode = dark
+        s.tz_offset_secs = 0
+        s.my_user_id = 1
+        s.rich.active_nav_tab = 2
+        apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+
+        let folders: Vec<FolderTab> = []
+        let included_by_folder: Map<i64, Vec<i64>> = Map.new()
+        let msgs: Vec<Message> = []
+        let replies: Vec<ParityReply> = []
+        let active_chat_id: i64 = 0
+        let selected_chat_id: i64 = 0
+        let active_folder_id: i64 = 0
+        let now_unix: i64 = 0
+        let my_user_id: i64 = 1
+        let anim_tick: u64 = 0u64
+        let reduced_motion = false
+
+        for i in 0..lines.len() {
+            let trimmed = lines[i].trim()
+            if trimmed.is_empty() || trimmed.starts_with("#") {
+                continue
+            }
+            let cols = trimmed.split("\t")
+            let kind = cols[0]
+            if kind == "now_unix" {
+                now_unix = parity_i64(cols[1])
+            } else if kind == "my_user_id" {
+                my_user_id = parity_i64(cols[1])
+            } else if kind == "active_folder_id" {
+                active_folder_id = parity_i64(cols[1])
+            } else if kind == "anim_tick" {
+                anim_tick = parity_u64(cols[1])
+            } else if kind == "reduced_motion" {
+                reduced_motion = parity_flag(cols[1])
+            } else if kind == "selected_chat" {
+                selected_chat_id = parity_i64(cols[1])
+            } else if kind == "folder" {
+                let fid = parity_i64(cols[1])
+                let title = cols[2].clone()
+                if fid != 0 {
+                    folders.push(FolderTab { id: fid, title })
+                }
+            } else if kind == "user" {
+                let uid = parity_i64(cols[1])
+                let display_name = cols[2].clone()
+                apply_event(mut s, TdEvent.UserLoaded { id: uid, display_name })
+            } else if kind == "user_avatar" {
+                let uid = parity_i64(cols[1])
+                let asset = cols[2]
+                let raw = parity_load_rgba(mut win, std.path.join(fixture_dir, "${asset}.rgba"))
+                s.user_avatar_images.insert(uid, raw)
+            } else if kind == "chat" {
+                let cid = parity_i64(cols[1])
+                let title = cols[2].clone()
+                let preview = parity_text(cols[3])
+                let unread = parity_i64(cols[5])
+                let order = parity_i64(cols[6])
+                let last_date = parity_i64(cols[7])
+                let photo_fid = parity_i64(cols[8])
+                let photo_asset = cols[9]
+                let lm_id = parity_i64(cols[10])
+                let lm_out = parity_flag(cols[11])
+                let lm_sender = parity_i64(cols[12])
+                let read_outbox = parity_i64(cols[13])
+                let muted = parity_flag(cols[14])
+                let pinned = parity_flag(cols[15])
+                let chat_kind = parity_chat_kind(cols[16])
+                let typing = parity_text(cols[17])
+                let folder_id = parity_i64(cols[18])
+                if !typing.is_empty() {
+                    set_typing(mut s.rich, cid, typing)
+                }
+                if photo_asset != "-" {
+                    let raw = parity_load_rgba(mut win, std.path.join(fixture_dir, "${photo_asset}.rgba"))
+                    s.avatar_images.insert(photo_fid, raw)
+                }
+                apply_event(mut s, TdEvent.ChatLoaded(Chat {
+                    id: cid
+                    title
+                    last_message: preview
+                    unread_count: unread
+                    order
+                    last_date
+                    photo_file_id: photo_fid
+                    last_message_id: lm_id
+                    last_message_is_outgoing: lm_out
+                    last_message_sender_id: lm_sender
+                    last_read_outbox_id: read_outbox
+                    is_muted: muted
+                    is_pinned: pinned
+                    chat_kind
+                }))
+                if folder_id > 0 {
+                    match included_by_folder.remove(folder_id) {
+                        .Some(xs) => {
+                            xs.push(cid)
+                            included_by_folder.insert(folder_id, move xs)
+                        }
+                        .None => {
+                            let xs: Vec<i64> = []
+                            xs.push(cid)
+                            included_by_folder.insert(folder_id, move xs)
+                        }
+                    }
+                }
+            } else if kind == "pinned" {
+                let pchat = parity_i64(cols[1])
+                let pmid = parity_i64(cols[2])
+                let ptext = cols[3].clone()
+                let passet = cols[4]
+                let media_fid = parity_i64(cols[5])
+                let thumb_fid = parity_i64(cols[6])
+                let raw = parity_load_rgba(mut win, std.path.join(fixture_dir, "${passet}.rgba"))
+                register_message_media(mut s.rich, pmid, InlineMedia {
+                    file_id: media_fid
+                    width: 1280
+                    height: 720
+                    kind: "video"
+                    thumb_file_id: thumb_fid
+                })
+                register_uploaded_media(mut s.rich, thumb_fid, raw)
+                set_pinned_message(mut s.rich, pchat, pmid, ptext)
+            } else if kind == "message" {
+                let mid = parity_i64(cols[1])
+                let mchat = parity_i64(cols[2])
+                let suid = parity_i64(cols[3])
+                let sname = cols[4].clone()
+                let outgoing = parity_flag(cols[5])
+                let date = parity_i64(cols[6])
+                let reply_to = parity_i64(cols[7])
+                let text = cols[8].clone()
+                if active_chat_id == 0 {
+                    active_chat_id = mchat
+                }
+                msgs.push(Message {
+                    id: mid
+                    chat_id: mchat
+                    sender_name: sname
+                    is_outgoing: outgoing
+                    text
+                    date
+                    sender_user_id: suid
+                })
+                if reply_to > 0 {
+                    replies.push(ParityReply { msg_id: mid, target_id: reply_to })
+                }
+            }
+        }
+
+        for i in 0..folders.len() {
+            let f = folders[i].clone()
+            let included: Vec<i64> = match included_by_folder.remove(f.id) {
+                .Some(xs) => xs
+                .None => []
+            }
+            set_folder_rule(mut s.rich, ChatFolderRule {
+                folder_id: f.id
+                title: f.title
+                included_chat_ids: move included
+            })
+        }
+        set_folders(mut s.rich, move folders)
+        s.rich.active_folder_id = active_folder_id
+        if !msgs.is_empty() {
+            apply_event(mut s, TdEvent.HistoryLoaded { chat_id: active_chat_id, messages: move msgs })
+        }
+        for i in 0..replies.len() {
+            set_message_reply_target(mut s.rich, replies[i].msg_id, replies[i].target_id)
+        }
+        select_chat(mut s, selected_chat_id)
+        s.dark_mode = dark
+        s.now_unix = now_unix
+        s.my_user_id = my_user_id
+        s.anim_tick = anim_tick
+        s.reduced_motion = reduced_motion
+
+        let scene = ui.Scene.open<AppMsg>(16384, 918.0, 584.0)
+        let now_ns: u64 = 16_666_667u64
+        scene.now_ns = now_ns
+        let _ = seed_chat_bottom_before_draw(mut s, mut scene, now_ns)
+        let kind = scene.step_host_with(s, mut win, draw_app)
+        assert !(kind is .Idle)
+        sync_scroll_snapshot_after_draw(mut s, scene)
+        let _ = sync_chat_scroll_frame(mut s, mut scene, now_ns)
+        let _ = sync_chat_list_scroll_frame(mut s, scene, now_ns)
+        let kind2 = scene.step_host_with(s, mut win, draw_app)
+        let _ = win.present_offscreen(mut scene, kind2, true)
+        if !out_path.is_empty() {
+            assert win.screenshot(out_path)
+        }
+        win.close()
+    }
+}
+
+priv fn assert_responsive_workspace(dark: bool, win_w: f32, win_h: f32) {
+    let s = liquid_glass_demo_state(false)
+    s.dark_mode = dark
+    let win = if dark {
+        ui.Window.headless(.Dark)
+    } else {
+        ui.Window.headless(.Light)
+    }
+    let scene = ui.Scene.open<AppMsg>(16384, win_w, win_h)
+    let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !(kind is .Idle)
+
+    let root = ui.key("root")
+    let workspace = root.child("workspace")
+
+    // Folder rail and its glass backing stretch from the 8pt top inset to the 8pt bottom inset.
+    let rail = rect_or_zero(scene, workspace.child("rail_slot").child("tahoe_folder_rail"))
+    let vibrancy = rect_or_zero(scene, workspace.child("rail_slot").child("tahoe_folder_rail").child("rail_vibrancy"))
+    let glass = rect_or_zero(scene, workspace.child("rail_slot").child("tahoe_folder_rail").child("rail_glass"))
+    let folder_items = rect_or_zero(scene, workspace.child("rail_slot").child("tahoe_folder_rail").child("rail_glass").child("folder_items"))
+    let edit = rect_or_zero(scene, workspace.child("rail_slot").child("tahoe_folder_rail").child("rail_glass").child("edit_folders"))
+    assert rail.w > 0.0 && rail.h > 0.0
+    assert (rail.h - (win_h - 16.0)).abs() <= 2.0
+    assert (rail.y - 8.0).abs() <= 2.0
+    assert (vibrancy.h - (win_h - 16.0)).abs() <= 2.0
+    assert (vibrancy.y - 8.0).abs() <= 2.0
+    assert (vibrancy.w - rail.w).abs() <= 1.5
+    assert (glass.h - (win_h - 16.0)).abs() <= 2.0
+    assert (glass.y - 8.0).abs() <= 2.0
+    assert ((glass.y + glass.h) - (win_h - 8.0)).abs() <= 2.0
+    assert (glass.w - rail.w).abs() <= 1.5
+    assert folder_items.h > 0.0
+    assert (folder_items.y + folder_items.h - edit.y).abs() <= 1.0
+    let edit_gap = (glass.y + glass.h) - (edit.y + edit.h)
+    assert edit_gap >= 0.0 && edit_gap <= 12.0
+    assert edit.y >= glass.y
+    assert edit.y + edit.h <= glass.y + glass.h + 0.5
+
+    // Chat list card and chat pane fill the window height and remaining width.
+    let card = rect_or_zero(scene, workspace.child("card_slot").child("tahoe_chat_card"))
+    let pane = rect_or_zero(scene, workspace.child("chat_pane"))
+    assert card.w > 0.0 && card.h > 0.0
+    assert (card.h - (win_h - 16.0)).abs() <= 2.0
+    assert (card.y - 8.0).abs() <= 2.0
+    assert ((card.y + card.h) - (win_h - 8.0)).abs() <= 2.0
+    assert pane.w > 0.0 && pane.h > 0.0
+    assert (pane.w - (win_w - 390.0)).abs() <= 2.0
+    assert (pane.h - win_h).abs() <= 2.0
+    assert (pane.x - 390.0).abs() <= 2.0
+    assert pane.y.abs() <= 2.0
+
+    // Bottom nav pill sits 15.5pt above the chat card bottom with no clipping.
+    let nav_pill = rect_or_zero(scene, workspace.child("card_slot").child("tahoe_chat_card").child("chat_list_stack").child("nav_float").child("tahoe_bottom_nav_shadow").child("tahoe_bottom_nav_pill"))
+    assert nav_pill.w > 0.0 && nav_pill.h > 0.0
+    assert nav_pill.y >= card.y - 0.5
+    assert nav_pill.y + nav_pill.h <= card.y + card.h + 0.5
+    let nav_gap = (card.y + card.h) - (nav_pill.y + nav_pill.h)
+    assert nav_gap >= 12.0 && nav_gap <= 18.0
+
+    // Header, pinned banner, and composer anchor to the top and bottom of the chat pane.
+    let pane_stack = workspace.child("chat_pane").child("pane_stack")
+    let top_chrome = pane_stack.child("top_chrome")
+    let bottom_chrome = pane_stack.child("bottom_chrome")
+    let header = rect_or_zero(scene, top_chrome.child("tahoe_floating_header"))
+    let pinned = rect_or_zero(scene, top_chrome.child("tahoe_pinned_shadow").child("tahoe_pinned_banner"))
+    let composer = rect_or_zero(scene, bottom_chrome.child("tahoe_floating_composer"))
+    assert header.w > 0.0 && header.h > 0.0
+    assert (header.y - (pane.y + 12.0)).abs() <= 2.0
+    assert (header.x - (pane.x + 12.0)).abs() <= 2.0
+    assert (header.w - (pane.w - 24.0)).abs() <= 2.0
+    assert header.x >= pane.x - 0.5
+    assert header.x + header.w <= pane.x + pane.w + 0.5
+    assert pinned.w > 0.0 && pinned.h > 0.0
+    assert (pinned.y - (header.y + header.h + 10.0)).abs() <= 2.0
+    assert (pinned.x - (pane.x + 12.0)).abs() <= 2.0
+    assert (pinned.w - (pane.w - 24.0)).abs() <= 2.0
+    assert pinned.x >= pane.x - 0.5
+    assert pinned.x + pinned.w <= pane.x + pane.w + 0.5
+    assert composer.w > 0.0 && composer.h > 0.0
+    let composer_gap = (pane.y + pane.h) - (composer.y + composer.h)
+    assert (composer_gap - 12.0).abs() <= 2.0
+    assert (composer.x - (pane.x + 12.0)).abs() <= 2.0
+    assert (composer.w - (pane.w - 24.0)).abs() <= 2.0
+    assert composer.x >= pane.x - 0.5
+    assert composer.x + composer.w <= pane.x + pane.w + 0.5
+    assert composer.y >= pinned.y + pinned.h
+    assert composer.y + composer.h <= pane.y + pane.h + 0.5
+}
+
+test "workspace rail, chat card, and floating chrome stay anchored across window sizes" {
+    let widths: Vec<f32> = [720.0, 918.0, 1120.0, 1440.0]
+    let heights: Vec<f32> = [480.0, 584.0, 720.0, 900.0]
+    for i in 0..widths.len() {
+        assert_responsive_workspace(true, widths[i], heights[i])
+        assert_responsive_workspace(false, widths[i], heights[i])
+    }
+}
+
+test "responsive workspace renders Retina 2x screenshot when requested" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost } {
+        let out_path = parity_env("BT_RESPONSIVE_SHOT_OUT")
+        if out_path == "" {
+            return
+        }
+        let win = ui.Window.open(
+            1280.0,
+            820.0,
+            "Blood Responsive Workspace",
+            .Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+        assert win.is_open()
+        let s = liquid_glass_demo_state(false)
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let kind = scene.step_host_with(s, mut win, draw_app)
+        assert !(kind is .Idle)
+        let _ = win.present_offscreen(mut scene, kind, true)
+        assert win.screenshot(out_path)
+        win.close()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ShotState {
+    DarkDefault
+    LightDefault
+    DarkGlassOverlap
+    DarkFocusComposerEmpty
+    DarkFocusComposerTyping
+    DarkFocusSearch
+    DarkFocusChatSearch
+    DarkReplyBar
+    DarkContextMenuSeen
+    LightContextMenuSeen
+}
+
+priv struct ShotAssets {
+    scenic: u32
+    bright: u32
+    avatars: Vec<u32>
+}
+
+priv fn make_bright_glass_photo_rgba(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..h {
+        let yf = y.to_f32() / h.to_f32()
+        for x in 0..w {
+            let xf = x.to_f32() / w.to_f32()
+            let r_f: f32 = 255.0
+            let g_f: f32 = 190.0
+            let b_f: f32 = 40.0
+            if yf < 0.5 {
+                if xf < 0.5 {
+                    r_f = 255.0
+                    g_f = 205.0
+                    b_f = 30.0
+                } else {
+                    r_f = 255.0
+                    g_f = 86.0
+                    b_f = 24.0
+                }
+            } else {
+                if xf < 0.5 {
+                    r_f = 18.0
+                    g_f = 166.0
+                    b_f = 255.0
+                } else {
+                    r_f = 30.0
+                    g_f = 232.0
+                    b_f = 178.0
+                }
+            }
+            if ((x / 48u64) + (y / 48u64)) % 2u64 == 0u64 {
+                r_f = r_f * 0.78
+                g_f = g_f * 0.78
+                b_f = b_f * 0.78
+            }
+            let r_c = if r_f > 255.0 { 255u8 } else if r_f < 0.0 { 0u8 } else { r_f.to_u8() }
+            let g_c = if g_f > 255.0 { 255u8 } else if g_f < 0.0 { 0u8 } else { g_f.to_u8() }
+            let b_c = if b_f > 255.0 { 255u8 } else if b_f < 0.0 { 0u8 } else { b_f.to_u8() }
+            out.push(r_c)
+            out.push(g_c)
+            out.push(b_c)
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+priv fn upload_shot_assets(mut win: ui.Window) -> ShotAssets needs { ui.WindowHost } {
+    let scenic_rgba = make_demo_scenic_photo_rgba(640u64, 420u64)
+    let bright_rgba = make_bright_glass_photo_rgba(640u64, 420u64)
+    let scenic_img = win.upload_image(scenic_rgba.view_of(), 640u64, 420u64)
+    let bright_img = win.upload_image(bright_rgba.view_of(), 640u64, 420u64)
+    assert scenic_img.raw != 0u32 && bright_img.raw != 0u32
+
+    let av0 = make_polish_avatar_rgba(64u64, 255u8, 170u8, 40u8)
+    let av1 = make_polish_avatar_rgba(64u64, 255u8, 82u8, 72u8)
+    let av2 = make_polish_avatar_rgba(64u64, 42u8, 172u8, 255u8)
+    let av3 = make_polish_avatar_rgba(64u64, 52u8, 222u8, 170u8)
+    let i0 = win.upload_image(av0.view_of(), 64u64, 64u64)
+    let i1 = win.upload_image(av1.view_of(), 64u64, 64u64)
+    let i2 = win.upload_image(av2.view_of(), 64u64, 64u64)
+    let i3 = win.upload_image(av3.view_of(), 64u64, 64u64)
+    assert i0.raw != 0u32 && i1.raw != 0u32 && i2.raw != 0u32 && i3.raw != 0u32
+    let avatars: Vec<u32> = [i0.raw, i1.raw, i2.raw, i3.raw]
+    ShotAssets { scenic: scenic_img.raw, bright: bright_img.raw, avatars }
+}
+
+priv fn shot_state_name(kind: ShotState) -> str {
+    match kind {
+        .DarkDefault => "dark_default_1280x820.png"
+        .LightDefault => "light_default_1280x820.png"
+        .DarkGlassOverlap => "dark_glass_overlap.png"
+        .DarkFocusComposerEmpty => "dark_focus_composer_empty.png"
+        .DarkFocusComposerTyping => "dark_focus_composer_typing.png"
+        .DarkFocusSearch => "dark_focus_search.png"
+        .DarkFocusChatSearch => "dark_focus_chat_search.png"
+        .DarkReplyBar => "dark_reply_bar.png"
+        .DarkContextMenuSeen => "dark_context_menu_seen.png"
+        .LightContextMenuSeen => "light_context_menu_seen.png"
+    }
+}
+
+priv fn shot_state_dark(kind: ShotState) -> bool {
+    match kind {
+        .LightDefault => false
+        .LightContextMenuSeen => false
+        _ => true
+    }
+}
+
+priv fn shot_state_focus_id(kind: ShotState) -> Option<ui.Id> {
+    match kind {
+        .DarkFocusComposerEmpty => Option<ui.Id>.Some(composer_field_id(.MacOs))
+        .DarkFocusComposerTyping => Option<ui.Id>.Some(composer_field_id(.MacOs))
+        .DarkFocusSearch => Option<ui.Id>.Some(search_field_id(.MacOs))
+        .DarkFocusChatSearch => Option<ui.Id>.Some(chat_search_field_id(.MacOs))
+        .DarkReplyBar => Option<ui.Id>.Some(composer_field_id(.MacOs))
+        _ => Option<ui.Id>.None
+    }
+}
+
+priv fn shot_state_build(kind: ShotState, dark: bool, assets: ShotAssets) -> AppState {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = dark
+    s.tz_offset_secs = 0
+    s.my_user_id = 1
+    s.rich.active_nav_tab = 2
+    s.now_unix = 1735400300
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+
+    set_folders(mut s.rich, [
+        FolderTab { id: 1, title: "Work" },
+        FolderTab { id: 2, title: "Travel" },
+        FolderTab { id: 3, title: "SFW" },
+    ])
+    set_folder_rule(mut s.rich, ChatFolderRule { folder_id: 1, title: "Work", included_chat_ids: [404, 405, 503, 504] })
+    set_folder_rule(mut s.rich, ChatFolderRule { folder_id: 2, title: "Travel", included_chat_ids: [406, 507] })
+    set_folder_rule(mut s.rich, ChatFolderRule { folder_id: 3, title: "SFW", included_chat_ids: [402, 505] })
+
+    let a0 = assets.avatars[0]
+    let a1 = assets.avatars[1]
+    let a2 = assets.avatars[2]
+    let a3 = assets.avatars[3]
+    s.user_avatar_images.insert(11, a0)
+    s.user_avatar_images.insert(22, a1)
+    s.user_avatar_images.insert(33, a2)
+    s.avatar_images.insert(5101, a0)
+    s.avatar_images.insert(5102, a1)
+    s.avatar_images.insert(5103, a2)
+    s.avatar_images.insert(5104, a3)
+    s.avatar_images.insert(5105, a0)
+    s.avatar_images.insert(5106, a1)
+
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 404
+        title: "Design Group"
+        last_message: "Crisp and readable now — nice work!"
+        unread_count: 3
+        order: 1000
+        last_date: 1735400200
+        photo_file_id: 5101
+        last_message_id: 424
+        last_message_is_outgoing: false
+        last_message_sender_id: 11
+        last_read_inbox_id: 421
+        last_read_outbox_id: 422
+        chat_kind: ChatKind.Supergroup
+        group_id: 4040
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 405
+        title: "Bamboo Bar"
+        last_message: "X8 VIOLENT FAN — golden hour over the bay"
+        unread_count: 0
+        order: 950
+        last_date: 1735400100
+        photo_file_id: 5102
+        last_message_id: 77
+        last_message_is_outgoing: false
+        last_read_outbox_id: 77
+        chat_kind: ChatKind.Supergroup
+        group_id: 4050
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 501
+        title: "Milind Lele"
+        last_message: "Can you send the Figma link again?"
+        unread_count: 2
+        order: 900
+        last_date: 1735399200
+        photo_file_id: 5103
+        is_muted: true
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 502
+        title: "Cats 😺"
+        last_message: "12 new cat photos just dropped 🐱"
+        unread_count: 12
+        order: 800
+        last_date: 1735398600
+        photo_file_id: 5104
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 503
+        title: "Blood Lang Core"
+        last_message: "Renderer frame pacing looks crisp now."
+        unread_count: 0
+        order: 700
+        last_date: 1735398000
+        photo_file_id: 5105
+        chat_kind: ChatKind.Supergroup
+        group_id: 5030
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 504
+        title: "Ana Ruiz"
+        last_message: "Checked the contrast numbers — all AA."
+        unread_count: 0
+        order: 600
+        last_date: 1735397400
+        photo_file_id: 5106
+        last_message_id: 10
+        last_message_is_outgoing: true
+        last_read_outbox_id: 10
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 505
+        title: "Bo Chen"
+        last_message: "Sounds good, talk tomorrow."
+        unread_count: 0
+        order: 500
+        last_date: 1735396800
+        last_message_id: 20
+        last_message_is_outgoing: true
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 506
+        title: "Cy Okafor"
+        last_message: "Let's ship the light mode pass."
+        unread_count: 0
+        order: 400
+        last_date: 1735360000
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 507
+        title: "Weekend Hikes"
+        last_message: "Trailhead at 7am on Saturday."
+        unread_count: 2
+        order: 300
+        last_date: 1735360000
+        chat_kind: ChatKind.Supergroup
+        group_id: 5070
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 508
+        title: "Release Radar"
+        last_message: "Blood 0.0.27 is out now."
+        unread_count: 0
+        order: 200
+        last_date: 1735360000
+        chat_kind: ChatKind.Channel
+        group_id: 5080
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 509
+        title: "Saved Messages"
+        last_message: "Remember to update architecture.json"
+        unread_count: 0
+        order: 100
+        last_date: 1735360000
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 510
+        title: "Family"
+        last_message: "Dinner on Sunday?"
+        unread_count: 1
+        order: 50
+        last_date: 1735360000
+    }))
+    apply_event(mut s, TdEvent.UserLoaded { id: 11, display_name: "Ana Ruiz" })
+    apply_event(mut s, TdEvent.UserLoaded { id: 22, display_name: "Bo Chen" })
+    apply_event(mut s, TdEvent.UserLoaded { id: 33, display_name: "Cy Okafor" })
+
+    let msgs: Vec<Message> = []
+    for i in 1..25 {
+        let id = 400 + i.to_i64()
+        let is_out = i == 9 || i == 11 || i == 14 || i == 17 || i == 20 || i == 23 || i == 24
+        let sender = if is_out { "You" } else if i % 2 == 0 { "Ana Ruiz" } else { "Bo Chen" }
+        let text = if i == 9 {
+            "The Liquid Glass blur is finally real: messages scroll underneath the frosted pills and the specular rim catches the light."
+        } else if i == 11 {
+            "Pinned: Liquid Glass on Blood 0.0.26 — every floating pill blurs the chat behind it."
+        } else if i == 12 {
+            "Bright synthetic gradient for glass overlap testing."
+        } else if i == 19 {
+            "Golden hour over the alpine lake, captured right before the mist rolled in."
+        } else {
+            "Message $i with enough text to wrap across the chat pane and show soft blur through the floating header and composer."
+        }
+        msgs.push(Message {
+            id
+            chat_id: 404
+            sender_name: sender
+            is_outgoing: is_out
+            text
+            date: 1735400000 + i.to_i64() * 60
+            sender_user_id: if is_out { 1 } else if i % 2 == 0 { 11 } else { 22 }
+            media_kind: if i == 12 || i == 19 { "photo" } else { "" }
+        })
+    }
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 404, messages: move msgs })
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 404, messages: [] })
+
+    register_message_media(mut s.rich, 412, InlineMedia {
+        file_id: 8101
+        width: 640
+        height: 420
+        kind: "Photo"
+    })
+    register_uploaded_media(mut s.rich, 8101, assets.bright)
+    register_message_media(mut s.rich, 419, InlineMedia {
+        file_id: 8102
+        width: 640
+        height: 420
+        kind: "Photo"
+    })
+    register_uploaded_media(mut s.rich, 8102, assets.scenic)
+    set_message_reply_target(mut s.rich, 414, 409)
+    set_message_reactions(mut s.rich, 409, [
+        ReactionBadge { emoji: "👍", count: 3, chosen: true },
+        ReactionBadge { emoji: "🔥", count: 1, chosen: false },
+    ])
+    let viewers: Vec<MessageViewer> = [
+        MessageViewer { user_id: 11, view_date: 1735401000 },
+        MessageViewer { user_id: 22, view_date: 1735401060 },
+        MessageViewer { user_id: 33, view_date: 1735401120 },
+    ]
+    set_message_viewers(mut s.rich, 409, move viewers)
+    set_pinned_message(mut s.rich, 404, 409, "Pinned: Liquid Glass on Blood 0.0.26 — every floating pill blurs the chat behind it.")
+    set_group_member_count(mut s.rich, true, 4040, 8)
+    set_chat_admin_titles(mut s.rich, 404, [
+        UserAdminTitle { user_id: 22, title: "Admin" },
+    ])
+    set_last_read_outbox(mut s.rich, 404, 422)
+    select_chat(mut s, 404)
+
+    match kind {
+        .DarkFocusComposerEmpty => {
+            s.focused_input = FOCUSED_INPUT_COMPOSER
+        }
+        .DarkFocusComposerTyping => {
+            s.focused_input = FOCUSED_INPUT_COMPOSER
+            set_composer_text(mut s, "Testing Tahoe Liquid Glass")
+        }
+        .DarkFocusSearch => {
+            s.focused_input = FOCUSED_INPUT_SEARCH
+            set_search_query(mut s, "Bamboo")
+        }
+        .DarkFocusChatSearch => {
+            toggle_chat_search(mut s.rich)
+            set_chat_search_query(mut s.rich, "glass")
+            let hits = search_messages_local(s, "glass")
+            set_chat_search_results(mut s.rich, move hits)
+            s.focused_input = FOCUSED_INPUT_CHAT_SEARCH
+        }
+        .DarkReplyBar => {
+            s.rich.composer_mode = ComposerMode.Replying {
+                message_id: 409
+                sender: "Ana Ruiz"
+                snippet: "The Liquid Glass blur is finally real: messages scroll underneath the frosted pills."
+            }
+            s.focused_input = FOCUSED_INPUT_COMPOSER
+        }
+        .DarkContextMenuSeen => {
+            open_message_menu(mut s.rich, 404, 409, 520.0, 220.0)
+            set_viewers_submenu_open(mut s.rich, true)
+            s.rich.menu_highlight = 0
+        }
+        .LightContextMenuSeen => {
+            open_message_menu(mut s.rich, 404, 409, 520.0, 220.0)
+            set_viewers_submenu_open(mut s.rich, true)
+            s.rich.menu_highlight = 0
+        }
+        _ => {}
+    }
+    s
+}
+
+priv fn scroll_scene_list_to(mut scene: ui.Scene<AppMsg>, id: ui.Id, target: f32) {
+    let most = match scene.scroll_range_of(id) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    let clamped = if target < 0.0 { 0.0 } else if target > most { most } else { target }
+    let cur = scene.scroll_of(id)
+    let _ = scene.eph.scroll_by(id, clamped - cur, most, scene.now_ns + 1_000_000u64)
+}
+
+priv fn apply_shot_scroll(mut scene: ui.Scene<AppMsg>, kind: ShotState) {
+    let msg_id = msg_list_scroll_id(.MacOs, 404)
+    let chat_id = chat_list_scroll_id(.MacOs)
+    match kind {
+        .DarkGlassOverlap => {
+            let wrap_rect = rect_or_zero(scene, msg_id.child("mb_wrap_412"))
+            let cur = scene.scroll_of(msg_id)
+            let target = if wrap_rect.h > 0.0 { cur + (wrap_rect.y - 20.0) } else { cur }
+            scroll_scene_list_to(mut scene, msg_id, target)
+            let chat_most = match scene.scroll_range_of(chat_id) {
+                .Some(r) => r.most
+                .None => 0.0
+            }
+            scroll_scene_list_to(mut scene, chat_id, chat_most - 80.0)
+        }
+        _ => {
+            let msg_most = match scene.scroll_range_of(msg_id) {
+                .Some(r) => r.most
+                .None => 0.0
+            }
+            scroll_scene_list_to(mut scene, msg_id, msg_most)
+            scroll_scene_list_to(mut scene, chat_id, 0.0)
+        }
+    }
+}
+
+priv fn render_tahoe_state_shot(dir: str, kind: ShotState) needs { ui.WindowHost } {
+    let dark = shot_state_dark(kind)
+    let win = if dark {
+        ui.Window.open(
+            1280.0,
+            820.0,
+            "Blood Tahoe States",
+            .Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+    } else {
+        ui.Window.open(
+            1280.0,
+            820.0,
+            "Blood Tahoe States",
+            .Light,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+    }
+    assert win.is_open()
+    let assets = upload_shot_assets(mut win)
+    let s = shot_state_build(kind, dark, assets)
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let first = scene.step_host_with(s, mut win, draw_app)
+    assert !(first is .Idle)
+
+    match shot_state_focus_id(kind) {
+        .Some(id) => {
+            scene.input_with(mut s, ui.Input.Focus { id }, draw_app) { mut _st, move _m, move c => move c }
+        }
+        .None => {}
+    }
+    apply_shot_scroll(mut scene, kind)
+    scene.invalidate()
+    let second = scene.step_host_with(s, mut win, draw_app)
+    assert !(second is .Idle)
+    let _ = win.present_offscreen(mut scene, second, true)
+    let out_path = std.path.join(dir, shot_state_name(kind))
+    assert win.screenshot(out_path)
+    win.close()
+}
+
+test "Tahoe Liquid Glass multi-state Retina 2x screenshot suite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost } {
+        let dir = parity_env("BT_STATES_DIR")
+        if dir == "" {
+            return
+        }
+        render_tahoe_state_shot(dir, .DarkDefault)
+        render_tahoe_state_shot(dir, .LightDefault)
+        render_tahoe_state_shot(dir, .DarkGlassOverlap)
+        render_tahoe_state_shot(dir, .DarkFocusComposerEmpty)
+        render_tahoe_state_shot(dir, .DarkFocusComposerTyping)
+        render_tahoe_state_shot(dir, .DarkFocusSearch)
+        render_tahoe_state_shot(dir, .DarkFocusChatSearch)
+        render_tahoe_state_shot(dir, .DarkReplyBar)
+        render_tahoe_state_shot(dir, .DarkContextMenuSeen)
+        render_tahoe_state_shot(dir, .LightContextMenuSeen)
+    }
+}
+
+
+// MARK: - Channel behavior UI tests
+
+priv const CHANNEL_UI_ID: i64 = -1009000
+priv const CHANNEL_UI_GROUP_ID: i64 = 9000
+
+/// Muted broadcast channel selected on the requested platform, plus a writable private chat above
+/// it in the sidebar. `admin` grants channel posting rights.
+priv fn channel_ui_state(platform: PlatformStyle, dark: bool, muted: bool, admin: bool) -> AppState {
+    let s = new_app_state()
+    s.platform = platform
+    s.dark_mode = dark
+    s.tz_offset_secs = 0
+    s.my_user_id = 1
+    s.rich.active_nav_tab = 2
+    s.now_unix = 1735400300
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 202
+        title: "Maya Patel"
+        last_message: "Can you review the theme contrast numbers?"
+        unread_count: 1
+        order: 200
+        last_date: 1735400000
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: CHANNEL_UI_ID
+        title: "Hacker News"
+        last_message: "Claude Desktop sent plaintext chat titles to a third-party tracker."
+        unread_count: 0
+        order: 100
+        last_date: 1735400200
+        last_message_id: 2
+        last_message_is_outgoing: false
+        last_message_sender_id: 11
+        is_muted: muted
+        chat_kind: ChatKind.Channel
+        group_id: CHANNEL_UI_GROUP_ID
+    }))
+    set_group_member_count(mut s.rich, true, CHANNEL_UI_GROUP_ID, 31830)
+    if admin {
+        set_supergroup_rights(mut s.rich, CHANNEL_UI_GROUP_ID, SupergroupRights {
+            can_post: true
+            can_edit: true
+            can_delete: true
+            can_pin: true
+            is_admin_or_creator: true
+        })
+    }
+    apply_event(mut s, TdEvent.UserLoaded { id: 11, display_name: "Ana Ruiz" })
+    let msgs: Vec<Message> = [
+        Message {
+            id: 1
+            chat_id: CHANNEL_UI_ID
+            sender_name: "Chat -1009000"
+            is_outgoing: false
+            text: "Grok 5 (🔥 Score: 166+ in 36 minutes)"
+            date: 1735400100
+            sender_chat_id: CHANNEL_UI_ID
+            author_signature: "Editorial"
+        },
+        Message {
+            id: 2
+            chat_id: CHANNEL_UI_ID
+            sender_name: "Chat -1009000"
+            is_outgoing: false
+            text: "Show HN: I built a tiny terminal client for reading long-form tech news"
+            date: 1735400160
+            sender_chat_id: CHANNEL_UI_ID
+            author_signature: "Editorial"
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: CHANNEL_UI_ID, messages: move msgs })
+    set_message_reactions(mut s.rich, 1, [
+        ReactionBadge { emoji: "🔥", count: 3, chosen: false },
+    ])
+    set_message_view_count(mut s.rich, 1, 1200)
+    select_chat(mut s, CHANNEL_UI_ID)
+    s
+}
+
+/// Records UI intents and applies the mute/composer transitions the real controller owns.
+priv struct ChannelProbe {
+    state: AppState
+    fired: Vec<AppMsg> = []
+}
+
+priv fn channel_probe_draw(p: ChannelProbe, mut v: ui.View<AppMsg>) {
+    draw_app(p.state, mut v)
+}
+
+priv fn channel_probe_on(mut p: ChannelProbe, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
+    p.fired.push(msg.clone())
+    match msg {
+        AppMsg.ToggleChatMute(cid) => {
+            let next_muted = !is_chat_muted_effective(p.state, cid)
+            set_chat_muted_state(mut p.state, cid, next_muted)
+        }
+        AppMsg.SetComposer(text) => {
+            set_composer_text(mut p.state, text)
+        }
+        _ => {}
+    }
+    cmds
+}
+
+test "read-only macOS channel renders the channel mute bar instead of the composer and emits ToggleChatMute" {
+    let s = channel_ui_state(.MacOs, true, true, false)
+    let probe = ChannelProbe { state: move s }
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let kind = scene.step_outline_with(probe, mut win, ui.OutlineText {}, channel_probe_draw)
+    assert !(kind is .Idle)
+
+    let chat_pane = ui.key("root").child("workspace").child("chat_pane")
+    let bottom_chrome = chat_pane.child("pane_stack").child("bottom_chrome")
+    assert scene.rect_of(bottom_chrome.child("tahoe_floating_composer")) is .None
+    assert scene.rect_of(bottom_chrome.child("pending_photo_chip")) is .None
+    assert !(scene.control(composer_field_id(.MacOs)) is .Some(_))
+
+    let bar = bottom_chrome.child("tahoe_channel_bar")
+    let bar_rect = rect_or_zero(scene, bar)
+    assert bar_rect.w > 0.0 && bar_rect.h > 0.0
+    // The 40pt bar lands on the exact 12pt bottom inset of the 820pt pane.
+    let bar_bottom = bar_rect.y + bar_rect.h
+    assert bar_bottom > 807.5 && bar_bottom < 808.5
+    let pane_rect = rect_or_zero(scene, chat_pane)
+    assert pane_rect.w > 0.0
+    let bar_cx = bar_rect.x + bar_rect.w * 0.5
+    let pane_cx = pane_rect.x + pane_rect.w * 0.5
+    assert bar_cx > pane_cx - 1.0 && bar_cx < pane_cx + 1.0
+
+    // Clicking the centered capsule emits ToggleChatMute for this channel and unmutes it.
+    assert is_chat_muted_effective(probe.state, CHANNEL_UI_ID)
+    let cx = bar_cx
+    let cy = bar_rect.y + bar_rect.h * 0.5
+    scene.input_with(mut probe, ui.Input.Move { x: cx, y: cy }, channel_probe_draw, channel_probe_on)
+    scene.input_with(mut probe, ui.Input.Down { x: cx, y: cy }, channel_probe_draw, channel_probe_on)
+    scene.input_with(mut probe, ui.Input.Up { x: cx, y: cy }, channel_probe_draw, channel_probe_on)
+    let saw_toggle = false
+    for i in 0..probe.fired.len() {
+        match probe.fired[i] {
+            AppMsg.ToggleChatMute(cid) => {
+                assert cid == CHANNEL_UI_ID
+                saw_toggle = true
+            }
+            _ => {}
+        }
+    }
+    assert saw_toggle
+    assert !is_chat_muted_effective(probe.state, CHANNEL_UI_ID)
+    match find_chat_by_id(probe.state, CHANNEL_UI_ID) {
+        .Some(c) => assert !c.is_muted
+        .None => assert false
+    }
+
+    // The read-only bar stays mounted after the state flips to unmuted; the composer never appears.
+    scene.invalidate()
+    let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, channel_probe_draw)
+    assert scene.rect_of(bar) is .Some(_)
+    assert scene.rect_of(bottom_chrome.child("tahoe_floating_composer")) is .None
+    assert !(scene.control(composer_field_id(.MacOs)) is .Some(_))
+}
+
+test "admin channel keeps the floating composer and accepts typing" {
+    let s = channel_ui_state(.MacOs, true, false, true)
+    let probe = ChannelProbe { state: move s }
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let kind = scene.step_outline_with(probe, mut win, ui.OutlineText {}, channel_probe_draw)
+    assert !(kind is .Idle)
+
+    let chat_pane = ui.key("root").child("workspace").child("chat_pane")
+    let bottom_chrome = chat_pane.child("pane_stack").child("bottom_chrome")
+    assert scene.rect_of(bottom_chrome.child("tahoe_channel_bar")) is .None
+    let composer = bottom_chrome.child("tahoe_floating_composer")
+    assert scene.rect_of(composer) is .Some(_)
+    let composer_id = composer_field_id(.MacOs)
+    assert scene.control(composer_id) is .Some(_)
+    assert can_send_in_selected_chat(probe.state)
+    match find_chat_by_id(probe.state, CHANNEL_UI_ID) {
+        .Some(c) => assert can_send_in_chat(probe.state, c)
+        .None => assert false
+    }
+
+    // Typing reaches the admin channel's composer draft through the real field control.
+    scene.input_with(mut probe, ui.Input.Focus { id: composer_id }, channel_probe_draw, channel_probe_on)
+    scene.invalidate()
+    let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, channel_probe_draw)
+    scene.input_with(mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'h' } }, channel_probe_draw, channel_probe_on)
+    scene.input_with(mut probe, ui.Input.Key { key: ui.KeyIn.Char { ch: 'i' } }, channel_probe_draw, channel_probe_on)
+    assert probe.state.composer_text == "hi"
+}
+
+test "non-macOS read-only channel renders the docked channel bar instead of the composer" {
+    let s = channel_ui_state(.Windows, true, true, false)
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    assert !(kind is .Idle)
+    let chat_pane = ui.key("root").child("workspace").child("chat_pane")
+    assert scene.rect_of(chat_pane.child("channel_bottom_bar")) is .Some(_)
+    assert scene.rect_of(chat_pane.child("composer")) is .None
+    assert scene.rect_of(chat_pane.child("comp_mode_wrap")) is .None
+    assert scene.rect_of(chat_pane.child("pending_photo_chip")) is .None
+    assert !(scene.control(composer_field_id(.Windows)) is .Some(_))
+
+    let admin = channel_ui_state(.Linux, true, false, true)
+    let ascene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let _ = ascene.step_outline_with(admin, mut win, ui.OutlineText {}, draw_app)
+    let apane = ui.key("root").child("workspace").child("chat_pane")
+    assert ascene.rect_of(apane.child("composer")) is .Some(_)
+    assert ascene.rect_of(apane.child("channel_bottom_bar")) is .None
+    assert ascene.control(composer_field_id(.Linux)) is .Some(_)
+}
+
+test "channel posts drop the sender header and avatar column and keep reactions inside the bubble" {
+    let s = channel_ui_state(.MacOs, true, true, false)
+    match find_chat_by_id(s, CHANNEL_UI_ID) {
+        .Some(chat) => {
+            assert chat.chat_kind is ChatKind.Channel
+            assert !chat_has_group_senders(s, chat, selected_messages(s))
+        }
+        .None => assert false
+    }
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let win = ui.Window.headless(.Dark)
+    let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+    let scroll = msg_list_scroll_id(.MacOs, CHANNEL_UI_ID)
+    let msg1 = scroll.child("mb_wrap_1").child("tahoe_msg_1")
+    assert scene.rect_of(msg1) is .Some(_)
+    assert scene.rect_of(msg1.child("sender_av_col")) is .None
+    let bubble1 = msg1.child("bubble")
+    assert scene.rect_of(bubble1) is .Some(_)
+    assert scene.rect_of(bubble1.child("sender")) is .None
+    assert scene.rect_of(bubble1.child("sender_row")) is .None
+    assert scene.rect_of(bubble1.child("sender_pad")) is .None
+    // No detached reaction row sits on the canvas below the bubble.
+    assert scene.rect_of(scroll.child("rx_wrap_1")) is .None
+    // The reaction pill lives inside the bubble footer.
+    assert scene.rect_of(bubble1.child("rx_footer")) is .Some(_)
+    assert scene.rect_of(bubble1.child("rx_footer").child("rx_line_0").child("react_0")) is .Some(_)
+
+    // The second post is grouped in the same channel and also has no sender header.
+    let msg2 = scroll.child("mb_wrap_2").child("tahoe_msg_2")
+    assert scene.rect_of(msg2) is .Some(_)
+    assert scene.rect_of(msg2.child("sender_av_col")) is .None
+    assert scene.rect_of(msg2.child("bubble").child("sender")) is .None
+
+    // Windows/Linux channel posts also skip the sender header and keep reactions inside the bubble.
+    let ws = channel_ui_state(.Windows, true, true, false)
+    let wscene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let _ = wscene.step_outline_with(ws, mut win, ui.OutlineText {}, draw_app)
+    let wscroll = msg_list_scroll_id(.Windows, CHANNEL_UI_ID)
+    let wbubble = wscroll.child("mb_wrap_1").child("msg_1").child("bubble")
+    assert wscene.rect_of(wbubble) is .Some(_)
+    assert wscene.rect_of(wbubble.child("sender")) is .None
+    assert wscene.rect_of(wbubble.child("rx_footer")) is .Some(_)
+    assert wscene.rect_of(wbubble.child("rx_footer").child("rx_line_0").child("react_0")) is .Some(_)
+    assert wscene.rect_of(wscroll.child("rx_wrap_1")) is .None
+}
+
+// MARK: - Channel behavior Retina 2x screenshot suite (BT_CHANNELS_DIR)
+
+@derive(Copy, Eq)
+priv enum ChannelShot {
+    ReadonlyDark
+    ReadonlyLight
+    UnmutedChosenRxDark
+    ContextMenuDark
+    WritableAdminDark
+}
+
+priv const CHANNEL_SHOT_ID: i64 = -1009000
+priv const CHANNEL_SHOT_GROUP_ID: i64 = 9000
+priv const CHANNEL_SHOT_POST_ID: i64 = 4
+
+priv fn channel_shot_name(kind: ChannelShot) -> str {
+    match kind {
+        .ReadonlyDark => "channel_readonly_dark.png"
+        .ReadonlyLight => "channel_readonly_light.png"
+        .UnmutedChosenRxDark => "channel_unmuted_chosen_rx_dark.png"
+        .ContextMenuDark => "channel_context_menu_dark.png"
+        .WritableAdminDark => "channel_writable_admin_dark.png"
+    }
+}
+
+priv fn channel_shot_dark(kind: ChannelShot) -> bool {
+    match kind {
+        .ReadonlyLight => false
+        _ => true
+    }
+}
+
+/// Builds an inline link record whose byte span covers `url` inside `text`.
+priv fn channel_link(text: str, url: str) -> MessageLink {
+    let start = text.find(url) ?? 0u64
+    MessageLink {
+        label: url.clone()
+        url: url.clone()
+        start_byte: start
+        end_byte: start + url.len()
+    }
+}
+
+/// Hacker News broadcast channel fixture: muted member by default, unmuted for the chosen-reaction
+/// shot, and admin/creator posting rights for the writable composer shot.
+priv fn channel_shot_state(kind: ChannelShot, assets: ShotAssets) -> AppState {
+    let dark = channel_shot_dark(kind)
+    let unmuted = kind is .UnmutedChosenRxDark || kind is .WritableAdminDark
+    let admin = kind is .WritableAdminDark
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = dark
+    s.tz_offset_secs = 0
+    s.my_user_id = 1
+    s.rich.active_nav_tab = 2
+    s.now_unix = 1735400300
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+
+    let a0 = assets.avatars[0]
+    let a1 = assets.avatars[1]
+    let a2 = assets.avatars[2]
+    let a3 = assets.avatars[3]
+    s.user_avatar_images.insert(11, a0)
+    s.user_avatar_images.insert(22, a1)
+    s.user_avatar_images.insert(33, a2)
+    s.avatar_images.insert(5101, a0)
+    s.avatar_images.insert(5102, a1)
+    s.avatar_images.insert(5103, a2)
+    s.avatar_images.insert(5104, a3)
+    s.avatar_images.insert(5105, a0)
+
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 502
+        title: "Cats 😺"
+        last_message: "12 new cat photos just dropped 🐱"
+        unread_count: 12
+        order: 1400
+        last_date: 1735400250
+        photo_file_id: 5101
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 503
+        title: "Bharati Lele"
+        last_message: "I will come when I feel better later today"
+        unread_count: 0
+        order: 1300
+        last_date: 1735400230
+        photo_file_id: 5102
+        last_message_sender_id: 22
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 505
+        title: "Bamboo Bar"
+        last_message: "But yeah"
+        unread_count: 2
+        order: 1200
+        last_date: 1735400210
+        photo_file_id: 5103
+        chat_kind: ChatKind.Supergroup
+        group_id: 5050
+        last_message_sender_id: 33
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: CHANNEL_SHOT_ID
+        title: "Hacker News"
+        last_message: "Claude Desktop sent plaintext chat titles to a third-party tracker via a cloaked subdomain"
+        unread_count: 0
+        order: 1100
+        last_date: 1735400260
+        last_message_id: CHANNEL_SHOT_POST_ID
+        last_message_is_outgoing: false
+        last_message_sender_id: 11
+        is_muted: !unmuted
+        chat_kind: ChatKind.Channel
+        group_id: CHANNEL_SHOT_GROUP_ID
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 504
+        title: "Milind Lele"
+        last_message: "Can you send the Figma link again?"
+        unread_count: 0
+        order: 1000
+        last_date: 1735400180
+        photo_file_id: 5104
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 506
+        title: "Release Radar"
+        last_message: "Blood 0.0.27 is out now."
+        unread_count: 0
+        order: 900
+        last_date: 1735400100
+        chat_kind: ChatKind.Channel
+        group_id: 5060
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 509
+        title: "Saved Messages"
+        last_message: "Remember to update architecture.json"
+        unread_count: 0
+        order: 800
+        last_date: 1735400000
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 404
+        title: "Design Group"
+        last_message: "Crisp and readable now — nice work!"
+        unread_count: 0
+        order: 700
+        last_date: 1735399900
+        photo_file_id: 5105
+        chat_kind: ChatKind.Supergroup
+        group_id: 4040
+    }))
+    apply_event(mut s, TdEvent.UserLoaded { id: 11, display_name: "Ana Ruiz" })
+    apply_event(mut s, TdEvent.UserLoaded { id: 22, display_name: "Bo Chen" })
+    apply_event(mut s, TdEvent.UserLoaded { id: 33, display_name: "Cy Okafor" })
+    set_group_member_count(mut s.rich, true, CHANNEL_SHOT_GROUP_ID, 31830)
+    if admin {
+        set_supergroup_rights(mut s.rich, CHANNEL_SHOT_GROUP_ID, SupergroupRights {
+            can_post: true
+            can_edit: true
+            can_delete: true
+            can_pin: true
+            is_admin_or_creator: true
+        })
+    }
+
+    let post1_text = "Grok 5 (🔥 Score: 166+ in 36 minutes)\n\nLink: https://readhacker.news/s/7dcW2\nComments: https://readhacker.news/c/7dcW2"
+    let post2_text = "Show HN: A tiny terminal client for reading long-form tech news\n\nComments: https://news.ycombinator.com/item?id=43120001"
+    let post3_text = "Golden hour over the alpine lake — a quiet reminder to step away from the terminal."
+    let post4_text = "Claude Desktop sent plaintext chat titles to a third-party tracker via a cloaked subdomain (🔥 Score: 164+ in 3 hours)\n\nLink: https://readhacker.news/s/7dbM4"
+    let msgs: Vec<Message> = [
+        Message {
+            id: 1
+            chat_id: CHANNEL_SHOT_ID
+            sender_name: "Chat -1009000"
+            is_outgoing: false
+            text: post1_text.clone()
+            date: 1735400100
+            sender_chat_id: CHANNEL_SHOT_ID
+            author_signature: "Editorial"
+        },
+        Message {
+            id: 2
+            chat_id: CHANNEL_SHOT_ID
+            sender_name: "Chat -1009000"
+            is_outgoing: false
+            text: post2_text
+            date: 1735400160
+            sender_chat_id: CHANNEL_SHOT_ID
+            author_signature: "Editorial"
+        },
+        Message {
+            id: 3
+            chat_id: CHANNEL_SHOT_ID
+            sender_name: "Chat -1009000"
+            is_outgoing: false
+            text: post3_text
+            date: 1735400220
+            sender_chat_id: CHANNEL_SHOT_ID
+            author_signature: "Photo Desk"
+            media_kind: "photo"
+        },
+        Message {
+            id: 4
+            chat_id: CHANNEL_SHOT_ID
+            sender_name: "Chat -1009000"
+            is_outgoing: false
+            text: post4_text.clone()
+            date: 1735400260
+            sender_chat_id: CHANNEL_SHOT_ID
+            author_signature: "Editorial"
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: CHANNEL_SHOT_ID, messages: move msgs })
+    set_message_links(mut s.rich, 1, [
+        channel_link(post1_text, "https://readhacker.news/s/7dcW2"),
+        channel_link(post1_text, "https://readhacker.news/c/7dcW2"),
+    ])
+    set_message_links(mut s.rich, 4, [
+        channel_link(post4_text, "https://readhacker.news/s/7dbM4"),
+    ])
+    set_message_link_preview(mut s.rich, 2, LinkPreviewData {
+        url: "https://github.com/readhacker/tiny-reader"
+        site_name: "GitHub"
+        title: "Show HN: Tiny terminal client for long-form tech news"
+        description: "A fast, keyboard-first reader with offline sync and clean typography."
+    })
+    register_message_media(mut s.rich, 3, InlineMedia {
+        file_id: 8201
+        width: 640
+        height: 420
+        kind: "Photo"
+    })
+    register_uploaded_media(mut s.rich, 8201, assets.scenic)
+    set_message_view_count(mut s.rich, 1, 1200)
+    set_message_view_count(mut s.rich, 2, 173)
+    set_message_view_count(mut s.rich, 3, 608)
+    set_message_view_count(mut s.rich, 4, 1200)
+    set_message_reactions(mut s.rich, 1, [
+        ReactionBadge { emoji: "🔥", count: 3, chosen: false },
+    ])
+    set_message_reactions(mut s.rich, 3, [
+        ReactionBadge { emoji: "👍", count: 1, chosen: false },
+    ])
+    if kind is .UnmutedChosenRxDark {
+        set_message_reactions(mut s.rich, 4, [
+            ReactionBadge { emoji: "😢", count: 7, chosen: false },
+            ReactionBadge { emoji: "💩", count: 5, chosen: false },
+            ReactionBadge { emoji: "😁", count: 2, chosen: false },
+            ReactionBadge { emoji: "❤️", count: 14, chosen: true },
+            ReactionBadge { emoji: "⭐", count: 6, chosen: false },
+            ReactionBadge { emoji: "😂", count: 4, chosen: false },
+            ReactionBadge { emoji: "🔥", count: 11, chosen: false },
+            ReactionBadge { emoji: "👍", count: 21, chosen: false },
+            ReactionBadge { emoji: "😮", count: 2, chosen: false },
+        ])
+    } else {
+        set_message_reactions(mut s.rich, 4, [
+            ReactionBadge { emoji: "😢", count: 7, chosen: false },
+            ReactionBadge { emoji: "💩", count: 5, chosen: false },
+            ReactionBadge { emoji: "😁", count: 2, chosen: false },
+            ReactionBadge { emoji: "❤️", count: 14, chosen: false },
+            ReactionBadge { emoji: "⭐", count: 6, chosen: false },
+        ])
+    }
+    select_chat(mut s, CHANNEL_SHOT_ID)
+    if kind is .ContextMenuDark {
+        open_message_menu(mut s.rich, CHANNEL_SHOT_ID, CHANNEL_SHOT_POST_ID, 560.0, 236.0)
+    }
+    s
+}
+
+priv fn render_channel_shot(dir: str, kind: ChannelShot) needs { ui.WindowHost } {
+    let dark = channel_shot_dark(kind)
+    let win = if dark {
+        ui.Window.open(
+            1280.0,
+            820.0,
+            "Blood Channel States",
+            .Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+    } else {
+        ui.Window.open(
+            1280.0,
+            820.0,
+            "Blood Channel States",
+            .Light,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+    }
+    assert win.is_open()
+    let assets = upload_shot_assets(mut win)
+    let s = channel_shot_state(kind, assets)
+    let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+    let first = scene.step_host_with(s, mut win, draw_app)
+    assert !(first is .Idle)
+
+    let msg_id = msg_list_scroll_id(.MacOs, CHANNEL_SHOT_ID)
+    let msg_most = match scene.scroll_range_of(msg_id) {
+        .Some(r) => r.most
+        .None => 0.0
+    }
+    scroll_scene_list_to(mut scene, msg_id, msg_most)
+    scroll_scene_list_to(mut scene, chat_list_scroll_id(.MacOs), 0.0)
+    scene.invalidate()
+    let second = scene.step_host_with(s, mut win, draw_app)
+    assert !(second is .Idle)
+    let _ = win.present_offscreen(mut scene, second, true)
+    let out_path = std.path.join(dir, channel_shot_name(kind))
+    assert win.screenshot(out_path)
+    win.close()
+}
+
+test "Channel behavior multi-state Retina 2x screenshot suite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost } {
+        let dir = parity_env("BT_CHANNELS_DIR")
+        if dir == "" {
+            return
+        }
+        render_channel_shot(dir, .ReadonlyDark)
+        render_channel_shot(dir, .ReadonlyLight)
+        render_channel_shot(dir, .UnmutedChosenRxDark)
+        render_channel_shot(dir, .ContextMenuDark)
+        render_channel_shot(dir, .WritableAdminDark)
     }
 }

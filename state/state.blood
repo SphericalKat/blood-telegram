@@ -31,6 +31,12 @@ pub const FOCUSED_INPUT_CHAT_SEARCH: u8 = 3u8
 pub const MAX_LIGHTBOX_W: u32 = 1920u32
 pub const MAX_LIGHTBOX_H: u32 = 1280u32
 pub const LIGHTBOX_SAVE_STATUS_DURATION_NS: u64 = 3_000_000_000u64
+/// Fallback sidebar visibility window before the chat list has reported its scrolled window.
+pub const SIDEBAR_VISIBLE_CHAT_LIMIT: u64 = 25u64
+/// Scroll distance in points before visible-media protection rescans the viewport.
+pub const VISIBLE_MEDIA_SCROLL_BUCKET_PT: f32 = 80.0
+/// Total live + pending-release image slots before forced immediate release kicks in.
+pub const MAX_TOTAL_LIVE_IMAGE_SLOTS: u64 = 220u64
 
 @derive(Copy, Eq)
 pub struct LightboxPosition {
@@ -316,6 +322,9 @@ pub struct AppState {
     show_scroll_to_bottom_fab: bool = false
     reduced_motion: bool = false
     trace_scroll: bool = false
+    trace_flicker: bool = false
+    flicker_trigger: str = "redraw"
+    flicker_img_ops: Vec<str> = []
     anim_tick: u64 = 0u64
     last_scroll_y: f32 = 0.0
     last_scroll_most: f32 = 0.0
@@ -329,10 +338,22 @@ pub struct AppState {
     last_queue_scan_ns: u64 = 0u64
     last_image_scan_ns: u64 = 0u64
     queues_dirty: bool = true
+    media_downloads_dirty: bool = true
     images_dirty: bool = true
     defer_chat_sort: bool = false
     chats_order_dirty: bool = false
     pending_image_uploads_remain: bool = false
+    /// True after GPU pool exhaustion until the visible media set actually changes.
+    media_upload_paused: bool = false
+    /// True after any media/avatar texture eviction so the next turn forces a Rebuild.
+    media_evicted_since_draw: bool = false
+    visible_media_chat_id: i64 = -1
+    visible_media_msg_count: u64 = 0u64
+    visible_media_scroll_y: f32 = 0.0
+    visible_media_rev: u64 = 0u64
+    visible_media_picker_sig: u64 = 0u64
+    visible_media_scroll_busy: bool = false
+    visible_media_sync_count: u64 = 0u64
     rich: RichChatStore = new_rich_store()
     picker: PickerStore = new_picker_store()
 }
@@ -429,10 +450,9 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                 is_archived: chat.is_archived,
                 chat_kind: chat.chat_kind,
                 group_id: chat.group_id,
+                can_send_basic_messages: chat.can_send_basic_messages,
             }
-            if (stored.is_muted) {
-                set_chat_muted(mut s.rich, stored.id, true)
-            }
+            set_chat_muted(mut s.rich, stored.id, stored.is_muted)
             if (stored.is_pinned) {
                 set_chat_pinned(mut s.rich, stored.id, true)
             }
@@ -481,6 +501,9 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
         }
         TdEvent.HistoryLoaded { chat_id, messages } => {
             if (chat_id != 0) {
+                if (s.selected_chat_id == .Some(chat_id)) {
+                    s.media_downloads_dirty = true
+                }
                 let is_jumping = s.pending_jump_chat_id == .Some(chat_id) && s.pending_jump_msg_id > 0
                 let awaiting_around = is_jumping && s.pending_jump_fetch_requested
                 let _ = s.history_in_flight.remove(chat_id)
@@ -512,6 +535,9 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
         TdEvent.HistoryLocalLoaded { chat_id, messages } => {
             // Instant local SQLite history never clears remote in-flight or marks exhaustion.
             if (chat_id != 0 && !messages.is_empty()) {
+                if (s.selected_chat_id == .Some(chat_id)) {
+                    s.media_downloads_dirty = true
+                }
                 let _ = merge_history_messages(mut s, chat_id, move messages)
             }
         }
@@ -542,7 +568,6 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                         s.pending_open_media_path = local_path.clone()
                     }
                 }
-                s.images_dirty = true
                 for i in 0..s.chats.len() {
                     if (s.chats[i].photo_file_id == file_id) {
                         let cur = s.chats[i].clone()
@@ -566,6 +591,7 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                             is_archived: cur.is_archived,
                             chat_kind: cur.chat_kind,
                             group_id: cur.group_id,
+                            can_send_basic_messages: cur.can_send_basic_messages,
                         }
                     }
                 }
@@ -640,6 +666,7 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                         is_archived: cur.is_archived,
                         chat_kind: cur.chat_kind,
                         group_id: cur.group_id,
+                        can_send_basic_messages: cur.can_send_basic_messages,
                     }
                     break
                 }
@@ -647,12 +674,15 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
         }
         TdEvent.NewMessage(msg) => {
             let chat_id = msg.chat_id
+            if s.selected_chat_id == .Some(chat_id) {
+                s.media_downloads_dirty = true
+            }
             let msg_id = msg.id
             let msg_date = msg.date
             let is_out = msg.is_outgoing
             let sender_uid = msg.sender_user_id
             let send_state = msg.sending_state
-            let preview = msg.text.clone()
+            let preview = format_message_preview(msg.text, msg.media_kind)
             let next_date: Option<i64> = if (msg_date > 0) { .Some(msg_date) } else { .None }
             if s.selected_chat_id == .Some(chat_id) {
                 if is_out {
@@ -715,6 +745,7 @@ pub fn apply_event(mut s: AppState, move ev: TdEvent) {
                 author_signature: message.author_signature,
                 sending_state: SendingState.Failed,
                 media_kind: message.media_kind,
+                sender_chat_id: message.sender_chat_id,
             }
             replace_sent_message(mut s, old_message_id, move failed_msg)
             if (!error_message.is_empty()) {
@@ -782,7 +813,7 @@ pub fn apply_rich_event(mut s: AppState, move ev: RichTdEvent) {
             set_folders(mut s.rich, move tabs)
         }
         RichTdEvent.ChatNotificationSettings { chat_id, mute_for } => {
-            set_chat_muted(mut s.rich, chat_id, mute_for > 0)
+            set_chat_muted_state(mut s, chat_id, mute_for > 0)
         }
         RichTdEvent.ChatPinnedUpdated { chat_id, is_pinned } => {
             set_chat_pinned(mut s.rich, chat_id, is_pinned)
@@ -940,7 +971,94 @@ pub fn apply_rich_event(mut s: AppState, move ev: RichTdEvent) {
         RichTdEvent.MessageEditDateUpdated { chat_id, message_id, edit_date } => {
             set_message_edit_date(mut s, chat_id, message_id, edit_date)
         }
+        RichTdEvent.ChatPermissionsUpdated { chat_id, can_send_basic_messages } => {
+            set_chat_can_send_basic_messages(mut s, chat_id, can_send_basic_messages)
+        }
+        RichTdEvent.SupergroupRightsUpdated { group_id, rights } => {
+            set_supergroup_rights(mut s.rich, group_id, rights)
+        }
+        RichTdEvent.MessageViewCountUpdated { chat_id: _, message_id, view_count } => {
+            set_message_view_count(mut s.rich, message_id, view_count)
+        }
         RichTdEvent.None => {}
+    }
+}
+
+/// Updates both the rich muted set and the chat list entry so mute/unmute round-trips stay in sync.
+pub fn set_chat_muted_state(mut s: AppState, chat_id: i64, muted: bool) {
+    if (chat_id == 0) {
+        return
+    }
+    set_chat_muted(mut s.rich, chat_id, muted)
+    for i in 0..s.chats.len() {
+        if (s.chats[i].id == chat_id) {
+            let cur = s.chats[i].clone()
+            s.chats[i] = Chat {
+                id: cur.id,
+                title: cur.title,
+                last_message: cur.last_message,
+                unread_count: cur.unread_count,
+                order: cur.order,
+                last_date: cur.last_date,
+                photo_file_id: cur.photo_file_id,
+                photo_local_path: cur.photo_local_path,
+                last_message_id: cur.last_message_id,
+                last_message_is_outgoing: cur.last_message_is_outgoing,
+                last_message_sender_id: cur.last_message_sender_id,
+                last_message_sending_state: cur.last_message_sending_state,
+                last_read_outbox_id: cur.last_read_outbox_id,
+                last_read_inbox_id: cur.last_read_inbox_id,
+                is_muted: muted,
+                is_pinned: cur.is_pinned,
+                is_archived: cur.is_archived,
+                chat_kind: cur.chat_kind,
+                group_id: cur.group_id,
+                can_send_basic_messages: cur.can_send_basic_messages,
+            }
+            return
+        }
+    }
+}
+
+/// Effective muted state for UI: honours direct `Chat.is_muted` edits and the rich muted set.
+pub fn is_chat_muted_effective(s: AppState, chat_id: i64) -> bool {
+    match find_chat_by_id(s, chat_id) {
+        .Some(c) => c.is_muted || is_chat_muted(s.rich, chat_id),
+        .None => is_chat_muted(s.rich, chat_id)
+    }
+}
+
+priv fn set_chat_can_send_basic_messages(mut s: AppState, chat_id: i64, can_send_basic_messages: bool) {
+    if (chat_id == 0) {
+        return
+    }
+    for i in 0..s.chats.len() {
+        if (s.chats[i].id == chat_id) {
+            let cur = s.chats[i].clone()
+            s.chats[i] = Chat {
+                id: cur.id,
+                title: cur.title,
+                last_message: cur.last_message,
+                unread_count: cur.unread_count,
+                order: cur.order,
+                last_date: cur.last_date,
+                photo_file_id: cur.photo_file_id,
+                photo_local_path: cur.photo_local_path,
+                last_message_id: cur.last_message_id,
+                last_message_is_outgoing: cur.last_message_is_outgoing,
+                last_message_sender_id: cur.last_message_sender_id,
+                last_message_sending_state: cur.last_message_sending_state,
+                last_read_outbox_id: cur.last_read_outbox_id,
+                last_read_inbox_id: cur.last_read_inbox_id,
+                is_muted: cur.is_muted,
+                is_pinned: cur.is_pinned,
+                is_archived: cur.is_archived,
+                chat_kind: cur.chat_kind,
+                group_id: cur.group_id,
+                can_send_basic_messages,
+            }
+            return
+        }
     }
 }
 
@@ -967,6 +1085,7 @@ pub fn set_message_edit_date(mut s: AppState, chat_id: i64, message_id: i64, edi
                         author_signature: cur.author_signature,
                         sending_state: cur.sending_state,
                         media_kind: cur.media_kind,
+                        sender_chat_id: cur.sender_chat_id,
                     }
                     break
                 }
@@ -1000,6 +1119,7 @@ pub fn edit_message_text(mut s: AppState, chat_id: i64, message_id: i64, new_tex
                         author_signature: cur.author_signature,
                         sending_state: cur.sending_state,
                         media_kind: cur.media_kind,
+                        sender_chat_id: cur.sender_chat_id,
                     }
                     break
                 }
@@ -1078,7 +1198,8 @@ pub fn search_messages_local(s: AppState, query: str) -> Vec<Message> {
     let msgs = selected_messages(s)
     let out: Vec<Message> = []
     for i in 0..msgs.len() {
-        if (ascii_lower(msgs[i].text).contains(q)) {
+        let preview = format_message_preview(msgs[i].text, msgs[i].media_kind)
+        if (ascii_lower(preview).contains(q)) {
             out.push(msgs[i].clone())
         }
     }
@@ -1185,6 +1306,8 @@ pub fn select_chat(mut s: AppState, chat_id: i64) {
         toggle_chat_search(mut s.rich)
     }
     reset_chat_auto_pages(mut s, chat_id)
+    s.media_downloads_dirty = true
+    s.visible_media_chat_id = -1
 }
 
 /// Clears any in-flight message-jump scroll animation and pending jump target.
@@ -1513,7 +1636,120 @@ pub fn resolve_sender_name(s: AppState, msg: Message) -> str {
             .None => {}
         }
     }
+    if (msg.sender_chat_id != 0) {
+        match find_chat_by_id(s, msg.sender_chat_id) {
+            .Some(c) => return c.title.clone(),
+            .None => return ""
+        }
+    }
+    if (msg.sender_name.starts_with("Chat ")) {
+        return ""
+    }
     msg.sender_name.clone()
+}
+
+pub fn can_send_in_chat(s: AppState, chat: Chat) -> bool {
+    match chat.chat_kind {
+        ChatKind.Private => true
+        ChatKind.BasicGroup => chat.can_send_basic_messages
+        ChatKind.Channel => {
+            match supergroup_rights_for(s.rich, chat.group_id) {
+                .Some(r) => r.can_post
+                .None => false
+            }
+        }
+        ChatKind.Supergroup => {
+            match supergroup_rights_for(s.rich, chat.group_id) {
+                .Some(r) => {
+                    if (r.is_admin_or_creator) {
+                        true
+                    } else if (r.is_banned || !r.is_member) {
+                        false
+                    } else if (r.is_restricted) {
+                        r.restricted_can_send && chat.can_send_basic_messages
+                    } else {
+                        chat.can_send_basic_messages
+                    }
+                }
+                .None => chat.can_send_basic_messages
+            }
+        }
+    }
+}
+
+pub fn can_send_in_selected_chat(s: AppState) -> bool {
+    match s.selected_chat_id {
+        .Some(cid) => {
+            match find_chat_by_id(s, cid) {
+                .Some(c) => can_send_in_chat(s, c)
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+pub fn can_pin_in_chat(s: AppState, chat: Chat) -> bool {
+    match chat.chat_kind {
+        ChatKind.Private => true
+        ChatKind.BasicGroup => chat.can_send_basic_messages
+        ChatKind.Channel => {
+            match supergroup_rights_for(s.rich, chat.group_id) {
+                .Some(r) => r.can_pin
+                .None => false
+            }
+        }
+        ChatKind.Supergroup => {
+            match supergroup_rights_for(s.rich, chat.group_id) {
+                .Some(r) => {
+                    if (r.is_admin_or_creator) {
+                        r.can_pin
+                    } else if (r.is_banned || !r.is_member) {
+                        false
+                    } else {
+                        can_send_in_chat(s, chat)
+                    }
+                }
+                .None => can_send_in_chat(s, chat)
+            }
+        }
+    }
+}
+
+pub fn can_edit_message(s: AppState, chat: Chat, msg: Message) -> bool {
+    if (chat.chat_kind is ChatKind.Channel) {
+        match supergroup_rights_for(s.rich, chat.group_id) {
+            .Some(r) => r.can_edit || (r.can_post && msg.is_outgoing)
+            .None => false
+        }
+    } else {
+        msg.is_outgoing && can_send_in_chat(s, chat)
+    }
+}
+
+pub fn can_delete_message(s: AppState, chat: Chat, msg: Message) -> bool {
+    match chat.chat_kind {
+        ChatKind.Channel => {
+            match supergroup_rights_for(s.rich, chat.group_id) {
+                .Some(r) => r.can_delete || (r.can_post && msg.is_outgoing)
+                .None => false
+            }
+        }
+        ChatKind.Supergroup => {
+            match supergroup_rights_for(s.rich, chat.group_id) {
+                .Some(r) => {
+                    if (r.can_delete) {
+                        true
+                    } else {
+                        msg.is_outgoing && can_send_in_chat(s, chat)
+                    }
+                }
+                .None => msg.is_outgoing && can_send_in_chat(s, chat)
+            }
+        }
+        ChatKind.Private => true
+        ChatKind.BasicGroup => msg.is_outgoing || chat.can_send_basic_messages
+    }
 }
 
 /// Returns ordered, deduplicated avatar file IDs that must always win download and GPU slots:
@@ -1684,6 +1920,7 @@ pub fn mark_avatar_file_missing(mut s: AppState, file_id: i64) {
                 is_archived: cur.is_archived,
                 chat_kind: cur.chat_kind,
                 group_id: cur.group_id,
+                can_send_basic_messages: cur.can_send_basic_messages,
             }
         }
     }
@@ -1821,6 +2058,10 @@ priv fn merge_history_messages(mut s: AppState, chat_id: i64, move messages: Vec
 /// render bubbleless before TDLib re-sends rich media details.
 priv fn ensure_message_media_kind_registered(mut s: AppState, msg_id: i64, media_kind: str) {
     let kind = media_kind.trim()
+    // Animated GIFs have no attachment parser yet; keep them as caption-only text bubbles.
+    if kind == "animation" || kind == "gif" {
+        return
+    }
     if msg_id != 0 && !kind.is_empty() && !s.rich.media_by_msg.contains(msg_id) {
         register_message_media(mut s.rich, msg_id, InlineMedia { kind: kind.clone() })
     }
@@ -2048,6 +2289,7 @@ pub fn set_chat_archived_local(mut s: AppState, chat_id: i64, archived: bool) {
                 is_archived: archived,
                 chat_kind: cur.chat_kind,
                 group_id: cur.group_id,
+                can_send_basic_messages: cur.can_send_basic_messages,
             }
             return
         }
@@ -2083,7 +2325,7 @@ pub fn find_message_by_id(s: AppState, chat_id: i64, msg_id: i64) -> Option<Mess
 
 pub fn find_message_text(s: AppState, chat_id: i64, msg_id: i64) -> str {
     match find_message_by_id(s, chat_id, msg_id) {
-        .Some(m) => if m.text.trim().is_empty() { "[Media]" } else { m.text }
+        .Some(m) => format_message_preview_or_media(m.text, m.media_kind)
         .None => ""
     }
 }
@@ -2150,7 +2392,7 @@ priv fn replace_sent_message(mut s: AppState, old_message_id: i64, move incoming
         return
     }
     let new_id = incoming.id
-    let new_text = incoming.text.clone()
+    let new_text = format_message_preview(incoming.text, incoming.media_kind)
     let new_date = incoming.date
     let new_is_out = incoming.is_outgoing
     let new_sender_uid = incoming.sender_user_id
@@ -2207,6 +2449,7 @@ priv fn replace_sent_message(mut s: AppState, old_message_id: i64, move incoming
                     is_archived: cur.is_archived,
                     chat_kind: cur.chat_kind,
                     group_id: cur.group_id,
+                    can_send_basic_messages: cur.can_send_basic_messages,
                 }
             }
             break
@@ -2253,6 +2496,7 @@ priv fn upsert_chat(mut chats: Vec<Chat>, move incoming: Chat) {
                 is_archived: incoming.is_archived,
                 chat_kind: incoming.chat_kind,
                 group_id: incoming.group_id,
+                can_send_basic_messages: incoming.can_send_basic_messages,
             }
             return
         }
@@ -2307,6 +2551,7 @@ priv fn update_chat_fields(
                 is_archived: cur.is_archived,
                 chat_kind: cur.chat_kind,
                 group_id: cur.group_id,
+                can_send_basic_messages: cur.can_send_basic_messages,
             }
             return
         }
@@ -2362,6 +2607,7 @@ priv fn update_chat_last_message_meta_opt(
                 is_archived: cur.is_archived,
                 chat_kind: cur.chat_kind,
                 group_id: cur.group_id,
+                can_send_basic_messages: cur.can_send_basic_messages,
             }
             return
         }
@@ -2396,6 +2642,7 @@ priv fn update_chat_last_read_outbox(mut chats: Vec<Chat>, chat_id: i64, outbox_
                     is_archived: cur.is_archived,
                     chat_kind: cur.chat_kind,
                     group_id: cur.group_id,
+                    can_send_basic_messages: cur.can_send_basic_messages,
                 }
             }
             return
@@ -2431,6 +2678,7 @@ priv fn update_chat_last_read_inbox(mut chats: Vec<Chat>, chat_id: i64, inbox_id
                     is_archived: cur.is_archived,
                     chat_kind: cur.chat_kind,
                     group_id: cur.group_id,
+                    can_send_basic_messages: cur.can_send_basic_messages,
                 }
             }
             return
@@ -2752,6 +3000,659 @@ pub fn clear_expired_lightbox_save_status(mut s: AppState, now_ns: u64) -> bool 
         s.lightbox_save_status = ""
         s.lightbox_save_status_until_ns = 0u64
         return true
+    }
+    false
+}
+
+/// Records one image-slot operation for opt-in flicker telemetry (zero work when disabled).
+pub fn record_flicker_img_op(mut s: AppState, move op: str) {
+    if (s.trace_flicker) {
+        if op.starts_with("evict:") {
+            s.flicker_trigger = "img_evict"
+        } else if op.starts_with("upload:") {
+            s.flicker_trigger = "img_upload"
+        }
+        s.flicker_img_ops.push(move op)
+    }
+}
+
+/// Applies the image-scan budget/pool result. Pool exhaustion never leaves a 0-wait retry armed.
+priv fn note_image_scan_outcome(mut s: AppState, hit_budget: bool, pool_full: bool) {
+    if (hit_budget) {
+        s.pending_image_uploads_remain = true
+        s.images_dirty = true
+    }
+    if (pool_full) {
+        s.media_upload_paused = true
+    }
+}
+
+/// Re-arms media uploads only when the visible/protected set actually changed.
+pub fn consume_visible_media_change(mut s: AppState) {
+    if (s.rich.visible_media_changed) {
+        s.rich.visible_media_changed = false
+        s.media_upload_paused = false
+        s.images_dirty = true
+    }
+}
+
+/// Returns true when `chat_id` is the selected chat or sits in the visible sidebar window.
+pub fn chat_in_visible_sidebar_window(s: AppState, chat_id: i64) -> bool {
+    if (s.selected_chat_id == .Some(chat_id)) {
+        return true
+    }
+    let visible = filtered_chats(s)
+    let start = if s.chat_list_win_start < visible.len() { s.chat_list_win_start } else { 0u64 }
+    let end = if s.chat_list_win_end > start && s.chat_list_win_end <= visible.len() {
+        s.chat_list_win_end
+    } else if visible.len() < SIDEBAR_VISIBLE_CHAT_LIMIT {
+        visible.len()
+    } else {
+        SIDEBAR_VISIBLE_CHAT_LIMIT
+    }
+    for i in start..end {
+        if visible[i].id == chat_id {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `chat_id` is selected or its new sidebar order lands it inside the visible window.
+priv fn chat_visible_after_order_change(s: AppState, chat_id: i64, new_order: i64) -> bool {
+    if (s.selected_chat_id == .Some(chat_id)) {
+        return true
+    }
+    let visible = filtered_chats(s)
+    let start = if s.chat_list_win_start < visible.len() { s.chat_list_win_start } else { 0u64 }
+    let end = if s.chat_list_win_end > start && s.chat_list_win_end <= visible.len() {
+        s.chat_list_win_end
+    } else if visible.len() < SIDEBAR_VISIBLE_CHAT_LIMIT {
+        visible.len()
+    } else {
+        SIDEBAR_VISIBLE_CHAT_LIMIT
+    }
+    let old_rank: i64 = -1
+    let new_rank: u64 = 0u64
+    for i in 0..visible.len() {
+        if visible[i].id == chat_id {
+            old_rank = i.to_i64()
+        } else if visible[i].order > new_order {
+            new_rank += 1u64
+        }
+    }
+    if old_rank >= 0 {
+        let old_u = old_rank.to_u64()
+        if old_u >= start && old_u < end {
+            return true
+        }
+    }
+    new_rank >= start && new_rank < end
+}
+
+/// True only when a `ChatUpdated` payload changes a visible sidebar/header property.
+pub fn chat_update_affects_ui(
+    s: AppState,
+    chat_id: i64,
+    last_message: Option<str>,
+    unread_count: Option<i64>,
+    order: Option<i64>,
+    last_date: Option<i64>,
+    last_message_id: Option<i64>,
+    last_message_is_outgoing: Option<bool>,
+    last_message_sender_id: Option<i64>,
+    last_message_sending_state: Option<SendingState>,
+) -> bool {
+    let cur = match find_chat_by_id(s, chat_id) {
+        .Some(c) => c
+        .None => return false
+    }
+    let visible_now = s.selected_chat_id == .Some(chat_id) || chat_in_visible_sidebar_window(s, chat_id)
+    let changed = false
+    match last_message {
+        .Some(t) => {
+            if t != cur.last_message {
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    match unread_count {
+        .Some(u) => {
+            if u != cur.unread_count {
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    match last_date {
+        .Some(d) => {
+            if d != cur.last_date {
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    match last_message_id {
+        .Some(mid) => {
+            if mid != cur.last_message_id {
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    match last_message_is_outgoing {
+        .Some(out) => {
+            if out != cur.last_message_is_outgoing {
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    match last_message_sender_id {
+        .Some(uid) => {
+            if uid != cur.last_message_sender_id {
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    match last_message_sending_state {
+        .Some(st) => {
+            if st != cur.last_message_sending_state {
+                changed = true
+            }
+        }
+        .None => {}
+    }
+    match order {
+        .Some(o) => {
+            if o != cur.order {
+                if chat_visible_after_order_change(s, chat_id, o) {
+                    changed = true
+                }
+            }
+        }
+        .None => {}
+    }
+    visible_now && changed
+}
+
+/// True when `file_id` is referenced by the selected chat's media, link previews, or lightbox.
+pub fn file_is_selected_chat_media_any(s: AppState, file_id: i64) -> bool {
+    if file_id <= 0 {
+        return false
+    }
+    let cid = match s.selected_chat_id {
+        .Some(c) => c
+        .None => return false
+    }
+    match s.lightbox_msg_id {
+        .Some(mid) => {
+            match s.rich.media_by_msg.get_view(mid) {
+                .Some(m) => {
+                    if m.file_id == file_id || (m.thumb_file_id == file_id && media_renders_thumb(m)) {
+                        return true
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    match s.messages_by_chat.get_view(cid) {
+        .Some(msgs) => {
+            for i in 0..msgs.len() {
+                let mid = msgs[i].id
+                match s.rich.media_by_msg.get_view(mid) {
+                    .Some(m) => {
+                        if m.file_id == file_id && !is_on_demand_media_kind(m.kind) {
+                            return true
+                        }
+                        if m.thumb_file_id == file_id && media_renders_thumb(m) {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+                match s.rich.link_preview_by_msg.get_view(mid) {
+                    .Some(lp) => {
+                        if lp.thumb_file_id == file_id {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+/// True when `file_id` is a thumbnail of an active picker list while the popover is open.
+pub fn file_is_active_picker_thumb(s: AppState, file_id: i64) -> bool {
+    if file_id <= 0 || !s.picker.open {
+        return false
+    }
+    let ids = active_picker_thumb_file_ids(s.picker)
+    for i in 0..ids.len() {
+        if ids[i] == file_id {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `file_id` backs an avatar that the current viewport renders.
+pub fn file_is_visible_avatar(s: AppState, file_id: i64) -> bool {
+    if file_id <= 0 {
+        return false
+    }
+    let priority = priority_avatar_file_ids(s)
+    for i in 0..priority.len() {
+        if priority[i] == file_id {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `file_id` is the main file of an on-demand card (document, video, voice note,
+/// audio) in the selected chat. Those files are never uploaded as GPU textures, so
+/// `file_is_selected_chat_media_any` skips them, but their cards still show download state.
+pub fn file_is_selected_chat_on_demand_media(s: AppState, file_id: i64) -> bool {
+    if file_id <= 0 {
+        return false
+    }
+    let cid = match s.selected_chat_id {
+        .Some(c) => c
+        .None => return false
+    }
+    match s.messages_by_chat.get_view(cid) {
+        .Some(msgs) => {
+            for i in 0..msgs.len() {
+                let mid = msgs[i].id
+                match s.rich.media_by_msg.get_view(mid) {
+                    .Some(m) => {
+                        if m.file_id == file_id && is_on_demand_media_kind(m.kind) {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    false
+}
+
+pub fn file_update_affects_ui(s: AppState, file_id: i64, downloaded: bool) -> bool {
+    let _ = downloaded
+    if file_id <= 0 {
+        return false
+    }
+    if file_is_selected_chat_media_any(s, file_id) {
+        return true
+    }
+    if file_is_selected_chat_on_demand_media(s, file_id) {
+        return true
+    }
+    if s.downloading_media_file_ids.contains(file_id) || s.pending_open_media_file_id == file_id {
+        return true
+    }
+    if file_is_active_picker_thumb(s, file_id) {
+        return true
+    }
+    if file_is_visible_avatar(s, file_id) {
+        return true
+    }
+    false
+}
+
+pub fn file_update_needs_images(s: AppState, file_id: i64, downloaded: bool) -> bool {
+    if !downloaded || file_id <= 0 {
+        return false
+    }
+    file_is_selected_chat_media_any(s, file_id)
+        || file_is_active_picker_thumb(s, file_id)
+        || file_is_visible_avatar(s, file_id)
+}
+
+pub fn file_download_stopped_affects_ui(s: AppState, file_id: i64) -> bool {
+    if file_id <= 0 {
+        return false
+    }
+    file_is_selected_chat_media_any(s, file_id)
+        || file_is_selected_chat_on_demand_media(s, file_id)
+        || s.downloading_media_file_ids.contains(file_id)
+        || s.pending_open_media_file_id == file_id
+        || file_is_active_picker_thumb(s, file_id)
+        || file_is_visible_avatar(s, file_id)
+}
+
+/// True when `user_id` appears in the selected chat header/messages/viewers or visible sidebar.
+pub fn user_referenced_in_visible_ui(s: AppState, user_id: i64) -> bool {
+    if user_id <= 0 {
+        return false
+    }
+    if s.selected_chat_id == .Some(user_id) {
+        return true
+    }
+    if s.selected_chat_id is .Some(cid) {
+        match find_chat_by_id(s, cid) {
+            .Some(c) => {
+                if c.last_message_sender_id == user_id {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        match s.messages_by_chat.get_view(cid) {
+            .Some(msgs) => {
+                for i in 0..msgs.len() {
+                    if msgs[i].sender_user_id == user_id {
+                        return true
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if s.rich.viewers_submenu_open {
+        match s.rich.context_menu {
+            ContextMenuState.MessageMenu { message_id, .. } => {
+                let viewers = viewers_for(s.rich, message_id)
+                for i in 0..viewers.len() {
+                    if viewers[i].user_id == user_id {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let visible = filtered_chats(s)
+    let start = if s.chat_list_win_start < visible.len() { s.chat_list_win_start } else { 0u64 }
+    let end = if s.chat_list_win_end > start && s.chat_list_win_end <= visible.len() {
+        s.chat_list_win_end
+    } else if visible.len() < SIDEBAR_VISIBLE_CHAT_LIMIT {
+        visible.len()
+    } else {
+        SIDEBAR_VISIBLE_CHAT_LIMIT
+    }
+    for i in start..end {
+        if visible[i].id == user_id || visible[i].last_message_sender_id == user_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn selected_chat_group_matches(s: AppState, is_supergroup: bool, group_id: i64) -> bool {
+    let cid = match s.selected_chat_id {
+        .Some(c) => c
+        .None => return false
+    }
+    match find_chat_by_id(s, cid) {
+        .Some(c) => {
+            if c.group_id != group_id {
+                return false
+            }
+            if is_supergroup {
+                c.chat_kind is ChatKind.Supergroup || c.chat_kind is ChatKind.Channel
+            } else {
+                c.chat_kind is ChatKind.BasicGroup
+            }
+        }
+        .None => false
+    }
+}
+
+/// True only when a `TdEvent` can change pixels the user can currently see.
+pub fn td_event_affects_ui(s: AppState, ev: TdEvent) -> bool {
+    match ev {
+        TdEvent.AuthStateChanged(_) => true,
+        TdEvent.ChatLoaded(_) => true,
+        TdEvent.ChatUpdated {
+            chat_id,
+            last_message,
+            unread_count,
+            order,
+            last_date,
+            last_message_id,
+            last_message_is_outgoing,
+            last_message_sender_id,
+            last_message_sending_state,
+        } => chat_update_affects_ui(
+            s,
+            chat_id,
+            last_message,
+            unread_count,
+            order,
+            last_date,
+            last_message_id,
+            last_message_is_outgoing,
+            last_message_sender_id,
+            last_message_sending_state,
+        ),
+        TdEvent.HistoryLoaded { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        TdEvent.HistoryLocalLoaded { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        TdEvent.UserLoaded { id, display_name } => {
+            let old = match s.users_by_id.lookup(id) {
+                .Some(name) => name
+                .None => ""
+            }
+            if old == display_name {
+                false
+            } else {
+                user_referenced_in_visible_ui(s, id)
+            }
+        }
+        TdEvent.FileUpdated { file_id, downloaded, .. } => file_update_affects_ui(s, file_id, downloaded),
+        TdEvent.FileDownloadStopped { file_id } => file_download_stopped_affects_ui(s, file_id),
+        TdEvent.ChatPhotoUpdated { chat_id, photo_file_id, local_path } => {
+            let visible_now = chat_in_visible_sidebar_window(s, chat_id)
+            if !visible_now {
+                return false
+            }
+            match find_chat_by_id(s, chat_id) {
+                .Some(cur) => cur.photo_file_id != photo_file_id || cur.photo_local_path != local_path,
+                .None => false,
+            }
+        }
+        TdEvent.NewMessage(m) => chat_in_visible_sidebar_window(s, m.chat_id),
+        TdEvent.MessageSendSucceeded { message, .. } => chat_in_visible_sidebar_window(s, message.chat_id),
+        TdEvent.MessageSendFailed { message, .. } => chat_in_visible_sidebar_window(s, message.chat_id),
+        TdEvent.MyUserIdLoaded(uid) => s.my_user_id != uid,
+        TdEvent.ChatsBatchLoaded { .. } => false,
+        TdEvent.ErrorEvent { .. } => true,
+        TdEvent.Ignored => false,
+    }
+}
+
+pub fn td_event_needs_images(s: AppState, ev: TdEvent) -> bool {
+    match ev {
+        TdEvent.ChatLoaded(_) => true,
+        TdEvent.FileUpdated { file_id, downloaded, .. } => file_update_needs_images(s, file_id, downloaded),
+        _ => false,
+    }
+}
+
+/// True only when a rich TDLib event can change currently visible pixels.
+pub fn rich_event_affects_ui(s: AppState, ev: RichTdEvent) -> bool {
+    match ev {
+        RichTdEvent.None => false,
+        RichTdEvent.UserStatusUpdated { user_id, status } => {
+            let next = format_user_presence(status)
+            let prev = match s.rich.user_status_text.lookup(user_id) {
+                .Some(t) => t
+                .None => ""
+            }
+            prev != next && user_referenced_in_visible_ui(s, user_id)
+        }
+        RichTdEvent.ChatActionUpdated { chat_id, sender_user_id, is_typing } => {
+            if !chat_in_visible_sidebar_window(s, chat_id) {
+                return false
+            }
+            if is_typing {
+                let label = if (sender_user_id != 0 && sender_user_id != chat_id) {
+                    match s.users_by_id.lookup(sender_user_id) {
+                        .Some(name) => {
+                            if (!name.is_empty()) { "$name is typing..." } else { "typing..." }
+                        }
+                        .None => "typing..."
+                    }
+                } else {
+                    "typing..."
+                }
+                match s.rich.typing_by_chat.lookup(chat_id) {
+                    .Some(cur) => cur != label,
+                    .None => true,
+                }
+            } else {
+                s.rich.typing_by_chat.contains(chat_id)
+            }
+        }
+        RichTdEvent.ChatReadOutbox { chat_id, last_read_outbox_message_id } => {
+            if s.selected_chat_id != .Some(chat_id) {
+                return false
+            }
+            match find_chat_by_id(s, chat_id) {
+                .Some(cur) => cur.last_read_outbox_id != last_read_outbox_message_id,
+                .None => false,
+            }
+        }
+        RichTdEvent.ChatReadInbox { chat_id, last_read_inbox_message_id, .. } => {
+            if !chat_in_visible_sidebar_window(s, chat_id) {
+                return false
+            }
+            match find_chat_by_id(s, chat_id) {
+                .Some(cur) => cur.last_read_inbox_id != last_read_inbox_message_id,
+                .None => false,
+            }
+        }
+        RichTdEvent.ChatFoldersUpdated { .. } => true,
+        RichTdEvent.ChatNotificationSettings { chat_id, mute_for } => {
+            (s.selected_chat_id == .Some(chat_id) || chat_in_visible_sidebar_window(s, chat_id))
+                && is_chat_muted_effective(s, chat_id) != (mute_for > 0)
+        }
+        RichTdEvent.ChatPinnedUpdated { chat_id, is_pinned } => {
+            chat_in_visible_sidebar_window(s, chat_id) && is_chat_pinned(s.rich, chat_id) != is_pinned
+        }
+        RichTdEvent.MessageReactionsUpdated { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.MessageMediaParsed { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.MessageLinksParsed { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.MessageEntitiesParsed { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.MessageEdited { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.MessagesDeleted { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.SearchMessagesResult { chat_id, .. } => {
+            s.selected_chat_id == .Some(chat_id) && s.rich.chat_search_open
+        }
+        RichTdEvent.UserPhotoUpdated { user_id, photo_file_id, local_path } => {
+            if !user_referenced_in_visible_ui(s, user_id) {
+                return false
+            }
+            let prev_fid = s.user_photo_file_ids.lookup(user_id) ?? 0
+            prev_fid != photo_file_id || !local_path.is_empty()
+        }
+        RichTdEvent.ChatFolderDetails { folder_id, .. } => {
+            if s.rich.active_folder_id == folder_id {
+                return true
+            }
+            for i in 0..s.rich.folders.len() {
+                if s.rich.folders[i].id == folder_id {
+                    return true
+                }
+            }
+            false
+        }
+        RichTdEvent.PinnedMessageLoaded { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.MessagePinChanged { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.ChatMemberCountUpdated { is_supergroup, group_id, member_count } => {
+            if !selected_chat_group_matches(s, is_supergroup, group_id) {
+                return false
+            }
+            let prev = if is_supergroup {
+                s.rich.supergroup_member_counts.lookup(group_id) ?? 0
+            } else {
+                s.rich.basic_group_member_counts.lookup(group_id) ?? 0
+            }
+            prev != member_count
+        }
+        RichTdEvent.ChatOnlineCountUpdated { chat_id, online_count } => {
+            if s.selected_chat_id != .Some(chat_id) {
+                return false
+            }
+            let prev = s.rich.chat_online_counts.lookup(chat_id) ?? 0
+            prev != online_count
+        }
+        RichTdEvent.ChatAdminsLoaded { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.UserBotFlagUpdated { user_id, is_bot } => {
+            user_referenced_in_visible_ui(s, user_id) && s.rich.bot_user_ids.contains(user_id) != is_bot
+        }
+        RichTdEvent.MessageEditDateUpdated { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.MessageViewersLoaded { chat_id, .. } => s.selected_chat_id == .Some(chat_id),
+        RichTdEvent.ChatPermissionsUpdated { chat_id, can_send_basic_messages } => {
+            if s.selected_chat_id != .Some(chat_id) {
+                return false
+            }
+            match find_chat_by_id(s, chat_id) {
+                .Some(c) => c.can_send_basic_messages != can_send_basic_messages
+                .None => false
+            }
+        }
+        RichTdEvent.SupergroupRightsUpdated { group_id, rights } => {
+            if !selected_chat_group_matches(s, true, group_id) {
+                return false
+            }
+            match supergroup_rights_for(s.rich, group_id) {
+                .Some(prev) => prev != rights
+                .None => true
+            }
+        }
+        RichTdEvent.MessageViewCountUpdated { chat_id, message_id, view_count } => {
+            s.selected_chat_id == .Some(chat_id) && message_view_count(s.rich, message_id) != view_count
+        }
+    }
+}
+
+pub fn rich_event_needs_images(s: AppState, ev: RichTdEvent) -> bool {
+    match ev {
+        RichTdEvent.UserPhotoUpdated { user_id, .. } => user_referenced_in_visible_ui(s, user_id),
+        _ => false,
+    }
+}
+
+pub fn media_events_affect_ui(s: AppState, events: Vec<RichTdEvent>) -> bool {
+    for i in 0..events.len() {
+        if rich_event_affects_ui(s, events[i].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn media_events_need_images(s: AppState, events: Vec<RichTdEvent>) -> bool {
+    let cid = match s.selected_chat_id {
+        .Some(c) => c
+        .None => return false
+    }
+    for i in 0..events.len() {
+        match events[i] {
+            RichTdEvent.MessageMediaParsed { chat_id, .. } => {
+                if chat_id == cid {
+                    return true
+                }
+            }
+            RichTdEvent.MessageLinksParsed { chat_id, .. } => {
+                if chat_id == cid {
+                    return true
+                }
+            }
+            _ => {}
+        }
     }
     false
 }

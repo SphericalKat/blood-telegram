@@ -656,6 +656,89 @@ test "updateChatLastMessage metadata, channel, saved messages, and out-of-order 
     }
 }
 
+test "media NewMessage stores pure captions while sidebar previews and search keep media labels" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 1, title: "Media", last_message: "", unread_count: 0, order: 100
+    }))
+    select_chat(mut s, 1)
+
+    let ids: Vec<i64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let kinds: Vec<str> = [
+        "photo", "photo",
+        "video", "video",
+        "document", "document",
+        "animation", "animation",
+        "audio", "audio",
+        "voice_note", "voice_note",
+    ]
+    let texts: Vec<str> = [
+        "Retarded ad is in hdr", "",
+        "Keynote teaser", "",
+        "Q4 report", "",
+        "nice", "",
+        "Midnight Drive", "",
+        "Listen to this", "",
+    ]
+    let previews: Vec<str> = [
+        "Photo Retarded ad is in hdr", "Photo",
+        "Video Keynote teaser", "Video",
+        "Document Q4 report", "Document",
+        "GIF nice", "GIF",
+        "Audio Midnight Drive", "Audio",
+        "Voice message Listen to this", "Voice message",
+    ]
+    for i in 0..ids.len() {
+        apply_event(mut s, TdEvent.NewMessage(Message {
+            id: ids[i]
+            chat_id: 1
+            sender_name: "Alice"
+            is_outgoing: false
+            text: texts[i].clone()
+            date: 100 + ids[i] * 10
+            media_kind: kinds[i].clone()
+        }))
+        assert s.chats[0].last_message == previews[i]
+        assert find_message_text(s, 1, ids[i]) == previews[i]
+        match find_message_by_id(s, 1, ids[i]) {
+            .Some(m) => assert m.text == texts[i]
+            .None => assert false
+        }
+    }
+
+    // Local search matches the caption and the media label without storing the label in `text`.
+    let by_caption = search_messages_local(s, "Retarded")
+    assert by_caption.len() == 1
+    assert by_caption[0].id == 1
+    assert by_caption[0].text == "Retarded ad is in hdr"
+    assert search_messages_local(s, "Photo").len() == 2
+    assert search_messages_local(s, "GIF").len() == 2
+    assert search_messages_local(s, "Keynote").len() == 1
+    assert search_messages_local(s, "Document").len() == 2
+    assert search_messages_local(s, "Voice message").len() == 2
+
+    // A sent media message replaces the pending preview with the same label + caption format.
+    let s2 = new_app_state()
+    apply_event(mut s2, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s2, TdEvent.ChatLoaded(Chat {
+        id: 2, title: "Upload", last_message: "", unread_count: 0, order: 100
+    }))
+    apply_event(mut s2, TdEvent.NewMessage(Message {
+        id: 50, chat_id: 2, sender_name: "You", is_outgoing: true, text: "sunset", date: 200,
+        sending_state: SendingState.Pending, media_kind: "photo"
+    }))
+    assert s2.chats[0].last_message == "Photo sunset"
+    apply_event(mut s2, TdEvent.MessageSendSucceeded {
+        old_message_id: 50
+        message: Message {
+            id: 51, chat_id: 2, sender_name: "You", is_outgoing: true, text: "sunset", date: 200, media_kind: "photo"
+        }
+    })
+    assert s2.chats[0].last_message == "Photo sunset"
+    assert s2.chats[0].last_message_id == 51
+}
+
 test "image decode budget stops after 1 uncached disk decode, 2 cache hits, or 3ms" {
     let b = new_image_decode_budget(1_000_000u64)
     assert can_attempt_image_upload(b, 1_500_000u64, false)
@@ -890,6 +973,119 @@ test "on-demand media cards only auto-download thumbnails, open on FileUpdated, 
     select_chat(mut s, 801)
     assert s.playing_voice_msg_id is .None
     assert s.pending_stop_voice
+}
+
+test "clicking an undownloaded PDF marks the card downloading and redraws it when FileUpdated arrives" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 810, title: "Docs", last_message: "spec.pdf", unread_count: 0, order: 100
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 811, title: "Other", last_message: "other.pdf", unread_count: 0, order: 90
+    }))
+    select_chat(mut s, 810)
+
+    let selected_msgs: Vec<Message> = [
+        Message { id: 1, chat_id: 810, sender_name: "Alice", is_outgoing: false, text: "spec.pdf", date: 100 },
+        Message { id: 2, chat_id: 810, sender_name: "Alice", is_outgoing: false, text: "clip.mp4", date: 101 },
+        Message { id: 3, chat_id: 810, sender_name: "Alice", is_outgoing: false, text: "stalled.mp4", date: 102 },
+        Message { id: 4, chat_id: 810, sender_name: "Alice", is_outgoing: false, text: "cancelled.mp4", date: 103 },
+    ]
+    let other_msgs: Vec<Message> = [
+        Message { id: 20, chat_id: 811, sender_name: "Bob", is_outgoing: false, text: "other.pdf", date: 104 },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 810, messages: move selected_msgs })
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 811, messages: move other_msgs })
+
+    register_message_media(mut s.rich, 1, InlineMedia {
+        file_id: 5102
+        kind: "document"
+        file_name: "spec.pdf"
+        mime_type: "application/pdf"
+        size_bytes: 2_516_582
+    })
+    register_message_media(mut s.rich, 2, InlineMedia {
+        file_id: 5104
+        kind: "video"
+        file_name: "clip.mp4"
+        width: 1280
+        height: 720
+    })
+    register_message_media(mut s.rich, 3, InlineMedia {
+        file_id: 5105
+        kind: "video"
+        file_name: "stalled.mp4"
+        width: 1280
+        height: 720
+    })
+    register_message_media(mut s.rich, 4, InlineMedia {
+        file_id: 5106
+        kind: "video"
+        file_name: "cancelled.mp4"
+        width: 1280
+        height: 720
+    })
+    register_message_media(mut s.rich, 20, InlineMedia {
+        file_id: 5103
+        kind: "document"
+        file_name: "other.pdf"
+        mime_type: "application/pdf"
+        size_bytes: 1_000
+    })
+
+    // Clicking the undownloaded PDF queues an on-demand download and marks the card downloading.
+    assert request_open_media_file(mut s, 1) == .Some(5102)
+    assert s.downloading_media_file_ids.contains(5102)
+    assert s.pending_open_media_file_id == 5102
+    assert s.pending_open_media_path == ""
+
+    // Completion affects the UI before apply_event clears the pending and downloading flags.
+    let pdf_done = TdEvent.FileUpdated { file_id: 5102, local_path: "/tmp/spec.pdf", downloaded: true }
+    assert td_event_affects_ui(s, pdf_done)
+    apply_event(mut s, pdf_done)
+    assert !s.downloading_media_file_ids.contains(5102)
+    assert s.pending_open_media_file_id == 0
+    assert s.pending_open_media_path == "/tmp/spec.pdf"
+    match s.rich.media_file_paths.lookup(5102) {
+        .Some(path) => assert path == "/tmp/spec.pdf"
+        .None => assert false
+    }
+    match s.rich.media_by_msg.get_view(1) {
+        .Some(m) => assert m.local_path == "/tmp/spec.pdf"
+        .None => assert false
+    }
+    s.pending_open_media_path = ""
+
+    // A different chat's document completion never invalidates the selected chat's UI.
+    let offscreen_done = TdEvent.FileUpdated { file_id: 5103, local_path: "/tmp/other.pdf", downloaded: true }
+    assert !td_event_affects_ui(s, offscreen_done)
+    apply_event(mut s, offscreen_done)
+    assert s.file_paths.contains(5103)
+    assert s.pending_open_media_path == ""
+
+    // Stopping an in-flight on-demand download also refreshes the downloading card.
+    assert request_open_media_file(mut s, 2) == .Some(5104)
+    assert s.downloading_media_file_ids.contains(5104)
+    let stopped = TdEvent.FileDownloadStopped { file_id: 5104 }
+    assert td_event_affects_ui(s, stopped)
+    apply_event(mut s, stopped)
+    assert !s.downloading_media_file_ids.contains(5104)
+    assert s.pending_open_media_file_id == 0
+
+    // A non-completed FileUpdated for an in-flight on-demand file also clears the card.
+    assert request_open_media_file(mut s, 3) == .Some(5105)
+    let failed = TdEvent.FileUpdated { file_id: 5105, local_path: "", downloaded: false }
+    assert td_event_affects_ui(s, failed)
+    apply_event(mut s, failed)
+    assert !s.downloading_media_file_ids.contains(5105)
+    assert s.pending_open_media_file_id == 0
+    assert s.pending_open_media_path == ""
+
+    // Unrelated offscreen files never invalidate the UI, even while another file is pending.
+    assert request_open_media_file(mut s, 4) == .Some(5106)
+    let unrelated = TdEvent.FileUpdated { file_id: 8888, local_path: "/tmp/8888.jpg", downloaded: true }
+    assert !td_event_affects_ui(s, unrelated)
 }
 
 test "lightbox photo collection, prev/next cycling, high-res upgrade, and GPU slot release" {
@@ -1134,4 +1330,636 @@ test "copy toast arms once and auto-dismisses after its lifetime" {
     assert s.copied_toast == ""
     assert s.copied_toast_until_ns == 0u64
     assert !tick_copy_toast(mut s, 9_000_000_000u64)
+}
+
+priv fn permission_test_state(chat_kind: ChatKind, can_send_basic_messages: bool, group_id: i64) -> AppState {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 404
+        title: "Test Chat"
+        last_message: ""
+        unread_count: 0
+        order: 10
+        chat_kind
+        group_id
+        can_send_basic_messages
+    }))
+    select_chat(mut s, 404)
+    s
+}
+
+priv fn permission_test_message(id: i64, outgoing: bool) -> Message {
+    Message {
+        id
+        chat_id: 404
+        sender_name: "Tester"
+        is_outgoing: outgoing
+        text: "message"
+        date: 100 + id
+    }
+}
+
+test "chat mute state syncs rich store and chat list across mute and unmute" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 1, title: "HN", last_message: "", unread_count: 0, order: 10, is_muted: true
+    }))
+    assert is_chat_muted_effective(s, 1)
+    assert is_chat_muted(s.rich, 1)
+    assert s.chats[0].is_muted
+
+    // set_chat_muted_state unmute clears both copies.
+    set_chat_muted_state(mut s, 1, false)
+    assert !is_chat_muted_effective(s, 1)
+    assert !is_chat_muted(s.rich, 1)
+    assert !s.chats[0].is_muted
+
+    // set_chat_muted_state mute sets both copies.
+    set_chat_muted_state(mut s, 1, true)
+    assert is_chat_muted_effective(s, 1)
+    assert is_chat_muted(s.rich, 1)
+    assert s.chats[0].is_muted
+
+    // ChatLoaded with is_muted false unconditionally clears the rich muted set.
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 1, title: "HN", last_message: "", unread_count: 0, order: 10, is_muted: false
+    }))
+    assert !s.chats[0].is_muted
+    assert !is_chat_muted(s.rich, 1)
+    assert !is_chat_muted_effective(s, 1)
+
+    // ChatNotificationSettings rich events keep both copies in sync and round-trip to unmuted.
+    apply_rich_event(mut s, RichTdEvent.ChatNotificationSettings { chat_id: 1, mute_for: 3600 })
+    assert s.chats[0].is_muted
+    assert is_chat_muted(s.rich, 1)
+    assert is_chat_muted_effective(s, 1)
+    apply_rich_event(mut s, RichTdEvent.ChatNotificationSettings { chat_id: 1, mute_for: 0 })
+    assert !s.chats[0].is_muted
+    assert !is_chat_muted(s.rich, 1)
+    assert !is_chat_muted_effective(s, 1)
+
+    // Direct Chat { is_muted: true } edits in s.chats are still respected.
+    let s2 = new_app_state()
+    s2.chats.push(Chat {
+        id: 9, title: "Direct", last_message: "", unread_count: 0, order: 1, is_muted: true
+    })
+    assert is_chat_muted_effective(s2, 9)
+    assert !is_chat_muted_effective(s2, 10)
+
+    // Rich-only muted chats not yet in s.chats are also respected.
+    set_chat_muted(mut s2.rich, 11, true)
+    assert is_chat_muted_effective(s2, 11)
+
+    // Unmuting via set_chat_muted_state clears the direct flag too.
+    set_chat_muted_state(mut s2, 9, false)
+    assert !is_chat_muted_effective(s2, 9)
+    assert !s2.chats[0].is_muted
+
+    // Zero chat IDs are ignored.
+    set_chat_muted_state(mut s2, 0, true)
+    assert !is_chat_muted_effective(s2, 0)
+}
+
+test "rich_event_affects_ui for ChatNotificationSettings covers selected chat and effective mute state" {
+    let s = new_app_state()
+    for i in 1..31 {
+        let id = i.to_i64()
+        apply_event(mut s, TdEvent.ChatLoaded(Chat {
+            id, title: "Chat $id", last_message: "", unread_count: 0, order: 100 - id
+        }))
+    }
+    select_chat(mut s, 1)
+    s.chat_list_win_start = 0u64
+    s.chat_list_win_end = 2u64
+
+    // Selected chat and visible sidebar chats repaint; off-screen chats do not.
+    assert rich_event_affects_ui(s, RichTdEvent.ChatNotificationSettings { chat_id: 1, mute_for: 3600 })
+    assert rich_event_affects_ui(s, RichTdEvent.ChatNotificationSettings { chat_id: 2, mute_for: 3600 })
+    assert !rich_event_affects_ui(s, RichTdEvent.ChatNotificationSettings { chat_id: 30, mute_for: 3600 })
+
+    // Mute then unmute round-trip on the selected chat.
+    apply_rich_event(mut s, RichTdEvent.ChatNotificationSettings { chat_id: 1, mute_for: 3600 })
+    assert is_chat_muted_effective(s, 1)
+    assert !rich_event_affects_ui(s, RichTdEvent.ChatNotificationSettings { chat_id: 1, mute_for: 3600 })
+    assert rich_event_affects_ui(s, RichTdEvent.ChatNotificationSettings { chat_id: 1, mute_for: 0 })
+    apply_rich_event(mut s, RichTdEvent.ChatNotificationSettings { chat_id: 1, mute_for: 0 })
+    assert !is_chat_muted_effective(s, 1)
+    assert !rich_event_affects_ui(s, RichTdEvent.ChatNotificationSettings { chat_id: 1, mute_for: 0 })
+    assert rich_event_affects_ui(s, RichTdEvent.ChatNotificationSettings { chat_id: 1, mute_for: 3600 })
+
+    // Effective mute state honours a directly muted Chat entry.
+    let s2 = new_app_state()
+    s2.chats.push(Chat {
+        id: 7, title: "Direct", last_message: "", unread_count: 0, order: 10, is_muted: true
+    })
+    s2.selected_chat_id = .Some(7)
+    assert rich_event_affects_ui(s2, RichTdEvent.ChatNotificationSettings { chat_id: 7, mute_for: 0 })
+    assert !rich_event_affects_ui(s2, RichTdEvent.ChatNotificationSettings { chat_id: 7, mute_for: 3600 })
+}
+
+test "ChatPermissionsUpdated updates the chat and affects UI only when the selected value changes" {
+    let s = permission_test_state(ChatKind.BasicGroup, true, 0)
+    assert s.chats[0].can_send_basic_messages
+    assert can_send_in_chat(s, s.chats[0])
+    assert rich_event_affects_ui(s, RichTdEvent.ChatPermissionsUpdated { chat_id: 404, can_send_basic_messages: false })
+
+    apply_rich_event(mut s, RichTdEvent.ChatPermissionsUpdated { chat_id: 404, can_send_basic_messages: false })
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].title == "Test Chat"
+    assert s.chats[0].chat_kind is ChatKind.BasicGroup
+    assert !can_send_in_chat(s, s.chats[0])
+    assert !rich_event_affects_ui(s, RichTdEvent.ChatPermissionsUpdated { chat_id: 404, can_send_basic_messages: false })
+    assert rich_event_affects_ui(s, RichTdEvent.ChatPermissionsUpdated { chat_id: 404, can_send_basic_messages: true })
+
+    // Non-selected chat permission updates do not repaint the current chat pane.
+    assert !rich_event_affects_ui(s, RichTdEvent.ChatPermissionsUpdated { chat_id: 999, can_send_basic_messages: false })
+    // Unknown chat IDs are safe no-ops.
+    apply_rich_event(mut s, RichTdEvent.ChatPermissionsUpdated { chat_id: 999, can_send_basic_messages: false })
+    assert s.chats.len() == 1
+}
+
+test "SupergroupRightsUpdated stores rights and drives UI invalidation" {
+    let s = permission_test_state(ChatKind.Channel, false, 555)
+    assert supergroup_rights_for(s.rich, 555) is .None
+    assert !can_send_in_chat(s, s.chats[0])
+
+    let admin = SupergroupRights {
+        can_post: true
+        can_edit: true
+        can_delete: true
+        can_pin: true
+        is_admin_or_creator: true
+        is_member: true
+    }
+    assert rich_event_affects_ui(s, RichTdEvent.SupergroupRightsUpdated { group_id: 555, rights: admin })
+    apply_rich_event(mut s, RichTdEvent.SupergroupRightsUpdated { group_id: 555, rights: admin })
+    match supergroup_rights_for(s.rich, 555) {
+        .Some(r) => assert r == admin
+        .None => assert false
+    }
+    assert can_send_in_chat(s, s.chats[0])
+    assert !rich_event_affects_ui(s, RichTdEvent.SupergroupRightsUpdated { group_id: 555, rights: admin })
+
+    let member = SupergroupRights { is_member: true }
+    assert rich_event_affects_ui(s, RichTdEvent.SupergroupRightsUpdated { group_id: 555, rights: member })
+    apply_rich_event(mut s, RichTdEvent.SupergroupRightsUpdated { group_id: 555, rights: member })
+    assert !can_send_in_chat(s, s.chats[0])
+
+    // Unrelated group IDs do not affect the selected chat.
+    assert !rich_event_affects_ui(s, RichTdEvent.SupergroupRightsUpdated { group_id: 999, rights: admin })
+    // media_events_affect_ui picks up rights events through rich_event_affects_ui.
+    assert media_events_affect_ui(s, [RichTdEvent.SupergroupRightsUpdated { group_id: 555, rights: admin }])
+    assert !media_events_affect_ui(s, [RichTdEvent.SupergroupRightsUpdated { group_id: 555, rights: member }])
+
+    // Supergroup chats match too.
+    let sg = permission_test_state(ChatKind.Supergroup, true, 555)
+    assert rich_event_affects_ui(sg, RichTdEvent.SupergroupRightsUpdated { group_id: 555, rights: member })
+}
+
+test "MessageViewCountUpdated stores view counts and affects UI only on changes" {
+    let s = permission_test_state(ChatKind.Channel, false, 555)
+    assert message_view_count(s.rich, 501) == 0
+    assert rich_event_affects_ui(s, RichTdEvent.MessageViewCountUpdated { chat_id: 404, message_id: 501, view_count: 173 })
+
+    apply_rich_event(mut s, RichTdEvent.MessageViewCountUpdated { chat_id: 404, message_id: 501, view_count: 173 })
+    assert message_view_count(s.rich, 501) == 173
+    assert !rich_event_affects_ui(s, RichTdEvent.MessageViewCountUpdated { chat_id: 404, message_id: 501, view_count: 173 })
+    assert rich_event_affects_ui(s, RichTdEvent.MessageViewCountUpdated { chat_id: 404, message_id: 501, view_count: 608 })
+
+    // Other chats do not affect the selected chat pane.
+    assert !rich_event_affects_ui(s, RichTdEvent.MessageViewCountUpdated { chat_id: 999, message_id: 501, view_count: 1000 })
+
+    // media_events_affect_ui picks up view-count events through rich_event_affects_ui.
+    assert media_events_affect_ui(s, [RichTdEvent.MessageViewCountUpdated { chat_id: 404, message_id: 501, view_count: 608 }])
+    assert !media_events_affect_ui(s, [RichTdEvent.MessageViewCountUpdated { chat_id: 404, message_id: 501, view_count: 173 }])
+
+    // Zero clears the stored count.
+    apply_rich_event(mut s, RichTdEvent.MessageViewCountUpdated { chat_id: 404, message_id: 501, view_count: 0 })
+    assert message_view_count(s.rich, 501) == 0
+}
+
+test "selected_chat_group_matches includes channels for live member count updates" {
+    let s = permission_test_state(ChatKind.Channel, false, 555)
+    assert rich_event_affects_ui(s, RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id: 555, member_count: 31830 })
+    apply_rich_event(mut s, RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id: 555, member_count: 31830 })
+    assert s.rich.supergroup_member_counts.lookup(555) == .Some(31830)
+    assert !rich_event_affects_ui(s, RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id: 555, member_count: 31830 })
+    assert rich_event_affects_ui(s, RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id: 555, member_count: 31900 })
+
+    // Basic group flag or another group ID does not match a channel.
+    assert !rich_event_affects_ui(s, RichTdEvent.ChatMemberCountUpdated { is_supergroup: false, group_id: 555, member_count: 31900 })
+    assert !rich_event_affects_ui(s, RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id: 556, member_count: 31900 })
+
+    // Supergroups still match.
+    let sg = permission_test_state(ChatKind.Supergroup, true, 555)
+    assert rich_event_affects_ui(sg, RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id: 555, member_count: 10 })
+}
+
+test "resolve_sender_name resolves chat senders to titles and never leaks Chat id strings" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: -1001234567890, title: "Hacker News", last_message: "", unread_count: 0, order: 10,
+        chat_kind: ChatKind.Channel, group_id: 555
+    }))
+    apply_event(mut s, TdEvent.UserLoaded { id: 77, display_name: "Ada Lovelace" })
+
+    let chat_sender = Message {
+        id: 1, chat_id: -1001234567890, sender_name: "", is_outgoing: false, text: "post", date: 100,
+        sender_chat_id: -1001234567890
+    }
+    assert resolve_sender_name(s, chat_sender) == "Hacker News"
+
+    let unknown_chat_sender = Message {
+        id: 2, chat_id: -1001234567890, sender_name: "", is_outgoing: false, text: "post", date: 101,
+        sender_chat_id: -1009999999999
+    }
+    assert resolve_sender_name(s, unknown_chat_sender) == ""
+
+    // Legacy raw "Chat <id>" fallback strings are suppressed.
+    let legacy_chat_string = Message {
+        id: 3, chat_id: -1001234567890, sender_name: "Chat -1001234567890", is_outgoing: false, text: "post", date: 102
+    }
+    assert resolve_sender_name(s, legacy_chat_string) == ""
+
+    let user_sender = Message {
+        id: 4, chat_id: -1001234567890, sender_name: "User 77", is_outgoing: false, text: "hi", date: 103,
+        sender_user_id: 77
+    }
+    assert resolve_sender_name(s, user_sender) == "Ada Lovelace"
+
+    let outgoing = Message {
+        id: 5, chat_id: -1001234567890, sender_name: "You", is_outgoing: true, text: "hi", date: 104,
+        sender_chat_id: -1001234567890
+    }
+    assert resolve_sender_name(s, outgoing) == "You"
+
+    let plain = Message {
+        id: 6, chat_id: 42, sender_name: "Alice", is_outgoing: false, text: "hi", date: 105
+    }
+    assert resolve_sender_name(s, plain) == "Alice"
+
+    // End-to-end parse -> state -> resolve for a channel post.
+    let raw = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":20,\"chat_id\":-1001234567890,\"is_outgoing\":false,\"date\":200,\"sender_id\":{\"@type\":\"messageSenderChat\",\"chat_id\":-1001234567890},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"parsed post\"}}}}"
+    match parse_td_event(raw) {
+        TdEvent.NewMessage(m) => {
+            assert m.sender_chat_id == -1001234567890
+            assert resolve_sender_name(s, m) == "Hacker News"
+        }
+        _ => assert false
+    }
+}
+
+test "can_send_in_chat follows TDLib permission rules" {
+    // Private chats are always writable.
+    let s_priv = permission_test_state(ChatKind.Private, false, 0)
+    assert can_send_in_chat(s_priv, s_priv.chats[0])
+
+    // Basic groups follow chat.permissions.can_send_basic_messages.
+    let s_bg = permission_test_state(ChatKind.BasicGroup, true, 0)
+    assert can_send_in_chat(s_bg, s_bg.chats[0])
+    let s_bg_ro = permission_test_state(ChatKind.BasicGroup, false, 0)
+    assert !can_send_in_chat(s_bg_ro, s_bg_ro.chats[0])
+
+    // Channels default to read-only until supergroup rights prove can_post.
+    let s_ch = permission_test_state(ChatKind.Channel, true, 555)
+    assert !can_send_in_chat(s_ch, s_ch.chats[0])
+    set_supergroup_rights(mut s_ch.rich, 555, SupergroupRights { can_post: false, is_member: true })
+    assert !can_send_in_chat(s_ch, s_ch.chats[0])
+    set_supergroup_rights(mut s_ch.rich, 555, SupergroupRights { can_post: true, is_admin_or_creator: true, is_member: true })
+    assert can_send_in_chat(s_ch, s_ch.chats[0])
+
+    // Supergroups with unknown rights follow chat.can_send_basic_messages.
+    let s_sg = permission_test_state(ChatKind.Supergroup, true, 555)
+    assert can_send_in_chat(s_sg, s_sg.chats[0])
+    let s_sg_ro = permission_test_state(ChatKind.Supergroup, false, 555)
+    assert !can_send_in_chat(s_sg_ro, s_sg_ro.chats[0])
+
+    // Admins/creators can send even when chat.permissions forbids basic messages.
+    set_supergroup_rights(mut s_sg_ro.rich, 555, SupergroupRights { is_admin_or_creator: true, is_member: true })
+    assert can_send_in_chat(s_sg_ro, s_sg_ro.chats[0])
+
+    // Banned and left members cannot send.
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: false, is_banned: true })
+    assert !can_send_in_chat(s_sg, s_sg.chats[0])
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: false })
+    assert !can_send_in_chat(s_sg, s_sg.chats[0])
+
+    // Regular members follow chat.can_send_basic_messages.
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: true })
+    assert can_send_in_chat(s_sg, s_sg.chats[0])
+    set_supergroup_rights(mut s_sg_ro.rich, 555, SupergroupRights { is_member: true })
+    assert !can_send_in_chat(s_sg_ro, s_sg_ro.chats[0])
+
+    // Restricted members need both restricted_can_send and chat.can_send_basic_messages.
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: true, is_restricted: true, restricted_can_send: false })
+    assert !can_send_in_chat(s_sg, s_sg.chats[0])
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: true, is_restricted: true, restricted_can_send: true })
+    assert can_send_in_chat(s_sg, s_sg.chats[0])
+    set_supergroup_rights(mut s_sg_ro.rich, 555, SupergroupRights { is_member: true, is_restricted: true, restricted_can_send: true })
+    assert !can_send_in_chat(s_sg_ro, s_sg_ro.chats[0])
+
+    // Restricted member who is not in the chat cannot send even if permissions allow.
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: false, is_restricted: true, restricted_can_send: true })
+    assert !can_send_in_chat(s_sg, s_sg.chats[0])
+}
+
+test "can_send_in_selected_chat respects selection and permissions" {
+    let empty = new_app_state()
+    assert !can_send_in_selected_chat(empty)
+
+    let s_ch = permission_test_state(ChatKind.Channel, false, 555)
+    assert !can_send_in_selected_chat(s_ch)
+    set_supergroup_rights(mut s_ch.rich, 555, SupergroupRights { can_post: true, is_admin_or_creator: true, is_member: true })
+    assert can_send_in_selected_chat(s_ch)
+
+    let s_priv = permission_test_state(ChatKind.Private, false, 0)
+    assert can_send_in_selected_chat(s_priv)
+
+    let s_bg_ro = permission_test_state(ChatKind.BasicGroup, false, 0)
+    assert !can_send_in_selected_chat(s_bg_ro)
+
+    let s_missing = new_app_state()
+    s_missing.selected_chat_id = .Some(12345)
+    assert !can_send_in_selected_chat(s_missing)
+}
+
+test "can_pin_in_chat follows per-kind rules" {
+    let s_priv = permission_test_state(ChatKind.Private, false, 0)
+    assert can_pin_in_chat(s_priv, s_priv.chats[0])
+
+    let s_bg = permission_test_state(ChatKind.BasicGroup, true, 0)
+    assert can_pin_in_chat(s_bg, s_bg.chats[0])
+    let s_bg_ro = permission_test_state(ChatKind.BasicGroup, false, 0)
+    assert !can_pin_in_chat(s_bg_ro, s_bg_ro.chats[0])
+
+    // Channel: unknown rights deny pinning; only r.can_pin grants it.
+    let s_ch = permission_test_state(ChatKind.Channel, false, 555)
+    assert !can_pin_in_chat(s_ch, s_ch.chats[0])
+    set_supergroup_rights(mut s_ch.rich, 555, SupergroupRights { can_post: true, can_pin: false, is_admin_or_creator: true, is_member: true })
+    assert !can_pin_in_chat(s_ch, s_ch.chats[0])
+    set_supergroup_rights(mut s_ch.rich, 555, SupergroupRights { can_post: false, can_pin: true, is_admin_or_creator: true, is_member: true })
+    assert can_pin_in_chat(s_ch, s_ch.chats[0])
+
+    // Supergroup: unknown rights fall back to can_send_in_chat.
+    let s_sg = permission_test_state(ChatKind.Supergroup, true, 555)
+    assert can_pin_in_chat(s_sg, s_sg.chats[0])
+    let s_sg_ro = permission_test_state(ChatKind.Supergroup, false, 555)
+    assert !can_pin_in_chat(s_sg_ro, s_sg_ro.chats[0])
+
+    // Admin/creator must hold can_pin.
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_admin_or_creator: true, is_member: true, can_pin: false })
+    assert !can_pin_in_chat(s_sg, s_sg.chats[0])
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_admin_or_creator: true, is_member: true, can_pin: true })
+    assert can_pin_in_chat(s_sg, s_sg.chats[0])
+
+    // Regular members follow can_send_in_chat.
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: true, can_pin: true })
+    assert can_pin_in_chat(s_sg, s_sg.chats[0])
+    set_supergroup_rights(mut s_sg_ro.rich, 555, SupergroupRights { is_member: true, can_pin: true })
+    assert !can_pin_in_chat(s_sg_ro, s_sg_ro.chats[0])
+
+    // Restricted member without send rights cannot pin.
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: true, is_restricted: true, restricted_can_send: false })
+    assert !can_pin_in_chat(s_sg, s_sg.chats[0])
+
+    // Banned and left members cannot pin.
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: false, is_banned: true })
+    assert !can_pin_in_chat(s_sg, s_sg.chats[0])
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { is_member: false })
+    assert !can_pin_in_chat(s_sg, s_sg.chats[0])
+}
+
+test "can_edit_message and can_delete_message follow channel and group rules" {
+    let outgoing = permission_test_message(1, true)
+    let incoming = permission_test_message(2, false)
+
+    // Private: edit only outgoing; delete always allowed.
+    let s_priv = permission_test_state(ChatKind.Private, false, 0)
+    assert can_edit_message(s_priv, s_priv.chats[0], outgoing)
+    assert !can_edit_message(s_priv, s_priv.chats[0], incoming)
+    assert can_delete_message(s_priv, s_priv.chats[0], outgoing)
+    assert can_delete_message(s_priv, s_priv.chats[0], incoming)
+
+    // BasicGroup: edit needs outgoing + can_send; delete allows outgoing or can_send.
+    let s_bg = permission_test_state(ChatKind.BasicGroup, true, 0)
+    assert can_edit_message(s_bg, s_bg.chats[0], outgoing)
+    assert !can_edit_message(s_bg, s_bg.chats[0], incoming)
+    assert can_delete_message(s_bg, s_bg.chats[0], outgoing)
+    assert can_delete_message(s_bg, s_bg.chats[0], incoming)
+    let s_bg_ro = permission_test_state(ChatKind.BasicGroup, false, 0)
+    assert !can_edit_message(s_bg_ro, s_bg_ro.chats[0], outgoing)
+    assert !can_edit_message(s_bg_ro, s_bg_ro.chats[0], incoming)
+    assert can_delete_message(s_bg_ro, s_bg_ro.chats[0], outgoing)
+    assert !can_delete_message(s_bg_ro, s_bg_ro.chats[0], incoming)
+
+    // Channel with unknown rights is read-only even for outgoing posts.
+    let s_ch = permission_test_state(ChatKind.Channel, false, 555)
+    assert !can_edit_message(s_ch, s_ch.chats[0], outgoing)
+    assert !can_edit_message(s_ch, s_ch.chats[0], incoming)
+    assert !can_delete_message(s_ch, s_ch.chats[0], outgoing)
+    assert !can_delete_message(s_ch, s_ch.chats[0], incoming)
+
+    // Channel admin with can_post only can edit/delete own outgoing posts, not others.
+    set_supergroup_rights(mut s_ch.rich, 555, SupergroupRights { can_post: true, is_admin_or_creator: true, is_member: true })
+    assert can_edit_message(s_ch, s_ch.chats[0], outgoing)
+    assert !can_edit_message(s_ch, s_ch.chats[0], incoming)
+    assert can_delete_message(s_ch, s_ch.chats[0], outgoing)
+    assert !can_delete_message(s_ch, s_ch.chats[0], incoming)
+
+    // Channel with explicit can_edit can edit incoming posts; without can_post it cannot edit/delete outgoing.
+    set_supergroup_rights(mut s_ch.rich, 555, SupergroupRights { can_post: false, can_edit: true, can_delete: false, is_admin_or_creator: true, is_member: true })
+    assert can_edit_message(s_ch, s_ch.chats[0], incoming)
+    assert can_edit_message(s_ch, s_ch.chats[0], outgoing)
+    assert !can_delete_message(s_ch, s_ch.chats[0], outgoing)
+    assert !can_delete_message(s_ch, s_ch.chats[0], incoming)
+
+    // Channel with explicit can_delete can delete any post.
+    set_supergroup_rights(mut s_ch.rich, 555, SupergroupRights { can_post: false, can_edit: false, can_delete: true, is_admin_or_creator: true, is_member: true })
+    assert !can_edit_message(s_ch, s_ch.chats[0], outgoing)
+    assert can_delete_message(s_ch, s_ch.chats[0], incoming)
+    assert can_delete_message(s_ch, s_ch.chats[0], outgoing)
+
+    // Supergroup: edit requires outgoing + can_send; delete allows can_delete or outgoing + can_send.
+    let s_sg = permission_test_state(ChatKind.Supergroup, true, 555)
+    assert can_edit_message(s_sg, s_sg.chats[0], outgoing)
+    assert !can_edit_message(s_sg, s_sg.chats[0], incoming)
+    assert can_delete_message(s_sg, s_sg.chats[0], outgoing)
+    assert !can_delete_message(s_sg, s_sg.chats[0], incoming)
+
+    set_supergroup_rights(mut s_sg.rich, 555, SupergroupRights { can_delete: true, is_admin_or_creator: true, is_member: true })
+    assert can_delete_message(s_sg, s_sg.chats[0], incoming)
+    assert can_delete_message(s_sg, s_sg.chats[0], outgoing)
+
+    let s_sg_ro = permission_test_state(ChatKind.Supergroup, false, 555)
+    assert !can_edit_message(s_sg_ro, s_sg_ro.chats[0], outgoing)
+    assert !can_delete_message(s_sg_ro, s_sg_ro.chats[0], outgoing)
+    assert !can_delete_message(s_sg_ro, s_sg_ro.chats[0], incoming)
+
+    // A restricted/read-only member with can_delete can moderate incoming posts but cannot edit outgoing ones.
+    set_supergroup_rights(mut s_sg_ro.rich, 555, SupergroupRights { can_delete: true, is_member: true })
+    assert !can_edit_message(s_sg_ro, s_sg_ro.chats[0], outgoing)
+    assert can_delete_message(s_sg_ro, s_sg_ro.chats[0], incoming)
+}
+
+test "chat reconstructions preserve can_send_basic_messages" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: 404
+        title: "Read Only Group"
+        last_message: ""
+        unread_count: 0
+        order: 10
+        photo_file_id: 77
+        photo_local_path: "/tmp/77.jpg"
+        chat_kind: ChatKind.Supergroup
+        group_id: 555
+        can_send_basic_messages: false
+    }))
+    assert !s.chats[0].can_send_basic_messages
+
+    // ChatUpdated field updates.
+    apply_event(mut s, TdEvent.ChatUpdated {
+        chat_id: 404
+        last_message: .Some("new")
+        unread_count: .Some(1)
+        order: .Some(20)
+        last_date: .Some(1700000000)
+        last_message_id: .None
+        last_message_is_outgoing: .None
+        last_message_sender_id: .None
+        last_message_sending_state: .None
+    })
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].last_message == "new"
+
+    // ChatPhotoUpdated.
+    apply_event(mut s, TdEvent.ChatPhotoUpdated { chat_id: 404, photo_file_id: 88, local_path: "/tmp/88.jpg" })
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].photo_file_id == 88
+
+    // FileUpdated for the chat avatar.
+    apply_event(mut s, TdEvent.FileUpdated { file_id: 88, local_path: "/tmp/88_new.jpg", downloaded: true })
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].photo_local_path == "/tmp/88_new.jpg"
+
+    // Missing avatar file clears the path.
+    mark_avatar_file_missing(mut s, 88)
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].photo_local_path == ""
+
+    // Archive toggles.
+    set_chat_archived_local(mut s, 404, true)
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].is_archived
+    set_chat_archived_local(mut s, 404, false)
+    assert !s.chats[0].can_send_basic_messages
+    assert !s.chats[0].is_archived
+
+    // Read watermarks.
+    apply_rich_event(mut s, RichTdEvent.ChatReadOutbox { chat_id: 404, last_read_outbox_message_id: 500 })
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].last_read_outbox_id == 500
+    apply_rich_event(mut s, RichTdEvent.ChatReadInbox { chat_id: 404, last_read_inbox_message_id: 600, unread_count: 0 })
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].last_read_inbox_id == 600
+
+    // NewMessage last-message metadata update.
+    apply_event(mut s, TdEvent.NewMessage(Message {
+        id: 10, chat_id: 404, sender_name: "You", is_outgoing: true, text: "hello", date: 1700000100
+    }))
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].last_message_id == 10
+
+    // MessageSendSucceeded replacing the last message.
+    apply_event(mut s, TdEvent.MessageSendSucceeded {
+        old_message_id: 10
+        message: Message {
+            id: 11, chat_id: 404, sender_name: "You", is_outgoing: true, text: "hello", date: 1700000100
+        }
+    })
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].last_message_id == 11
+
+    // Mute state updates preserve permissions.
+    set_chat_muted_state(mut s, 404, true)
+    assert !s.chats[0].can_send_basic_messages
+    assert s.chats[0].is_muted
+    set_chat_muted_state(mut s, 404, false)
+    assert !s.chats[0].can_send_basic_messages
+    assert !s.chats[0].is_muted
+
+    // ChatPermissionsUpdated flips permissions and preserves other fields.
+    apply_rich_event(mut s, RichTdEvent.ChatPermissionsUpdated { chat_id: 404, can_send_basic_messages: true })
+    assert s.chats[0].can_send_basic_messages
+    assert s.chats[0].group_id == 555
+    assert s.chats[0].title == "Read Only Group"
+    assert s.chats[0].chat_kind is ChatKind.Supergroup
+}
+
+test "message reconstructions preserve sender_chat_id" {
+    let s = new_app_state()
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: -1001234567890, title: "Hacker News", last_message: "", unread_count: 0, order: 10,
+        chat_kind: ChatKind.Channel, group_id: 555
+    }))
+    select_chat(mut s, -1001234567890)
+
+    let initial: Vec<Message> = [
+        Message {
+            id: 50, chat_id: -1001234567890, sender_name: "", is_outgoing: false, text: "post", date: 100,
+            sender_chat_id: -1001234567890
+        }
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: -1001234567890, messages: move initial })
+
+    // edit_message_text preserves sender_chat_id.
+    apply_rich_event(mut s, RichTdEvent.MessageEdited { chat_id: -1001234567890, message_id: 50, new_text: "edited post" })
+    match find_message_by_id(s, -1001234567890, 50) {
+        .Some(m) => {
+            assert m.sender_chat_id == -1001234567890
+            assert m.text == "edited post"
+            assert m.sender_name == ""
+        }
+        .None => assert false
+    }
+
+    // set_message_edit_date preserves sender_chat_id.
+    apply_rich_event(mut s, RichTdEvent.MessageEditDateUpdated { chat_id: -1001234567890, message_id: 50, edit_date: 1700000500 })
+    match find_message_by_id(s, -1001234567890, 50) {
+        .Some(m) => {
+            assert m.sender_chat_id == -1001234567890
+            assert m.edit_date == 1700000500
+        }
+        .None => assert false
+    }
+
+    // MessageSendFailed preserves sender_chat_id and marks the message Failed.
+    apply_event(mut s, TdEvent.MessageSendFailed {
+        old_message_id: 60
+        message: Message {
+            id: 61, chat_id: -1001234567890, sender_name: "", is_outgoing: false, text: "failed post", date: 110,
+            sender_chat_id: -1001234567890
+        }
+        error_message: "FORBIDDEN"
+    })
+    match find_message_by_id(s, -1001234567890, 61) {
+        .Some(m) => {
+            assert m.sender_chat_id == -1001234567890
+            assert m.sending_state == SendingState.Failed
+        }
+        .None => assert false
+    }
+
+    // MessageSendSucceeded keeps sender_chat_id from the incoming message.
+    apply_event(mut s, TdEvent.MessageSendSucceeded {
+        old_message_id: 61
+        message: Message {
+            id: 62, chat_id: -1001234567890, sender_name: "", is_outgoing: false, text: "sent post", date: 111,
+            sender_chat_id: -1001234567890
+        }
+    })
+    match find_message_by_id(s, -1001234567890, 62) {
+        .Some(m) => assert m.sender_chat_id == -1001234567890
+        .None => assert false
+    }
 }

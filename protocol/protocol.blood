@@ -394,6 +394,7 @@ priv fn parse_td_event_inner(raw_json: str) -> TdEvent fails { std.json.Bad } {
             author_signature: parsed.author_signature,
             sending_state: SendingState.Failed,
             media_kind: parsed.media_kind,
+            sender_chat_id: parsed.sender_chat_id,
         }
         let error_message = match cur.opt_field("error")? {
             .Some(err_cur) => {
@@ -537,6 +538,7 @@ priv fn parse_chat(c: std.json.Cursor) -> Chat fails { std.json.Bad } {
     }
     let (photo_file_id, photo_local_path) = parse_chat_photo_small(c)?
     let (chat_kind, group_id) = parse_chat_type(c)?
+    let can_send_basic_messages = parse_chat_can_send_basic_messages(c)?
     Chat {
         id,
         title,
@@ -557,6 +559,20 @@ priv fn parse_chat(c: std.json.Cursor) -> Chat fails { std.json.Bad } {
         is_archived,
         chat_kind,
         group_id,
+        can_send_basic_messages,
+    }
+}
+
+priv fn parse_chat_can_send_basic_messages(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match c.opt_field("permissions")? {
+        .Some(p_cur) => {
+            if (p_cur.kind()? == .Object) {
+                p_cur.bool_or("can_send_basic_messages", true)?
+            } else {
+                true
+            }
+        }
+        .None => true
     }
 }
 
@@ -628,7 +644,7 @@ priv fn parse_sending_state(c: std.json.Cursor) -> SendingState fails { std.json
 
 priv fn parse_message_last_meta(msg_cur: std.json.Cursor) -> LastMessageMeta fails { std.json.Bad } {
     LastMessageMeta {
-        text: parse_message_text(msg_cur)?,
+        text: parse_message_preview(msg_cur)?,
         date: msg_cur.i64_or("date", 0)?,
         id: msg_cur.i64_or("id", 0)?,
         is_outgoing: msg_cur.bool_or("is_outgoing", false)?,
@@ -831,6 +847,7 @@ priv fn is_background_metadata_extra(extra: str) -> bool {
         || extra.starts_with("sticker_set:")
         || extra.starts_with("hist_local:")
         || extra.starts_with("viewers:")
+        || extra.starts_with("sgroup:")
 }
 
 priv fn parse_user_loaded(c: std.json.Cursor) -> TdEvent fails { std.json.Bad } {
@@ -881,6 +898,7 @@ priv fn parse_message(c: std.json.Cursor) -> Message fails { std.json.Bad } {
     let text = parse_message_text(c)?
     let media_kind = parse_content_media_kind(c)?
     let sender_user_id = parse_sender_user_id(c)?
+    let sender_chat_id = parse_sender_chat_id(c)?
     let sender_name = parse_sender_name(c, is_outgoing)?
     Message {
         id,
@@ -895,6 +913,7 @@ priv fn parse_message(c: std.json.Cursor) -> Message fails { std.json.Bad } {
         author_signature,
         sending_state,
         media_kind,
+        sender_chat_id,
     }
 }
 
@@ -904,6 +923,19 @@ priv fn parse_sender_user_id(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
             let st = s_cur.str_or("@type", "")?
             if (st == "messageSenderUser") {
                 s_cur.i64_or("user_id", 0)?
+            } else {
+                0
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn parse_sender_chat_id(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match c.opt_field("sender_id")? {
+        .Some(s_cur) => {
+            if (s_cur.kind()? == .Object && s_cur.str_or("@type", "")? == "messageSenderChat") {
+                s_cur.i64_or("chat_id", 0)?
             } else {
                 0
             }
@@ -923,8 +955,8 @@ priv fn parse_sender_name(c: std.json.Cursor, is_outgoing: bool) -> str fails { 
                 let uid = s_cur.i64_or("user_id", 0)?
                 "User $uid"
             } else if (st == "messageSenderChat") {
-                let cid = s_cur.i64_or("chat_id", 0)?
-                "Chat $cid"
+                // Chat sender IDs are carried in `Message.sender_chat_id` and resolved to titles in state.
+                ""
             } else {
                 ""
             }
@@ -946,15 +978,12 @@ priv fn parse_formatted_text_field(content_cur: std.json.Cursor, field: str) -> 
     }
 }
 
-priv fn format_with_caption(content_cur: std.json.Cursor, label: str) -> str fails { std.json.Bad } {
-    let caption = parse_formatted_text_field(content_cur, "caption")?.trim()
-    if (!caption.is_empty()) {
-        "$label $caption"
-    } else {
-        label.clone()
-    }
+priv fn parse_media_caption(content_cur: std.json.Cursor) -> str fails { std.json.Bad } {
+    parse_formatted_text_field(content_cur, "caption")?.trim()
 }
 
+/// Returns the message body text. Media messages store only their caption; previews add media
+/// labels back through `format_message_preview`.
 priv fn parse_message_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
     match c.opt_field("content")? {
         .Some(content_cur) => {
@@ -962,19 +991,19 @@ priv fn parse_message_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
             if (ct == "messageText") {
                 parse_formatted_text_field(content_cur, "text")?
             } else if (ct == "messagePhoto") {
-                format_with_caption(content_cur, "Photo")?
+                parse_media_caption(content_cur)?
             } else if (ct == "messageVideo") {
-                format_with_caption(content_cur, "Video")?
+                parse_media_caption(content_cur)?
             } else if (ct == "messageVoiceNote") {
-                format_with_caption(content_cur, "Voice message")?
+                parse_media_caption(content_cur)?
             } else if (ct == "messageVideoNote") {
-                "Video message"
+                ""
             } else if (ct == "messageDocument") {
-                format_with_caption(content_cur, "Document")?
+                parse_media_caption(content_cur)?
             } else if (ct == "messageAnimation") {
-                format_with_caption(content_cur, "GIF")?
+                parse_media_caption(content_cur)?
             } else if (ct == "messageAudio") {
-                format_with_caption(content_cur, "Audio")?
+                parse_media_caption(content_cur)?
             } else if (ct == "messageCall") {
                 let is_outgoing = c.bool_or("is_outgoing", false)?
                 format_call_text(content_cur, is_outgoing)?
@@ -1023,6 +1052,12 @@ priv fn parse_message_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
         }
         .None => ""
     }
+}
+
+priv fn parse_message_preview(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text = parse_message_text(c)?
+    let media_kind = parse_content_media_kind(c)?
+    format_message_preview(text, media_kind)
 }
 
 priv fn format_call_text(content_cur: std.json.Cursor, is_outgoing: bool) -> str fails { std.json.Bad } {

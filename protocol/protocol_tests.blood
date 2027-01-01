@@ -95,7 +95,8 @@ test "parse_td_event handles chat and message events" {
             assert chat_id == 101
             assert messages.len() == 2
             assert messages[0].text == "second"
-            assert messages[1].text == "Photo"
+            assert messages[1].text == ""
+            assert messages[1].media_kind == "photo"
         }
         _ => assert false
     }
@@ -161,19 +162,28 @@ test "parse_td_event handles updateUser and media captions" {
 
     let photo_cap = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":10,\"chat_id\":101,\"is_outgoing\":false,\"date\":100,\"content\":{\"@type\":\"messagePhoto\",\"caption\":{\"text\":\"sunset\"}}}}"
     match parse_td_event(photo_cap) {
-        TdEvent.NewMessage(m) => assert m.text == "Photo sunset"
+        TdEvent.NewMessage(m) => {
+            assert m.text == "sunset"
+            assert m.media_kind == "photo"
+        }
         _ => assert false
     }
 
     let gif_cap = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":11,\"chat_id\":101,\"is_outgoing\":false,\"date\":101,\"content\":{\"@type\":\"messageAnimation\",\"caption\":{\"text\":\"nice\"}}}}"
     match parse_td_event(gif_cap) {
-        TdEvent.NewMessage(m) => assert m.text == "GIF nice"
+        TdEvent.NewMessage(m) => {
+            assert m.text == "nice"
+            assert m.media_kind == "animation"
+        }
         _ => assert false
     }
 
     let audio_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":12,\"chat_id\":101,\"is_outgoing\":false,\"date\":102,\"content\":{\"@type\":\"messageAudio\"}}}"
     match parse_td_event(audio_msg) {
-        TdEvent.NewMessage(m) => assert m.text == "Audio"
+        TdEvent.NewMessage(m) => {
+            assert m.text == ""
+            assert m.media_kind == "audio"
+        }
         _ => assert false
     }
 
@@ -188,6 +198,98 @@ test "parse_td_event handles updateUser and media captions" {
         TdEvent.NewMessage(m) => assert m.text == "👍"
         _ => assert false
     }
+}
+
+priv fn message_from_content(content_json: str) -> Message {
+    let raw = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":7,\"chat_id\":101,\"is_outgoing\":false,\"date\":10,\"content\":$content_json}}"
+    match parse_td_event(raw) {
+        TdEvent.NewMessage(m) => m
+        _ => Message { id: 0, chat_id: 0, sender_name: "", is_outgoing: false, text: "", date: 0 }
+    }
+}
+
+priv fn last_message_preview_for_content(content_json: str) -> str {
+    let raw = "{\"@type\":\"updateChatLastMessage\",\"chat_id\":101,\"last_message\":{\"id\":1,\"chat_id\":101,\"date\":10,\"content\":$content_json},\"positions\":[{\"order\":1}]}"
+    match parse_td_event(raw) {
+        TdEvent.ChatUpdated { last_message, .. } => match last_message {
+            .Some(text) => text
+            .None => ""
+        }
+        _ => ""
+    }
+}
+
+test "media messages store pure captions while sidebar previews keep media labels" {
+    let photo_with = "{\"@type\":\"messagePhoto\",\"caption\":{\"text\":\"Retarded ad is in hdr\"}}"
+    let photo_without = "{\"@type\":\"messagePhoto\"}"
+    let photo_blank = "{\"@type\":\"messagePhoto\",\"caption\":{\"text\":\"   \"}}"
+    let m = message_from_content(photo_with)
+    assert m.text == "Retarded ad is in hdr"
+    assert m.media_kind == "photo"
+    assert last_message_preview_for_content(photo_with) == "Photo Retarded ad is in hdr"
+    assert message_from_content(photo_without).text == ""
+    assert last_message_preview_for_content(photo_without) == "Photo"
+    assert message_from_content(photo_blank).text == ""
+    assert last_message_preview_for_content(photo_blank) == "Photo"
+
+    let video_with = "{\"@type\":\"messageVideo\",\"caption\":{\"text\":\"Keynote teaser\"}}"
+    let video_without = "{\"@type\":\"messageVideo\"}"
+    let m = message_from_content(video_with)
+    assert m.text == "Keynote teaser"
+    assert m.media_kind == "video"
+    assert last_message_preview_for_content(video_with) == "Video Keynote teaser"
+    assert message_from_content(video_without).text == ""
+    assert last_message_preview_for_content(video_without) == "Video"
+
+    let doc_with = "{\"@type\":\"messageDocument\",\"caption\":{\"text\":\"Q4 report\"}}"
+    let doc_without = "{\"@type\":\"messageDocument\"}"
+    let m = message_from_content(doc_with)
+    assert m.text == "Q4 report"
+    assert m.media_kind == "document"
+    assert last_message_preview_for_content(doc_with) == "Document Q4 report"
+    assert message_from_content(doc_without).text == ""
+    assert last_message_preview_for_content(doc_without) == "Document"
+
+    let gif_with = "{\"@type\":\"messageAnimation\",\"caption\":{\"text\":\"nice\"}}"
+    let gif_without = "{\"@type\":\"messageAnimation\"}"
+    let m = message_from_content(gif_with)
+    assert m.text == "nice"
+    assert m.media_kind == "animation"
+    assert last_message_preview_for_content(gif_with) == "GIF nice"
+    assert message_from_content(gif_without).text == ""
+    assert last_message_preview_for_content(gif_without) == "GIF"
+
+    let audio_with = "{\"@type\":\"messageAudio\",\"caption\":{\"text\":\"Midnight Drive\"}}"
+    let audio_without = "{\"@type\":\"messageAudio\"}"
+    let m = message_from_content(audio_with)
+    assert m.text == "Midnight Drive"
+    assert m.media_kind == "audio"
+    assert last_message_preview_for_content(audio_with) == "Audio Midnight Drive"
+    assert message_from_content(audio_without).text == ""
+    assert last_message_preview_for_content(audio_without) == "Audio"
+
+    let voice_with = "{\"@type\":\"messageVoiceNote\",\"caption\":{\"text\":\"Listen to this\"}}"
+    let voice_without = "{\"@type\":\"messageVoiceNote\"}"
+    let m = message_from_content(voice_with)
+    assert m.text == "Listen to this"
+    assert m.media_kind == "voice_note"
+    assert last_message_preview_for_content(voice_with) == "Voice message Listen to this"
+    assert message_from_content(voice_without).text == ""
+    assert last_message_preview_for_content(voice_without) == "Voice message"
+
+    let video_note = "{\"@type\":\"messageVideoNote\"}"
+    let m = message_from_content(video_note)
+    assert m.text == ""
+    assert m.media_kind == "video_note"
+    assert last_message_preview_for_content(video_note) == "Video message"
+
+    let sticker = "{\"@type\":\"messageSticker\",\"sticker\":{\"emoji\":\"😂\"}}"
+    assert message_from_content(sticker).text == "😂 Sticker"
+    assert last_message_preview_for_content(sticker) == "😂 Sticker"
+
+    let call = "{\"@type\":\"messageCall\"}"
+    assert message_from_content(call).text == "Call"
+    assert last_message_preview_for_content(call) == "Call"
 }
 
 test "parse_td_event ignores unknown and malformed json" {
@@ -577,6 +679,106 @@ test "parse_td_event drops background metadata errors but keeps real ones" {
         TdEvent.ErrorEvent { code, message } => {
             assert code == 403
             assert message == "CHAT_WRITE_FORBIDDEN"
+        }
+        _ => assert false
+    }
+}
+
+test "parse_chat parses permissions.can_send_basic_messages with default true" {
+    let restricted_json = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":401,\"title\":\"Announcements\",\"unread_count\":0,\"permissions\":{\"@type\":\"chatPermissions\",\"can_send_basic_messages\":false},\"positions\":[]}}"
+    match parse_td_event(restricted_json) {
+        TdEvent.ChatLoaded(c) => {
+            assert c.id == 401
+            assert !c.can_send_basic_messages
+        }
+        _ => assert false
+    }
+
+    let allowed_json = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":402,\"title\":\"General\",\"unread_count\":0,\"permissions\":{\"@type\":\"chatPermissions\",\"can_send_basic_messages\":true},\"positions\":[]}}"
+    match parse_td_event(allowed_json) {
+        TdEvent.ChatLoaded(c) => assert c.can_send_basic_messages
+        _ => assert false
+    }
+
+    // Missing permissions object or missing field defaults to true.
+    let no_permissions = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":403,\"title\":\"Default\",\"unread_count\":0,\"positions\":[]}}"
+    match parse_td_event(no_permissions) {
+        TdEvent.ChatLoaded(c) => assert c.can_send_basic_messages
+        _ => assert false
+    }
+
+    let empty_permissions = "{\"@type\":\"updateNewChat\",\"chat\":{\"id\":404,\"title\":\"Empty Perm\",\"unread_count\":0,\"permissions\":{\"@type\":\"chatPermissions\"},\"positions\":[]}}"
+    match parse_td_event(empty_permissions) {
+        TdEvent.ChatLoaded(c) => assert c.can_send_basic_messages
+        _ => assert false
+    }
+
+    // Direct getChat response also carries permissions.
+    let direct_chat = "{\"@type\":\"chat\",\"id\":405,\"title\":\"Read Only\",\"unread_count\":0,\"permissions\":{\"@type\":\"chatPermissions\",\"can_send_basic_messages\":false},\"positions\":[]}"
+    match parse_td_event(direct_chat) {
+        TdEvent.ChatLoaded(c) => assert !c.can_send_basic_messages
+        _ => assert false
+    }
+}
+
+test "parse_message parses sender_chat_id and leaves sender_name empty for messageSenderChat" {
+    let chat_sender_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":15,\"chat_id\":-1001234567890,\"is_outgoing\":false,\"date\":1700000000,\"sender_id\":{\"@type\":\"messageSenderChat\",\"chat_id\":-1001234567890},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"channel post\"}}}}"
+    match parse_td_event(chat_sender_msg) {
+        TdEvent.NewMessage(m) => {
+            assert m.id == 15
+            assert m.chat_id == -1001234567890
+            assert m.sender_chat_id == -1001234567890
+            assert m.sender_user_id == 0
+            assert m.sender_name == ""
+            assert m.text == "channel post"
+        }
+        _ => assert false
+    }
+
+    let user_sender_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":16,\"chat_id\":101,\"is_outgoing\":false,\"date\":1700000001,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":77},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"hi\"}}}}"
+    match parse_td_event(user_sender_msg) {
+        TdEvent.NewMessage(m) => {
+            assert m.sender_chat_id == 0
+            assert m.sender_user_id == 77
+            assert m.sender_name == "User 77"
+        }
+        _ => assert false
+    }
+
+    // History batches preserve sender_chat_id on every message.
+    let hist = "{\"@type\":\"messages\",\"messages\":[{\"id\":20,\"chat_id\":-1001234567890,\"is_outgoing\":false,\"date\":10,\"sender_id\":{\"@type\":\"messageSenderChat\",\"chat_id\":-1001234567890},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"first\"}}}]}"
+    match parse_td_event(hist) {
+        TdEvent.HistoryLoaded { messages, .. } => {
+            assert messages.len() == 1
+            assert messages[0].sender_chat_id == -1001234567890
+            assert messages[0].sender_name == ""
+        }
+        _ => assert false
+    }
+
+    // updateMessageSendFailed reconstruction preserves sender_chat_id.
+    let failed = "{\"@type\":\"updateMessageSendFailed\",\"old_message_id\":30,\"message\":{\"id\":31,\"chat_id\":-1001234567890,\"is_outgoing\":false,\"date\":1700000002,\"sender_id\":{\"@type\":\"messageSenderChat\",\"chat_id\":-1001234567890},\"sending_state\":{\"@type\":\"messageSendingStateFailed\"},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"oops\"}}},\"error\":{\"@type\":\"error\",\"code\":403,\"message\":\"FORBIDDEN\"}}"
+    match parse_td_event(failed) {
+        TdEvent.MessageSendFailed { old_message_id, message, error_message } => {
+            assert old_message_id == 30
+            assert message.id == 31
+            assert message.sender_chat_id == -1001234567890
+            assert message.sender_name == ""
+            assert message.sending_state == SendingState.Failed
+            assert error_message == "FORBIDDEN"
+        }
+        _ => assert false
+    }
+}
+
+test "parse_td_event drops background sgroup lookup errors" {
+    assert parse_td_event("{\"@type\":\"error\",\"@extra\":\"sgroup:555\",\"code\":400,\"message\":\"Supergroup not found\"}") is TdEvent.Ignored
+    assert parse_td_event("{\"@type\":\"error\",\"@extra\":\"sgroup:-100123\",\"code\":404,\"message\":\"Not Found\"}") is TdEvent.Ignored
+
+    match parse_td_event("{\"@type\":\"error\",\"@extra\":\"other:555\",\"code\":400,\"message\":\"Real error\"}") {
+        TdEvent.ErrorEvent { code, message } => {
+            assert code == 400
+            assert message == "Real error"
         }
         _ => assert false
     }

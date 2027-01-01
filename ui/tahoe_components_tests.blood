@@ -11,6 +11,7 @@ priv enum TahoeTestMsg {
     JumpPinned
     PinAction
     DraftChanged(str)
+    Paste
     Attach
     Emoji
     Send
@@ -19,6 +20,9 @@ priv enum TahoeTestMsg {
     ClickMessage(i64)
     OpenUrl(str)
     CopyCode(str)
+    CancelMode
+    React(str)
+    ToggleMute
 }
 
 @derive(Copy)
@@ -159,7 +163,7 @@ priv fn draw_tahoe_fixture(fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>) {
                 TahoeTestMsg.HeaderInfo,
             )
 
-            tahoe_pinned_banner(mut v, "Video", t, TahoeTestMsg.JumpPinned, TahoeTestMsg.PinAction)
+            tahoe_pinned_banner(mut v, "Video", 0u32, t, true, TahoeTestMsg.JumpPinned, TahoeTestMsg.PinAction)
 
             v.col("messages", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 tahoe_message_bubble(mut v, msg_quote, TahoeBubbleMeta {
@@ -226,12 +230,15 @@ priv fn draw_tahoe_fixture(fx: TahoeFixture, mut v: ui.View<TahoeTestMsg>) {
                 mut v,
                 draft,
                 TahoeComposerFlags {},
+                TahoeComposerHeader {},
                 t,
                 { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Paste,
                 TahoeTestMsg.Attach,
                 TahoeTestMsg.Emoji,
                 TahoeTestMsg.Send,
                 TahoeTestMsg.Mic,
+                TahoeTestMsg.CancelMode,
             )
         }
     }
@@ -557,7 +564,7 @@ priv fn draw_tahoe_sticker_screenshot(fx: StickerScreenshotFixture, mut v: ui.Vi
                 TahoeTestMsg.HeaderInfo,
             )
 
-            tahoe_pinned_banner(mut v, "Video", t, TahoeTestMsg.JumpPinned, TahoeTestMsg.PinAction)
+            tahoe_pinned_banner(mut v, "Video", 0u32, t, true, TahoeTestMsg.JumpPinned, TahoeTestMsg.PinAction)
 
             v.col("messages", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
                 tahoe_message_bubble(mut v, msg_text_in, TahoeBubbleMeta {
@@ -616,12 +623,15 @@ priv fn draw_tahoe_sticker_screenshot(fx: StickerScreenshotFixture, mut v: ui.Vi
                 mut v,
                 "",
                 TahoeComposerFlags {},
+                TahoeComposerHeader {},
                 t,
                 { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Paste,
                 TahoeTestMsg.Attach,
                 TahoeTestMsg.Emoji,
                 TahoeTestMsg.Send,
                 TahoeTestMsg.Mic,
+                TahoeTestMsg.CancelMode,
             )
         }
     }
@@ -841,7 +851,7 @@ priv fn draw_tahoe_checkmarks_screenshot(fx: StickerScreenshotFixture, mut v: ui
                 TahoeTestMsg.HeaderInfo,
             )
 
-            tahoe_pinned_banner(mut v, "Video", t, TahoeTestMsg.JumpPinned, TahoeTestMsg.PinAction)
+            tahoe_pinned_banner(mut v, "Video", 0u32, t, true, TahoeTestMsg.JumpPinned, TahoeTestMsg.PinAction)
 
             v.col("messages", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
                 tahoe_message_bubble(mut v, msg_in, TahoeBubbleMeta {
@@ -916,12 +926,15 @@ priv fn draw_tahoe_checkmarks_screenshot(fx: StickerScreenshotFixture, mut v: ui
                 mut v,
                 "",
                 TahoeComposerFlags {},
+                TahoeComposerHeader {},
                 t,
                 { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Paste,
                 TahoeTestMsg.Attach,
                 TahoeTestMsg.Emoji,
                 TahoeTestMsg.Send,
                 TahoeTestMsg.Mic,
+                TahoeTestMsg.CancelMode,
             )
         }
     }
@@ -1154,12 +1167,15 @@ priv fn draw_tahoe_inline_links_screenshot(_fx: TahoeFixture, mut v: ui.View<Tah
                 mut v,
                 "",
                 TahoeComposerFlags {},
+                TahoeComposerHeader {},
                 t,
                 { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Paste,
                 TahoeTestMsg.Attach,
                 TahoeTestMsg.Emoji,
                 TahoeTestMsg.Send,
                 TahoeTestMsg.Mic,
+                TahoeTestMsg.CancelMode,
             )
         }
     }
@@ -1374,12 +1390,15 @@ priv fn draw_tahoe_rich_formatting_screenshot(fx: TahoeFixture, mut v: ui.View<T
                 mut v,
                 "",
                 TahoeComposerFlags {},
+                TahoeComposerHeader {},
                 t,
                 { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Paste,
                 TahoeTestMsg.Attach,
                 TahoeTestMsg.Emoji,
                 TahoeTestMsg.Send,
                 TahoeTestMsg.Mic,
+                TahoeTestMsg.CancelMode,
             )
         }
     }
@@ -1683,12 +1702,15 @@ priv fn draw_tahoe_media_cards_screenshot(fx: StickerScreenshotFixture, mut v: u
                 mut v,
                 "",
                 TahoeComposerFlags {},
+                TahoeComposerHeader {},
                 t,
                 { move q => TahoeTestMsg.DraftChanged(move q) },
+                TahoeTestMsg.Paste,
                 TahoeTestMsg.Attach,
                 TahoeTestMsg.Emoji,
                 TahoeTestMsg.Send,
                 TahoeTestMsg.Mic,
+                TahoeTestMsg.CancelMode,
             )
         }
     }
@@ -1854,5 +1876,205 @@ test "tahoe context menu with Seen-by viewers renders Retina 2x headless screens
         let out_path = "/Users/sphericalkat/.gemini/antigravity-cli/brain/01d3acd7-57b3-4262-82c3-a50c54e90b9f/scratch/native_menu_viewers.png"
         assert win.screenshot(out_path)
         win.close()
+    }
+}
+
+@derive(Copy)
+priv struct TahoeChannelBarFixture {
+    dark: bool
+}
+
+priv fn draw_tahoe_channel_bar_fixture(fx: TahoeChannelBarFixture, mut v: ui.View<TahoeTestMsg>) {
+    let t = design_tokens(.MacOs, fx.dark)
+    v.col("channel_bar_root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.col("bar_muted", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            tahoe_channel_bottom_bar(mut v, true, true, t, TahoeTestMsg.ToggleMute)
+        }
+        v.col("bar_unmuted", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            tahoe_channel_bottom_bar(mut v, false, true, t, TahoeTestMsg.ToggleMute)
+        }
+    }
+}
+
+priv fn tahoe_rect_or_zero(scene: ui.Scene<TahoeTestMsg>, id: ui.Id) -> ui.Rect {
+    match scene.rect_of(id) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+}
+
+test "tahoe channel bottom bar centers a Mute/Unmute capsule in dark and light modes" {
+    for mode in 0..2u64 {
+        let dark = mode == 0u64
+        let win = if dark { ui.Window.headless(.Dark) } else { ui.Window.headless(.Light) }
+        let scene = ui.Scene.open<TahoeTestMsg>(256, 640.0, 300.0)
+        let kind = scene.step_outline_with(TahoeChannelBarFixture { dark }, mut win, ui.OutlineText {}, draw_tahoe_channel_bar_fixture)
+        assert !(kind is .Idle)
+
+        let root = ui.Id.root().child("channel_bar_root")
+        let muted_bar = root.child("bar_muted").child("tahoe_channel_bar")
+        let unmuted_bar = root.child("bar_unmuted").child("tahoe_channel_bar")
+        let muted_bar_r = tahoe_rect_or_zero(scene, muted_bar)
+        let unmuted_bar_r = tahoe_rect_or_zero(scene, unmuted_bar)
+        assert muted_bar_r.w > 100.0 && (muted_bar_r.h - 40.0).abs() <= 0.5
+        assert unmuted_bar_r.w > 100.0 && (unmuted_bar_r.h - 40.0).abs() <= 0.5
+
+        let muted_btn = muted_bar.child("channel_mute_shadow").child("channel_mute_btn")
+        let unmuted_btn = unmuted_bar.child("channel_mute_shadow").child("channel_mute_btn")
+        let muted_btn_r = tahoe_rect_or_zero(scene, muted_btn)
+        let unmuted_btn_r = tahoe_rect_or_zero(scene, unmuted_btn)
+        // Capsule is at least 131pt wide and 40pt tall, centered horizontally in the bar.
+        assert muted_btn_r.w >= 131.0 && (muted_btn_r.h - 40.0).abs() <= 0.5
+        assert unmuted_btn_r.w >= 131.0 && (unmuted_btn_r.h - 40.0).abs() <= 0.5
+        let muted_cx = muted_btn_r.x + muted_btn_r.w * 0.5
+        let muted_bar_cx = muted_bar_r.x + muted_bar_r.w * 0.5
+        assert (muted_cx - muted_bar_cx).abs() <= 1.0
+        let unmuted_cx = unmuted_btn_r.x + unmuted_btn_r.w * 0.5
+        let unmuted_bar_cx = unmuted_bar_r.x + unmuted_bar_r.w * 0.5
+        assert (unmuted_cx - unmuted_bar_cx).abs() <= 1.0
+
+        // Muted renders the six-letter "Unmute" label; unmuted renders the four-letter "Mute" label.
+        let muted_label_r = tahoe_rect_or_zero(scene, muted_btn.child("label"))
+        let unmuted_label_r = tahoe_rect_or_zero(scene, unmuted_btn.child("label"))
+        assert muted_label_r.w > 35.0 && muted_label_r.h > 5.0
+        assert unmuted_label_r.w > 20.0 && unmuted_label_r.w < 35.0
+        assert muted_label_r.w > unmuted_label_r.w + 10.0
+        // Label is centered inside its button.
+        let muted_label_cx = muted_label_r.x + muted_label_r.w * 0.5
+        assert (muted_label_cx - muted_cx).abs() <= 1.0
+        let unmuted_label_cx = unmuted_label_r.x + unmuted_label_r.w * 0.5
+        assert (unmuted_label_cx - unmuted_cx).abs() <= 1.0
+    }
+}
+
+@derive(Copy)
+priv struct ReactionBubbleFixture {
+    dark: bool
+}
+
+priv fn draw_reaction_bubble_fixture(fx: ReactionBubbleFixture, mut v: ui.View<TahoeTestMsg>) {
+    let t = design_tokens(.MacOs, fx.dark)
+    let msg = Message {
+        id: 901
+        chat_id: -1009000
+        sender_name: ""
+        is_outgoing: false
+        text: "Show HN: A tiny terminal client for reading long-form tech news"
+        date: 1735400100
+    }
+    let reactions: Vec<ReactionBadge> = [
+        ReactionBadge { emoji: "👍", count: 7, chosen: false },
+        ReactionBadge { emoji: "🔥", count: 3, chosen: true },
+        ReactionBadge { emoji: "❤️", count: 12, chosen: false },
+        ReactionBadge { emoji: "😢", count: 7, chosen: false },
+        ReactionBadge { emoji: "💩", count: 5, chosen: false },
+        ReactionBadge { emoji: "😁", count: 2, chosen: false },
+        ReactionBadge { emoji: "🎉", count: 4, chosen: false },
+        ReactionBadge { emoji: "👀", count: 9, chosen: false },
+        ReactionBadge { emoji: "🚀", count: 6, chosen: false },
+        ReactionBadge { emoji: "✅", count: 8, chosen: false },
+        ReactionBadge { emoji: "😮", count: 1, chosen: false },
+        ReactionBadge { emoji: "🤔", count: 10, chosen: false },
+    ]
+    v.col("reaction_bubble_root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_message_bubble_with_reactions(
+            mut v,
+            msg,
+            TahoeBubbleMeta {
+                reactions
+                view_count: 1200
+                footer_signature: "Editorial"
+                time_label: "14:05"
+            },
+            t,
+            TahoeTestMsg.ClickMessage(901),
+            .None,
+            .None,
+            .None,
+            { url => TahoeTestMsg.OpenUrl(url.clone()) },
+            { code => TahoeTestMsg.CopyCode(code.clone()) },
+            { emoji => TahoeTestMsg.React(emoji.clone()) },
+        )
+    }
+}
+
+test "tahoe bubble with reactions wraps pills in-bubble and shows views and signature stamp" {
+    for mode in 0..2u64 {
+        let dark = mode == 0u64
+        let win = if dark { ui.Window.headless(.Dark) } else { ui.Window.headless(.Light) }
+        let scene = ui.Scene.open<TahoeTestMsg>(512, 900.0, 600.0)
+        let kind = scene.step_outline_with(ReactionBubbleFixture { dark }, mut win, ui.OutlineText {}, draw_reaction_bubble_fixture)
+        assert !(kind is .Idle)
+
+        let bubble = ui.Id.root().child("reaction_bubble_root").child("tahoe_msg_901").child("bubble")
+        let bubble_r = tahoe_rect_or_zero(scene, bubble)
+        assert bubble_r.w > 100.0 && bubble_r.h > 40.0
+        // Reactions and stamp live inside the bubble, not in a detached row below it.
+        let footer = bubble.child("rx_footer")
+        let footer_r = tahoe_rect_or_zero(scene, footer)
+        assert footer_r.w > 100.0 && footer_r.h > 20.0
+        assert footer_r.x >= bubble_r.x - 0.5 && footer_r.x + footer_r.w <= bubble_r.x + bubble_r.w + 0.5
+        assert footer_r.y >= bubble_r.y - 0.5 && footer_r.y + footer_r.h <= bubble_r.y + bubble_r.h + 0.5
+
+        // Twelve pills wrap greedily into at least two rows inside the footer.
+        let line0 = footer.child("rx_line_0")
+        let line1 = footer.child("rx_line_1")
+        let l0 = tahoe_rect_or_zero(scene, line0)
+        let l1 = tahoe_rect_or_zero(scene, line1)
+        assert l0.w > 50.0 && l0.h > 10.0
+        assert l1.w > 50.0 && l1.h > 10.0
+        assert l1.y > l0.y + 10.0
+        let row0_pills = 0u64
+        let row1_pills = 0u64
+        for i in 0..12u64 {
+            let pill0 = tahoe_rect_or_zero(scene, line0.child("react_${i}"))
+            if pill0.w > 10.0 {
+                row0_pills += 1u64
+                assert pill0.x >= bubble_r.x - 0.5 && pill0.x + pill0.w <= bubble_r.x + bubble_r.w + 0.5
+                assert pill0.y >= footer_r.y - 0.5 && pill0.y + pill0.h <= footer_r.y + footer_r.h + 0.5
+            }
+            let pill1 = tahoe_rect_or_zero(scene, line1.child("react_${i}"))
+            if pill1.w > 10.0 {
+                row1_pills += 1u64
+                assert pill1.x >= bubble_r.x - 0.5 && pill1.x + pill1.w <= bubble_r.x + bubble_r.w + 0.5
+                assert pill1.y >= footer_r.y - 0.5 && pill1.y + pill1.h <= footer_r.y + footer_r.h + 0.5
+            }
+        }
+        assert row0_pills >= 5u64
+        assert row1_pills >= 1u64
+        assert row0_pills + row1_pills == 12u64
+
+        // Views/signature stamp sits flush inside the footer, either inline on the last pill row or below it.
+        let direct_stamp = footer.child("stamp")
+        let below_stamp = footer.child("time_row").child("stamp")
+        let stamp_id = if scene.rect_of(direct_stamp) is .Some(_) {
+            direct_stamp
+        } else if scene.rect_of(below_stamp) is .Some(_) {
+            below_stamp
+        } else {
+            // Inline stamp shares the last wrapped reaction row.
+            let found = footer.child("rx_line_0").child("stamp")
+            for r in 0..12u64 {
+                let candidate = footer.child("rx_line_${r}").child("stamp")
+                if scene.rect_of(candidate) is .Some(_) { found = candidate }
+            }
+            found
+        }
+        let stamp_r = tahoe_rect_or_zero(scene, stamp_id)
+        assert stamp_r.w > 50.0 && stamp_r.h > 5.0
+        assert stamp_r.x >= bubble_r.x - 0.5 && stamp_r.x + stamp_r.w <= bubble_r.x + bubble_r.w + 0.5
+        assert stamp_r.y >= bubble_r.y - 0.5 && stamp_r.y + stamp_r.h <= bubble_r.y + bubble_r.h + 0.5
+        assert scene.rect_of(stamp_id.child("sig")) is .Some(_)
+        assert scene.rect_of(stamp_id.child("eye")) is .Some(_)
+        assert scene.rect_of(stamp_id.child("views")) is .Some(_)
+        assert scene.rect_of(stamp_id.child("time")) is .Some(_)
+        let sig_r = tahoe_rect_or_zero(scene, stamp_id.child("sig"))
+        let views_r = tahoe_rect_or_zero(scene, stamp_id.child("views"))
+        let time_r = tahoe_rect_or_zero(scene, stamp_id.child("time"))
+        // "Editorial, " is eleven glyphs at the 7pt outline advance; "1.2K" is four; "14:05" is five.
+        assert sig_r.w > 60.0
+        assert views_r.w > 15.0 && views_r.w < 35.0
+        assert time_r.w > 25.0 && time_r.w < 40.0
+        assert sig_r.x < views_r.x && views_r.x < time_r.x
     }
 }

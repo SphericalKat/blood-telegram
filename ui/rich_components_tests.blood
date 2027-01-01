@@ -49,7 +49,7 @@ priv fn draw_rich_fixture(f: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
                 RichTestMsg.SelectTab(id)
             }
 
-            chat_search_bar(mut v, "release", 3, false, t, { move q =>
+            chat_search_bar(mut v, "release", 3, false, 0.0, t, { move q =>
                 RichTestMsg.SearchChanged(move q)
             }, RichTestMsg.CloseSearch)
 
@@ -188,7 +188,7 @@ priv fn draw_empty_fixture(f: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
         }
         reply_quote_inline(mut v, "empty_reply", "", "", false, t, .None)
         inline_photo_box(mut v, "tiny_photo", 3u32, 10, 10, "", "", "", t, .None)
-        chat_search_bar(mut v, "", 1, false, t, { move q =>
+        chat_search_bar(mut v, "", 1, false, 0.0, t, { move q =>
             RichTestMsg.SearchChanged(move q)
         }, RichTestMsg.CloseSearch)
     }
@@ -342,6 +342,7 @@ priv fn draw_inline_link_click(_app: InlineLinkClickApp, mut v: ui.View<InlineLi
             t.colors.bubble_in_text,
             false,
             420.0,
+            ui.Insets.all(0.0),
             t,
             { url => InlineLinkClickMsg.OpenUrl(url.clone()) },
         ) { _code =>
@@ -595,6 +596,7 @@ priv fn draw_rich_code_click(_app: RichCodeTestApp, mut v: ui.View<RichCodeTestM
             t.colors.bubble_in_text,
             false,
             420.0,
+            ui.Insets.all(0.0),
             t,
             { url => RichCodeTestMsg.OpenUrl(url.clone()) },
         ) { code =>
@@ -691,6 +693,8 @@ test "headered single-line bubble places timestamp flush on same row as text" {
     assert tm.w > 10.0 && tm.h > 5.0
     assert (txt.y - tm.y).abs() <= 2.5
     assert tm.x >= txt.x + txt.w + 7.5
+    let body_r = rich_rect_or_zero(scene, body_id)
+    assert (tm.x + tm.w - (body_r.x + body_r.w)).abs() <= 1.5
     assert bubble.h < 56.0
     assert bubble.w < 430.0
 }
@@ -711,7 +715,7 @@ priv fn draw_stamp_multiline(_fx: RichRenderFixture, mut v: ui.View<RichTestMsg>
         chat_id: 1
         sender_name: ""
         is_outgoing: false
-        text: "Lol, ye abhi table pe candle rakh ke gaye\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        text: "Lol, ye abhi table pe candle rakh ke gaye\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         date: 1767027480
         sender_user_id: 11
     }
@@ -769,6 +773,7 @@ test "multi-line bubble flushes timestamp on short last line and stays shorter t
     }
     assert full_tm.y >= full_last.y + full_last.h - 0.5
     assert short_bubble.h > 20.0 && full_bubble.h > short_bubble.h + 8.0
+    rich_assert_stamp_right_aligned(scene, short_body, short_body.child("ln_1").child("txt"), short_body.child("ln_1").child("stamp").child("time"), 20.0)
 }
 
 priv fn draw_stamp_full_last_line(_fx: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
@@ -778,7 +783,7 @@ priv fn draw_stamp_full_last_line(_fx: RichRenderFixture, mut v: ui.View<RichTes
         chat_id: 1
         sender_name: ""
         is_outgoing: false
-        text: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        text: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         date: 1767027540
         sender_user_id: 11
     }
@@ -806,11 +811,13 @@ test "full-width last line drops timestamp below without overlapping text" {
         .Some(r) => r
         .None => ui.Rect.zero()
     }
-    assert last_txt.w > 390.0 && last_txt.h > 5.0
+    assert last_txt.w > 360.0 && last_txt.h > 5.0
     assert tm.w > 10.0 && tm.h > 5.0
     assert scene.rect_of(body_id.child("ln_1").child("stamp")) is .None
     let gap = tm.y - (last_txt.y + last_txt.h)
     assert gap >= 1.5 && gap <= 4.0
+    let body_r = rich_rect_or_zero(scene, body_id)
+    assert (tm.x + tm.w - (body_r.x + body_r.w)).abs() <= 1.5
 }
 
 priv fn draw_stamp_rich_inline(_fx: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
@@ -857,4 +864,1506 @@ test "inline rich text places timestamp on same row as styled last line" {
     assert tm.w > 10.0 && tm.h > 5.0
     assert (txt.y - tm.y).abs() <= 2.5
     assert tm.x >= txt.x + txt.w + 7.5
+    let rich_body = ui.Id.root().child("stamp_root").child("tahoe_msg_401").child("bubble").child("body")
+    let rich_body_r = rich_rect_or_zero(scene, rich_body)
+    assert (tm.x + tm.w - (rich_body_r.x + rich_body_r.w)).abs() <= 1.5
+}
+
+test "sticker_display_size preserves aspect and falls back to 168pt" {
+    let (w0, h0) = sticker_display_size(512, 512)
+    assert (w0 - 168.0).abs() < 0.01 && (h0 - 168.0).abs() < 0.01
+
+    let (w1, h1) = sticker_display_size(512, 256)
+    assert (w1 - 168.0).abs() < 0.01 && (h1 - 84.0).abs() < 0.01
+
+    let (w2, h2) = sticker_display_size(256, 512)
+    assert (w2 - 84.0).abs() < 0.01 && (h2 - 168.0).abs() < 0.01
+
+    let (w3, h3) = sticker_display_size(0, 0)
+    assert (w3 - 168.0).abs() < 0.01 && (h3 - 168.0).abs() < 0.01
+
+    let (w4, h4) = sticker_display_size(512, 0)
+    assert (w4 - 168.0).abs() < 0.01 && (h4 - 168.0).abs() < 0.01
+
+    let (w5, h5) = sticker_display_size(-1, 512)
+    assert (w5 - 168.0).abs() < 0.01 && (h5 - 168.0).abs() < 0.01
+
+    let (w6, h6) = sticker_display_size(128, 128)
+    assert (w6 - 128.0).abs() < 0.01 && (h6 - 128.0).abs() < 0.01
+
+    let (w7, h7) = sticker_display_size(1000, 500)
+    assert (w7 - 168.0).abs() < 0.01 && (h7 - 84.0).abs() < 0.01
+}
+
+@derive(Copy)
+priv struct StickerRenderFixture {
+    img_raw_id: u32
+    w_px: i64
+    h_px: i64
+    has_emoji: bool
+}
+
+priv fn draw_sticker_fixture(f: StickerRenderFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let text = if f.has_emoji { "🔥" } else { "Sticker" }
+    v.col("sticker_root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+        sticker_media_box(
+            mut v,
+            "sticker",
+            StickerBoxSpec {
+                img_raw_id: f.img_raw_id
+                w_px: f.w_px
+                h_px: f.h_px
+                fallback_text: text
+                ts: "16:57"
+            },
+            t,
+            RichTestMsg.Edit,
+        )
+    }
+}
+
+test "sticker preview and loaded share identical outer rect" {
+    let win = ui.Window.headless(.Dark)
+    let root = ui.Id.root().child("sticker_root").child("sticker")
+
+    let loaded_scene = ui.Scene.open<RichTestMsg>(256, 400.0, 300.0)
+    let loaded_fx = StickerRenderFixture { img_raw_id: 7u32, w_px: 512, h_px: 256, has_emoji: false }
+    let k1 = loaded_scene.step_outline_with(loaded_fx, mut win, ui.OutlineText {}, draw_sticker_fixture)
+    assert !(k1 is .Idle)
+    let loaded_rect = match loaded_scene.rect_of(root) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert (loaded_rect.w - 168.0).abs() < 0.01
+    assert (loaded_rect.h - 84.0).abs() < 0.01
+
+    let emoji_scene = ui.Scene.open<RichTestMsg>(256, 400.0, 300.0)
+    let emoji_fx = StickerRenderFixture { img_raw_id: 0u32, w_px: 512, h_px: 256, has_emoji: true }
+    let k2 = emoji_scene.step_outline_with(emoji_fx, mut win, ui.OutlineText {}, draw_sticker_fixture)
+    assert !(k2 is .Idle)
+    let emoji_rect = match emoji_scene.rect_of(root) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert (emoji_rect.w - loaded_rect.w).abs() < 0.01
+    assert (emoji_rect.h - loaded_rect.h).abs() < 0.01
+    let emoji_slot = match emoji_scene.rect_of(root.child("sticker_placeholder_slot")) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert (emoji_slot.w - loaded_rect.w).abs() < 0.01
+    assert (emoji_slot.h - loaded_rect.h).abs() < 0.01
+
+    let icon_scene = ui.Scene.open<RichTestMsg>(256, 400.0, 300.0)
+    let icon_fx = StickerRenderFixture { img_raw_id: 0u32, w_px: 512, h_px: 256, has_emoji: false }
+    let k3 = icon_scene.step_outline_with(icon_fx, mut win, ui.OutlineText {}, draw_sticker_fixture)
+    assert !(k3 is .Idle)
+    let icon_rect = match icon_scene.rect_of(root) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert (icon_rect.w - loaded_rect.w).abs() < 0.01
+    assert (icon_rect.h - loaded_rect.h).abs() < 0.01
+    let icon_slot = match icon_scene.rect_of(root.child("sticker_placeholder_slot")) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert (icon_slot.w - loaded_rect.w).abs() < 0.01
+    assert (icon_slot.h - loaded_rect.h).abs() < 0.01
+}
+
+@derive(Copy)
+priv struct PhotoReserveFixture {
+    img_raw_id: u32
+    w_px: i64
+    h_px: i64
+    is_video: bool
+}
+
+priv fn draw_photo_reserve_fixture(f: PhotoReserveFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let kind = if f.is_video { "video" } else { "photo" }
+    v.col("photo_root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+        inline_photo_box(mut v, "media", f.img_raw_id, f.w_px, f.h_px, kind, "", "", t, .None)
+    }
+}
+
+test "inline_photo_box reserves exact size for lowercase photo and video kinds" {
+    let win = ui.Window.headless(.Dark)
+    let root = ui.Id.root().child("photo_root").child("media")
+
+    let photo_scene = ui.Scene.open<RichTestMsg>(256, 400.0, 300.0)
+    let photo_ph = PhotoReserveFixture { img_raw_id: 0u32, w_px: 1280, h_px: 960, is_video: false }
+    let k1 = photo_scene.step_outline_with(photo_ph, mut win, ui.OutlineText {}, draw_photo_reserve_fixture)
+    assert !(k1 is .Idle)
+    let ph_rect = match photo_scene.rect_of(root) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert (ph_rect.w - 280.0).abs() < 0.01
+    assert (ph_rect.h - 210.0).abs() < 0.01
+
+    let loaded_scene = ui.Scene.open<RichTestMsg>(256, 400.0, 300.0)
+    let photo_ld = PhotoReserveFixture { img_raw_id: 7u32, w_px: 1280, h_px: 960, is_video: false }
+    let k2 = loaded_scene.step_outline_with(photo_ld, mut win, ui.OutlineText {}, draw_photo_reserve_fixture)
+    assert !(k2 is .Idle)
+    let ld_rect = match loaded_scene.rect_of(root) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert (ld_rect.w - ph_rect.w).abs() < 0.01
+    assert (ld_rect.h - ph_rect.h).abs() < 0.01
+
+    let video_scene = ui.Scene.open<RichTestMsg>(256, 400.0, 300.0)
+    let video_ph = PhotoReserveFixture { img_raw_id: 0u32, w_px: 640, h_px: 360, is_video: true }
+    let k3 = video_scene.step_outline_with(video_ph, mut win, ui.OutlineText {}, draw_photo_reserve_fixture)
+    assert !(k3 is .Idle)
+    let vid_rect = match video_scene.rect_of(root) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+    assert (vid_rect.w - 280.0).abs() < 0.01
+    assert (vid_rect.h - 157.5).abs() < 0.01
+}
+
+priv fn rich_rect_or_zero(scene: ui.Scene<RichTestMsg>, id: ui.Id) -> ui.Rect {
+    match scene.rect_of(id) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+}
+
+/// Asserts that `stamp_id` sits on the same visual row as `txt_id`, is pushed all the way to
+/// the inner right edge of the bubble (`body_id`), and stays at least `min_gap` points after
+/// the last text glyph instead of being glued next to short text.
+priv fn rich_assert_stamp_right_aligned(
+    scene: ui.Scene<RichTestMsg>,
+    body_id: ui.Id,
+    txt_id: ui.Id,
+    stamp_id: ui.Id,
+    min_gap: f32,
+) {
+    let body = rich_rect_or_zero(scene, body_id)
+    let txt = rich_rect_or_zero(scene, txt_id)
+    let tm = rich_rect_or_zero(scene, stamp_id)
+    assert txt.w > 5.0 && txt.h > 5.0
+    assert tm.w > 10.0 && tm.h > 5.0
+    assert (txt.y + txt.h * 0.5 - (tm.y + tm.h * 0.5)).abs() <= 3.0
+    assert (tm.x + tm.w - (body.x + body.w)).abs() <= 1.5
+    assert tm.x >= txt.x + txt.w + min_gap
+}
+
+priv fn draw_stamp_headered_short(_fx: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let msg_head = Message {
+        id: 601
+        chat_id: 1
+        sender_name: "Omkar Chandorkar"
+        is_outgoing: false
+        text: "yos"
+        date: 1767027660
+        sender_user_id: 11
+    }
+    let msg_reply = Message {
+        id: 602
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: "yos"
+        date: 1767027660
+        sender_user_id: 11
+    }
+    let msg_multi_reply = Message {
+        id: 603
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: "First line is wider than rhythm.\nrhythm."
+        date: 1767027660
+        sender_user_id: 11
+    }
+    v.col("stamp_root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_message_bubble(mut v, msg_head, TahoeBubbleMeta {
+            time_label: "16:57"
+            sender_badge: "Admin"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_reply, TahoeBubbleMeta {
+            time_label: "16:57"
+            reply_sender: "Alice"
+            reply_snippet: "Have you checked the dark theme contrast ratios?"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_multi_reply, TahoeBubbleMeta {
+            time_label: "16:57"
+            reply_sender: "Alice"
+            reply_snippet: "Have you checked the dark theme contrast ratios? They look off."
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+    }
+}
+
+test "short bubbles under wider header or reply right-align timestamp to bubble edge" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RichTestMsg>(256, 600.0, 300.0)
+    let kind = scene.step_outline_with(stamp_test_fixture(), mut win, ui.OutlineText {}, draw_stamp_headered_short)
+    assert !(kind is .Idle)
+
+    let root = ui.Id.root().child("stamp_root")
+    let head_bubble = root.child("tahoe_msg_601").child("bubble")
+    let head_body = head_bubble.child("body")
+    let head_bubble_r = rich_rect_or_zero(scene, head_bubble)
+    assert head_bubble_r.w > 150.0 && head_bubble_r.w < 300.0
+    rich_assert_stamp_right_aligned(scene, head_body, head_body.child("ln_0").child("txt"), head_body.child("ln_0").child("stamp").child("time"), 20.0)
+    assert scene.rect_of(head_body.child("time_row")) is .None
+
+    let reply_bubble = root.child("tahoe_msg_602").child("bubble")
+    let reply_body = reply_bubble.child("body")
+    let reply_bubble_r = rich_rect_or_zero(scene, reply_bubble)
+    assert reply_bubble_r.w > 300.0
+    rich_assert_stamp_right_aligned(scene, reply_body, reply_body.child("ln_0").child("txt"), reply_body.child("ln_0").child("stamp").child("time"), 20.0)
+    assert scene.rect_of(reply_body.child("time_row")) is .None
+
+    let multi_bubble = root.child("tahoe_msg_603").child("bubble")
+    let multi_body = multi_bubble.child("body")
+    let multi_bubble_r = rich_rect_or_zero(scene, multi_bubble)
+    assert multi_bubble_r.w > 300.0
+    rich_assert_stamp_right_aligned(scene, multi_body, multi_body.child("ln_1").child("txt"), multi_body.child("ln_1").child("stamp").child("time"), 20.0)
+    assert scene.rect_of(multi_body.child("time_row")) is .None
+}
+
+priv fn draw_stamp_standalone_compact(_fx: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let msg_short = Message {
+        id: 801
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: "ok"
+        date: 1767027720
+        sender_user_id: 11
+    }
+    let msg_long = Message {
+        id: 802
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: "This standalone line stays compact."
+        date: 1767027720
+        sender_user_id: 11
+    }
+    v.col("stamp_root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_message_bubble(mut v, msg_short, TahoeBubbleMeta {
+            time_label: "16:57"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_long, TahoeBubbleMeta {
+            time_label: "16:57"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+    }
+}
+
+test "standalone compact bubbles hug tightly instead of stretching to max width" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RichTestMsg>(256, 600.0, 300.0)
+    let kind = scene.step_outline_with(stamp_test_fixture(), mut win, ui.OutlineText {}, draw_stamp_standalone_compact)
+    assert !(kind is .Idle)
+
+    let root = ui.Id.root().child("stamp_root")
+    let short_bubble = root.child("tahoe_msg_801").child("bubble_inline")
+    let short_bubble_r = rich_rect_or_zero(scene, short_bubble)
+    let short_txt = rich_rect_or_zero(scene, short_bubble.child("body"))
+    let short_stamp = rich_rect_or_zero(scene, short_bubble.child("stamp").child("time"))
+    assert short_bubble_r.w < 110.0
+    assert short_bubble_r.w < 480.0
+    assert (short_txt.y + short_txt.h * 0.5 - (short_stamp.y + short_stamp.h * 0.5)).abs() <= 2.5
+    let short_gap = short_stamp.x - (short_txt.x + short_txt.w)
+    assert short_gap >= 7.5 && short_gap <= 8.5
+    assert (short_stamp.x + short_stamp.w - (short_bubble_r.x + short_bubble_r.w - 11.0)).abs() <= 1.0
+
+    let long_bubble = root.child("tahoe_msg_802").child("bubble")
+    let long_bubble_r = rich_rect_or_zero(scene, long_bubble)
+    let long_body = long_bubble.child("body")
+    let long_txt = rich_rect_or_zero(scene, long_body.child("ln_0").child("txt"))
+    let long_stamp = rich_rect_or_zero(scene, long_body.child("ln_0").child("stamp").child("time"))
+    assert long_bubble_r.w < 320.0 && long_bubble_r.w < 480.0
+    rich_assert_stamp_right_aligned(scene, long_body, long_body.child("ln_0").child("txt"), long_body.child("ln_0").child("stamp").child("time"), 7.5)
+    let long_gap = long_stamp.x - (long_txt.x + long_txt.w)
+    assert long_gap >= 7.5 && long_gap <= 8.5
+}
+
+priv fn draw_stamp_rich_multiline(_fx: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let msg_multi = Message {
+        id: 701
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: "First line has bold text here\nrhythm."
+        date: 1767027780
+        sender_user_id: 11
+    }
+    let multi_ents: Vec<MessageEntity> = [
+        MessageEntity { start_byte: 15u64, end_byte: 19u64, kind: TextEntityKind.Bold }
+    ]
+    let msg_head = Message {
+        id: 702
+        chat_id: 1
+        sender_name: "Omkar Chandorkar"
+        is_outgoing: false
+        text: "Hi @dev!"
+        date: 1767027780
+        sender_user_id: 11
+    }
+    let head_ents: Vec<MessageEntity> = [
+        MessageEntity { start_byte: 3u64, end_byte: 8u64, kind: TextEntityKind.Mention }
+    ]
+    v.col("stamp_root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_message_bubble(mut v, msg_multi, TahoeBubbleMeta {
+            time_label: "16:57"
+            reply_sender: "Alice"
+            reply_snippet: "Have you checked the dark theme contrast ratios? They look off."
+            entities: multi_ents
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_head, TahoeBubbleMeta {
+            time_label: "16:57"
+            sender_badge: "Admin"
+            entities: head_ents
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+    }
+}
+
+test "rich multi-line and headered short bubbles right-align timestamp on last line" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RichTestMsg>(256, 600.0, 300.0)
+    let kind = scene.step_outline_with(stamp_test_fixture(), mut win, ui.OutlineText {}, draw_stamp_rich_multiline)
+    assert !(kind is .Idle)
+
+    let root = ui.Id.root().child("stamp_root")
+    let multi_bubble = root.child("tahoe_msg_701").child("bubble")
+    let multi_body = multi_bubble.child("body")
+    let multi_bubble_r = rich_rect_or_zero(scene, multi_bubble)
+    assert multi_bubble_r.w > 300.0
+    let multi_line = multi_body.child("in_0").child("ln_1")
+    rich_assert_stamp_right_aligned(scene, multi_body, multi_line.child("r_0"), multi_line.child("stamp").child("time"), 20.0)
+    assert scene.rect_of(multi_body.child("time_row")) is .None
+
+    let head_bubble = root.child("tahoe_msg_702").child("bubble")
+    let head_body = head_bubble.child("body")
+    let head_line = head_body.child("in_0").child("ln_0")
+    rich_assert_stamp_right_aligned(scene, head_body, head_line.child("r_1"), head_line.child("stamp").child("time"), 20.0)
+    assert scene.rect_of(head_body.child("time_row")) is .None
+}
+
+priv fn media_radii_eq(got: [f32; 4], want: [f32; 4]) -> bool {
+    (got[0u64] - want[0u64]).abs() < 0.001
+        && (got[1u64] - want[1u64]).abs() < 0.001
+        && (got[2u64] - want[2u64]).abs() < 0.001
+        && (got[3u64] - want[3u64]).abs() < 0.001
+}
+
+test "concentric_media_radii derives exact concentric corners for every bubble grouping state" {
+    let inset = MEDIA_FRAME_INSET
+    assert (inset - 2.0).abs() < 0.001
+
+    // macOS Tahoe incoming standalone / first / middle / last-in-group outer radii.
+    assert media_radii_eq(concentric_media_radii([17.0, 17.0, 17.0, 6.0], inset, true, true), [15.0, 15.0, 15.0, 4.0])
+    assert media_radii_eq(concentric_media_radii([17.0, 17.0, 17.0, 5.0], inset, true, true), [15.0, 15.0, 15.0, 3.0])
+    assert media_radii_eq(concentric_media_radii([5.0, 17.0, 17.0, 6.0], inset, true, true), [3.0, 15.0, 15.0, 4.0])
+    assert media_radii_eq(concentric_media_radii([5.0, 17.0, 17.0, 5.0], inset, true, true), [3.0, 15.0, 15.0, 3.0])
+
+    // macOS Tahoe outgoing standalone / first / middle / last-in-group outer radii.
+    assert media_radii_eq(concentric_media_radii([17.0, 17.0, 6.0, 17.0], inset, true, true), [15.0, 15.0, 4.0, 15.0])
+    assert media_radii_eq(concentric_media_radii([17.0, 17.0, 5.0, 17.0], inset, true, true), [15.0, 15.0, 3.0, 15.0])
+    assert media_radii_eq(concentric_media_radii([17.0, 5.0, 6.0, 17.0], inset, true, true), [15.0, 3.0, 4.0, 15.0])
+    assert media_radii_eq(concentric_media_radii([17.0, 5.0, 5.0, 17.0], inset, true, true), [15.0, 3.0, 3.0, 15.0])
+
+    // Windows / Linux radii (8pt / 12pt outer, 4pt inner) stay concentric too.
+    assert media_radii_eq(concentric_media_radii([12.0, 12.0, 12.0, 4.0], inset, true, true), [10.0, 10.0, 10.0, 3.0])
+    assert media_radii_eq(concentric_media_radii([8.0, 8.0, 4.0, 8.0], inset, true, true), [6.0, 6.0, 3.0, 6.0])
+
+    // Header/reply above the media makes the top corners interior (6pt); caption/link preview below makes bottom interior.
+    assert media_radii_eq(concentric_media_radii([17.0, 17.0, 17.0, 6.0], inset, false, true), [6.0, 6.0, 15.0, 4.0])
+    assert media_radii_eq(concentric_media_radii([17.0, 17.0, 17.0, 6.0], inset, true, false), [15.0, 15.0, 6.0, 6.0])
+    assert media_radii_eq(concentric_media_radii([17.0, 17.0, 17.0, 6.0], inset, false, false), [6.0, 6.0, 6.0, 6.0])
+
+    // Clamp to the 3pt minimum for tiny grouped/tail corners.
+    assert media_radii_eq(concentric_media_radii([4.0, 5.0, 6.0, 3.0], inset, true, true), [3.0, 3.0, 4.0, 3.0])
+}
+
+@derive(Copy)
+priv struct MediaBubbleFixture {
+    img_raw_id: u32
+}
+
+priv fn draw_media_bubble_fixture(fx: MediaBubbleFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let msg_out_photo = Message {
+        id: 901
+        chat_id: 1
+        sender_name: "You"
+        is_outgoing: true
+        text: ""
+        date: 1767027420
+        sender_user_id: 1
+    }
+    let msg_caption = Message {
+        id: 902
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: "Golden hour over the alpine lake."
+        date: 1767027480
+        sender_user_id: 11
+    }
+    let msg_head_reply = Message {
+        id: 903
+        chat_id: 1
+        sender_name: "Omkar Chandorkar"
+        is_outgoing: false
+        text: ""
+        date: 1767027540
+        sender_user_id: 11
+    }
+    let msg_first = Message {
+        id: 904
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: ""
+        date: 1767027600
+        sender_user_id: 11
+    }
+    let msg_middle = Message {
+        id: 905
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: ""
+        date: 1767027660
+        sender_user_id: 11
+    }
+    let msg_video = Message {
+        id: 906
+        chat_id: 1
+        sender_name: "You"
+        is_outgoing: true
+        text: ""
+        date: 1767027720
+        sender_user_id: 1
+    }
+    v.col("media_bubble_root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_message_bubble(mut v, msg_out_photo, TahoeBubbleMeta {
+            time_label: "16:57"
+            is_read: true
+            receipt: ReceiptKind.Read
+            is_last_in_group: true
+            has_media: true
+            media_raw_id: fx.img_raw_id
+            media_w: 640
+            media_h: 480
+            media_kind: "photo"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_caption, TahoeBubbleMeta {
+            time_label: "16:57"
+            is_last_in_group: true
+            has_media: true
+            media_raw_id: fx.img_raw_id
+            media_w: 640
+            media_h: 480
+            media_kind: "photo"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_head_reply, TahoeBubbleMeta {
+            time_label: "16:58"
+            is_last_in_group: true
+            sender_badge: "Admin"
+            reply_sender: "Alice"
+            reply_snippet: "Where was this taken?"
+            has_media: true
+            media_raw_id: fx.img_raw_id
+            media_w: 640
+            media_h: 480
+            media_kind: "photo"
+        }, t, RichTestMsg.Edit, .Some(RichTestMsg.Edit), .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_first, TahoeBubbleMeta {
+            time_label: "16:59"
+            is_last_in_group: false
+            has_media: true
+            media_raw_id: fx.img_raw_id
+            media_w: 640
+            media_h: 480
+            media_kind: "photo"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_middle, TahoeBubbleMeta {
+            grouped_with_prev: true
+            time_label: "16:59"
+            is_last_in_group: false
+            has_media: true
+            media_raw_id: fx.img_raw_id
+            media_w: 640
+            media_h: 480
+            media_kind: "photo"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_video, TahoeBubbleMeta {
+            time_label: "17:00"
+            is_read: true
+            receipt: ReceiptKind.Read
+            is_last_in_group: true
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                img_raw_id: fx.img_raw_id
+                w_px: 640
+                h_px: 360
+                kind: "video"
+                file_name: "clip.mp4"
+                duration_secs: 12
+                size_bytes: 1_000_000
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+    }
+}
+
+priv fn media_assert_x_inset(scene: ui.Scene<RichTestMsg>, bubble_id: ui.Id, media_id: ui.Id) {
+    let b = rich_rect_or_zero(scene, bubble_id)
+    let m = rich_rect_or_zero(scene, media_id)
+    assert b.w > 0.0 && b.h > 0.0
+    assert m.w > 0.0 && m.h > 0.0
+    assert (m.x - b.x - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert ((b.x + b.w) - (m.x + m.w) - MEDIA_FRAME_INSET).abs() <= 0.5
+}
+
+priv fn media_assert_pill_inside(scene: ui.Scene<RichTestMsg>, media_id: ui.Id) {
+    let m = rich_rect_or_zero(scene, media_id)
+    let anchor_id = media_id.child("media_ts_anchor")
+    let pill_id = anchor_id.child("media_ts_pill")
+    assert scene.rect_of(anchor_id) is .Some(_)
+    let p = rich_rect_or_zero(scene, pill_id)
+    assert p.w > 12.0 && p.h > 8.0
+    // Official floating media timestamp pill: 22pt capsule inset 8pt from the bottom-right corner.
+    assert (p.h - 22.0).abs() <= 0.5
+    assert ((m.x + m.w) - (p.x + p.w) - 8.0).abs() <= 0.6
+    assert ((m.y + m.h) - (p.y + p.h) - 8.0).abs() <= 0.6
+    assert p.x >= m.x && p.y >= m.y && p.x + p.w <= m.x + m.w && p.y + p.h <= m.y + m.h
+    assert scene.rect_of(pill_id.child("stamp").child("time")) is .Some(_)
+}
+
+priv fn media_caption_time_rect(scene: ui.Scene<RichTestMsg>, body_id: ui.Id) -> ui.Rect {
+    for li in 0..6 {
+        let inline_id = body_id.child("ln_${li}").child("stamp").child("time")
+        if scene.rect_of(inline_id) is .Some(_) {
+            return rich_rect_or_zero(scene, inline_id)
+        }
+    }
+    let rich_inline = body_id.child("in_0").child("ln_0").child("stamp").child("time")
+    if scene.rect_of(rich_inline) is .Some(_) {
+        return rich_rect_or_zero(scene, rich_inline)
+    }
+    return rich_rect_or_zero(scene, body_id.child("time_row").child("stamp").child("time"))
+}
+
+test "photo bubbles use tight 2pt concentric frames and caption-aware timestamp placement" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RichTestMsg>(512, 700.0, 1600.0)
+    let fx = MediaBubbleFixture { img_raw_id: 7u32 }
+    let kind = scene.step_outline_with(fx, mut win, ui.OutlineText {}, draw_media_bubble_fixture)
+    assert !(kind is .Idle)
+
+    let root = ui.Id.root().child("media_bubble_root")
+
+    // 901: standalone outgoing captionless photo -> 2pt frame on all four sides, floating pill, no footer.
+    let b1 = root.child("tahoe_msg_901").child("bubble")
+    let m1 = b1.child("media")
+    media_assert_x_inset(scene, b1, m1)
+    let b1r = rich_rect_or_zero(scene, b1)
+    let m1r = rich_rect_or_zero(scene, m1)
+    assert (m1r.y - b1r.y - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert ((b1r.y + b1r.h) - (m1r.y + m1r.h) - MEDIA_FRAME_INSET).abs() <= 0.5
+    media_assert_pill_inside(scene, m1)
+    assert scene.rect_of(b1.child("time_row")) is .None
+    assert scene.rect_of(b1.child("body")) is .None
+
+    // 902: captioned photo -> 2pt sides/top, caption + flush-right timestamp below, no floating pill.
+    let b2 = root.child("tahoe_msg_902").child("bubble")
+    let m2 = b2.child("media")
+    media_assert_x_inset(scene, b2, m2)
+    let b2r = rich_rect_or_zero(scene, b2)
+    let m2r = rich_rect_or_zero(scene, m2)
+    assert (m2r.y - b2r.y - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert scene.rect_of(m2.child("media_ts_anchor")) is .None
+    let body2 = b2.child("body")
+    let body2r = rich_rect_or_zero(scene, body2)
+    assert body2r.w > 100.0 && body2r.h > 15.0
+    assert body2r.y >= m2r.y + m2r.h - 0.5
+    let cap_time = media_caption_time_rect(scene, body2)
+    assert cap_time.w > 10.0 && cap_time.h > 5.0
+    assert (cap_time.x + cap_time.w - (body2r.x + body2r.w - 9.0)).abs() <= 1.5
+    assert cap_time.y >= m2r.y + m2r.h - 0.5
+    assert scene.rect_of(b2.child("time_row")) is .None
+
+    // 903: headered + reply-quoted photo -> tight 2pt sides, header/reply padding, floating pill, no footer.
+    let b3 = root.child("tahoe_msg_903").child("bubble")
+    let m3 = b3.child("media")
+    media_assert_x_inset(scene, b3, m3)
+    let b3r = rich_rect_or_zero(scene, b3)
+    let m3r = rich_rect_or_zero(scene, m3)
+    assert ((b3r.y + b3r.h) - (m3r.y + m3r.h) - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert m3r.y > b3r.y + 20.0
+    media_assert_pill_inside(scene, m3)
+    assert scene.rect_of(b3.child("time_row")) is .None
+    let sender_pad = rich_rect_or_zero(scene, b3.child("sender_pad"))
+    assert (sender_pad.x - (b3r.x + MEDIA_FRAME_INSET)).abs() <= 0.5
+    let sender_txt = rich_rect_or_zero(scene, b3.child("sender_pad").child("sender"))
+    assert (sender_txt.x - (sender_pad.x + 9.0)).abs() <= 0.8
+    let reply_pad = rich_rect_or_zero(scene, b3.child("reply_pad"))
+    assert (reply_pad.x - (b3r.x + MEDIA_FRAME_INSET)).abs() <= 0.5
+    let reply_quote = rich_rect_or_zero(scene, b3.child("reply_pad").child("reply_quote"))
+    assert (reply_quote.x - (reply_pad.x + 6.0)).abs() <= 0.8
+
+    // 904 / 905: grouped first and middle captionless photos keep the 2pt frame and floating pill.
+    let b4 = root.child("tahoe_msg_904").child("bubble")
+    let m4 = b4.child("media")
+    media_assert_x_inset(scene, b4, m4)
+    let b4r = rich_rect_or_zero(scene, b4)
+    let m4r = rich_rect_or_zero(scene, m4)
+    assert (m4r.y - b4r.y - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert ((b4r.y + b4r.h) - (m4r.y + m4r.h) - MEDIA_FRAME_INSET).abs() <= 0.5
+    media_assert_pill_inside(scene, m4)
+
+    let b5 = root.child("tahoe_msg_905").child("bubble")
+    let m5 = b5.child("media")
+    media_assert_x_inset(scene, b5, m5)
+    let b5r = rich_rect_or_zero(scene, b5)
+    let m5r = rich_rect_or_zero(scene, m5)
+    assert (m5r.y - b5r.y - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert ((b5r.y + b5r.h) - (m5r.y + m5r.h) - MEDIA_FRAME_INSET).abs() <= 0.5
+    media_assert_pill_inside(scene, m5)
+
+    // 906: captionless video card -> 2pt frame, floating pill bottom-right, badge top-left, no footer.
+    let b6 = root.child("tahoe_msg_906").child("bubble")
+    let m6 = b6.child("media")
+    media_assert_x_inset(scene, b6, m6)
+    let b6r = rich_rect_or_zero(scene, b6)
+    let m6r = rich_rect_or_zero(scene, m6)
+    assert (m6r.y - b6r.y - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert ((b6r.y + b6r.h) - (m6r.y + m6r.h) - MEDIA_FRAME_INSET).abs() <= 0.5
+    media_assert_pill_inside(scene, m6)
+    let badge = rich_rect_or_zero(scene, m6.child("badge_pos").child("video_badge"))
+    let pill6 = rich_rect_or_zero(scene, m6.child("media_ts_anchor").child("media_ts_pill"))
+    assert badge.w > 10.0 && badge.h > 5.0
+    assert pill6.y > badge.y + badge.h
+    assert scene.rect_of(b6.child("time_row")) is .None
+}
+
+test "pre-load placeholder and loaded photo and video keep identical bubble and media rects" {
+    let win = ui.Window.headless(.Dark)
+    let scene_ph = ui.Scene.open<RichTestMsg>(512, 700.0, 1600.0)
+    let k1 = scene_ph.step_outline_with(MediaBubbleFixture { img_raw_id: 0u32 }, mut win, ui.OutlineText {}, draw_media_bubble_fixture)
+    assert !(k1 is .Idle)
+    let scene_ld = ui.Scene.open<RichTestMsg>(512, 700.0, 1600.0)
+    let k2 = scene_ld.step_outline_with(MediaBubbleFixture { img_raw_id: 7u32 }, mut win, ui.OutlineText {}, draw_media_bubble_fixture)
+    assert !(k2 is .Idle)
+
+    let root = ui.Id.root().child("media_bubble_root")
+    for i in 0..6 {
+        let mid = 901u64 + i
+        let bubble_id = root.child("tahoe_msg_${mid}").child("bubble")
+        let media_id = bubble_id.child("media")
+        let b_ph = rich_rect_or_zero(scene_ph, bubble_id)
+        let b_ld = rich_rect_or_zero(scene_ld, bubble_id)
+        let m_ph = rich_rect_or_zero(scene_ph, media_id)
+        let m_ld = rich_rect_or_zero(scene_ld, media_id)
+        assert b_ph.w > 0.0 && b_ph.h > 0.0 && m_ph.w > 0.0 && m_ph.h > 0.0
+        assert (b_ph.x - b_ld.x).abs() < 0.01 && (b_ph.y - b_ld.y).abs() < 0.01
+        assert (b_ph.w - b_ld.w).abs() < 0.01 && (b_ph.h - b_ld.h).abs() < 0.01
+        assert (m_ph.x - m_ld.x).abs() < 0.01 && (m_ph.y - m_ld.y).abs() < 0.01
+        assert (m_ph.w - m_ld.w).abs() < 0.01 && (m_ph.h - m_ld.h).abs() < 0.01
+    }
+}
+
+@derive(Copy)
+priv struct ComponentsMediaBubbleFixture {
+    platform: PlatformStyle
+    img_raw_id: u32
+}
+
+priv fn draw_components_media_bubble_fixture(fx: ComponentsMediaBubbleFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(fx.platform, true)
+    let msg_out = Message {
+        id: 1101
+        chat_id: 1
+        sender_name: "You"
+        is_outgoing: true
+        text: ""
+        date: 1767027420
+        sender_user_id: 1
+    }
+    let msg_cap = Message {
+        id: 1102
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: "Golden hour over the alpine lake."
+        date: 1767027480
+        sender_user_id: 11
+    }
+    v.col("comp_bubble_root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        message_bubble(mut v, msg_out, BubbleMeta {
+            is_read: true
+            receipt: ReceiptKind.Read
+            has_media: true
+            media_raw_id: fx.img_raw_id
+            media_w: 640
+            media_h: 480
+            media_kind: "photo"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url => RichTestMsg.SearchChanged(url.clone()) }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        message_bubble(mut v, msg_cap, BubbleMeta {
+            has_media: true
+            media_raw_id: fx.img_raw_id
+            media_w: 640
+            media_h: 480
+            media_kind: "photo"
+        }, t, RichTestMsg.Edit, .None, .None, .None, { url => RichTestMsg.SearchChanged(url.clone()) }) { code => RichTestMsg.SearchChanged(code.clone()) }
+    }
+}
+
+priv fn check_components_media_bubble_for_platform(platform: PlatformStyle) {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RichTestMsg>(512, 700.0, 700.0)
+    let fx = ComponentsMediaBubbleFixture { platform, img_raw_id: 7u32 }
+    let kind = scene.step_outline_with(fx, mut win, ui.OutlineText {}, draw_components_media_bubble_fixture)
+    assert !(kind is .Idle)
+    let root = ui.Id.root().child("comp_bubble_root")
+    let b1 = root.child("msg_1101").child("bubble")
+    let m1 = b1.child("media")
+    media_assert_x_inset(scene, b1, m1)
+    let b1r = rich_rect_or_zero(scene, b1)
+    let m1r = rich_rect_or_zero(scene, m1)
+    assert (m1r.y - b1r.y - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert ((b1r.y + b1r.h) - (m1r.y + m1r.h) - MEDIA_FRAME_INSET).abs() <= 0.5
+    media_assert_pill_inside(scene, m1)
+    assert scene.rect_of(b1.child("time_row")) is .None
+
+    let b2 = root.child("msg_1102").child("bubble")
+    let m2 = b2.child("media")
+    media_assert_x_inset(scene, b2, m2)
+    let b2r = rich_rect_or_zero(scene, b2)
+    let m2r = rich_rect_or_zero(scene, m2)
+    assert (m2r.y - b2r.y - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert scene.rect_of(m2.child("media_ts_anchor")) is .None
+    let body = b2.child("body")
+    let bodyr = rich_rect_or_zero(scene, body)
+    assert bodyr.w > 100.0 && bodyr.h > 15.0
+    assert bodyr.y >= m2r.y + m2r.h - 0.5
+    let cap_time = media_caption_time_rect(scene, body)
+    assert cap_time.w > 10.0 && cap_time.h > 5.0
+    assert (cap_time.x + cap_time.w - (bodyr.x + bodyr.w - 9.0)).abs() <= 1.5
+    assert scene.rect_of(b2.child("time_row")) is .None
+}
+
+test "Windows and Linux photo bubbles use tight 2pt concentric frames and caption-aware timestamps" {
+    check_components_media_bubble_for_platform(.Windows)
+    check_components_media_bubble_for_platform(.Linux)
+}
+
+
+priv fn media_rect(scene: ui.Scene<RichTestMsg>, id: ui.Id) -> ui.Rect {
+    match scene.rect_of(id) {
+        .Some(r) => r
+        .None => ui.Rect.zero()
+    }
+}
+
+priv fn assert_inline_media_geometry(
+    scene: ui.Scene<RichTestMsg>,
+    label: str,
+    bubble_id: ui.Id,
+    circle_key: str,
+    meta_key: str,
+    text_key: str,
+    sub_key: str,
+    stamp_pos_key: str,
+    check_compact: bool,
+) {
+    let bubble = media_rect(scene, bubble_id)
+    let media_id = bubble_id.child("media")
+    let meta_id = media_id.child(meta_key)
+    let circle = media_rect(scene, media_id.child(circle_key))
+    let sub = media_rect(scene, meta_id.child(text_key).child(sub_key))
+    let stamp = media_rect(scene, meta_id.child(stamp_pos_key).child("stamp"))
+    dbg("$label bubble x=${bubble.x} y=${bubble.y} w=${bubble.w} h=${bubble.h}")
+    dbg("$label circle x=${circle.x} y=${circle.y} w=${circle.w} h=${circle.h}")
+    dbg("$label sub x=${sub.x} y=${sub.y} w=${sub.w} h=${sub.h}")
+    dbg("$label stamp x=${stamp.x} y=${stamp.y} w=${stamp.w} h=${stamp.h}")
+    assert bubble.w > 100.0 && bubble.h > 30.0
+    // Official `40pt` circular action button with `11pt` left margin and `8pt` vertical margins.
+    assert (circle.w - 40.0).abs() <= 0.5 && (circle.h - 40.0).abs() <= 0.5
+    assert stamp.w > 10.0 && stamp.h > 5.0
+    assert sub.w > 10.0 && sub.h > 5.0
+    let circle_cy = circle.y + circle.h * 0.5
+    let bubble_cy = bubble.y + bubble.h * 0.5
+    assert (circle_cy - bubble_cy).abs() <= 0.5
+    if check_compact {
+        // macOS Tahoe document/audio/voice card: 6pt outer pad + 2pt card pad + 40pt circle + 2pt + 6pt = 56pt.
+        assert (bubble.h - 56.0).abs() <= 0.5
+        assert (circle.x - bubble.x - 11.0).abs() <= 0.5
+        assert (circle.y - bubble.y - 8.0).abs() <= 0.5
+        assert ((bubble.y + bubble.h) - (circle.y + circle.h) - 8.0).abs() <= 0.5
+        assert ((bubble.x + bubble.w) - (stamp.x + stamp.w) - 11.0).abs() <= 1.0
+        assert ((bubble.y + bubble.h) - (stamp.y + stamp.h) - 7.0).abs() <= 1.5
+    } else {
+        assert bubble.h <= 61.0 && bubble.h >= 54.0
+        assert ((bubble.x + bubble.w) - (stamp.x + stamp.w) - 13.0).abs() <= 1.5
+    }
+    assert scene.rect_of(bubble_id.child("time_row")) is .None
+    assert stamp.y > sub.y + 1.0
+    assert stamp.x + stamp.w <= bubble.x + bubble.w
+    assert stamp.y + stamp.h <= bubble.y + bubble.h
+}
+
+priv fn assert_captioned_doc_tahoe(scene: ui.Scene<RichTestMsg>, bubble_id: ui.Id) {
+    let media_id = bubble_id.child("media")
+    let body_id = bubble_id.child("body")
+    let time_stamp_id = bubble_id.child("time_row").child("stamp")
+    assert scene.rect_of(body_id) is .Some(_)
+    assert scene.rect_of(media_id.child("doc_meta").child("doc_sub_row").child("stamp")) is .None
+    assert scene.rect_of(time_stamp_id.child("time")) is .Some(_)
+    let body = media_rect(scene, body_id)
+    let time = media_rect(scene, time_stamp_id.child("time"))
+    assert time.w > 10.0 && time.h > 5.0
+    assert time.y >= body.y + body.h - 0.5
+}
+
+priv fn assert_captioned_doc_standard(scene: ui.Scene<RichTestMsg>, bubble_id: ui.Id) {
+    let media_id = bubble_id.child("media")
+    let body_id = bubble_id.child("body")
+    let time_id = bubble_id.child("time_row").child("time")
+    assert scene.rect_of(body_id) is .Some(_)
+    assert scene.rect_of(media_id.child("doc_meta").child("doc_sub_row").child("stamp")) is .None
+    assert scene.rect_of(time_id) is .Some(_)
+    let body = media_rect(scene, body_id)
+    let time = media_rect(scene, time_id)
+    assert time.w > 10.0 && time.h > 5.0
+    assert time.y >= body.y + body.h - 0.5
+}
+
+priv fn geom_waveform() -> Vec<u8> {
+    [
+        4u8, 9u8, 18u8, 28u8, 14u8, 24u8, 31u8, 20u8,
+        12u8, 6u8, 16u8, 27u8, 29u8, 19u8, 10u8, 22u8,
+        26u8, 15u8, 8u8, 17u8, 30u8, 24u8, 13u8, 7u8,
+        19u8, 25u8, 11u8, 5u8,
+    ]
+}
+
+priv fn draw_media_geom_tahoe(_fx: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let wf = geom_waveform()
+    let msg_doc_out = Message {
+        id: 501
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: true
+        text: ""
+        date: 1767031740
+    }
+    let msg_doc_in = Message {
+        id: 502
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: ""
+        date: 1767031800
+    }
+    let msg_audio_out = Message {
+        id: 503
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: true
+        text: ""
+        date: 1767031860
+    }
+    let msg_voice_in = Message {
+        id: 504
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: ""
+        date: 1767031920
+    }
+    let msg_doc_caption = Message {
+        id: 505
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: true
+        text: "Here is the updated specification for review."
+        date: 1767031980
+    }
+    v.col("geom_tahoe_root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        tahoe_message_bubble(mut v, msg_doc_out, TahoeBubbleMeta {
+            time_label: "22:09"
+            receipt: ReceiptKind.Read
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "document"
+                file_name: "CL-01-Visitor-Visa-Without-Guarantor.pdf"
+                mime_type: "application/pdf"
+                size_bytes: 151092
+                is_downloaded: true
+                is_outgoing: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_doc_in, TahoeBubbleMeta {
+            time_label: "18:35"
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "document"
+                file_name: "Q4 Architecture Review.pdf"
+                mime_type: "application/pdf"
+                size_bytes: 2_516_582
+                is_downloaded: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_audio_out, TahoeBubbleMeta {
+            time_label: "18:40"
+            receipt: ReceiptKind.Read
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "audio"
+                title: "Midnight Drive"
+                performer: "Synthwave Lab"
+                duration_secs: 222
+                is_downloaded: true
+                is_outgoing: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_voice_in, TahoeBubbleMeta {
+            time_label: "18:37"
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "voice_note"
+                duration_secs: 42
+                waveform: wf
+                is_downloaded: true
+                is_playing: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        tahoe_message_bubble(mut v, msg_doc_caption, TahoeBubbleMeta {
+            time_label: "18:45"
+            receipt: ReceiptKind.Read
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "document"
+                file_name: "Spec v2.pdf"
+                mime_type: "application/pdf"
+                size_bytes: 430029
+                is_downloaded: true
+                is_outgoing: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+    }
+}
+
+priv fn draw_media_geom_standard(_fx: RichRenderFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let wf = geom_waveform()
+    let msg_doc_out = Message {
+        id: 601
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: true
+        text: ""
+        date: 1767031740
+    }
+    let msg_doc_in = Message {
+        id: 602
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: ""
+        date: 1767031800
+    }
+    let msg_audio_out = Message {
+        id: 603
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: true
+        text: ""
+        date: 1767031860
+    }
+    let msg_voice_in = Message {
+        id: 604
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: false
+        text: ""
+        date: 1767031920
+    }
+    let msg_doc_caption = Message {
+        id: 605
+        chat_id: 1
+        sender_name: ""
+        is_outgoing: true
+        text: "Here is the updated specification for review."
+        date: 1767031980
+    }
+    v.col("geom_standard_root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        message_bubble(mut v, msg_doc_out, BubbleMeta {
+            receipt: ReceiptKind.Read
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "document"
+                file_name: "CL-01-Visitor-Visa-Without-Guarantor.pdf"
+                mime_type: "application/pdf"
+                size_bytes: 151092
+                is_downloaded: true
+                is_outgoing: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        message_bubble(mut v, msg_doc_in, BubbleMeta {
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "document"
+                file_name: "Q4 Architecture Review.pdf"
+                mime_type: "application/pdf"
+                size_bytes: 2_516_582
+                is_downloaded: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        message_bubble(mut v, msg_audio_out, BubbleMeta {
+            receipt: ReceiptKind.Read
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "audio"
+                title: "Midnight Drive"
+                performer: "Synthwave Lab"
+                duration_secs: 222
+                is_downloaded: true
+                is_outgoing: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        message_bubble(mut v, msg_voice_in, BubbleMeta {
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "voice_note"
+                duration_secs: 42
+                waveform: wf
+                is_downloaded: true
+                is_playing: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+
+        message_bubble(mut v, msg_doc_caption, BubbleMeta {
+            receipt: ReceiptKind.Read
+            has_media: true
+            media_card: .Some(MediaCardSpec {
+                kind: "document"
+                file_name: "Spec v2.pdf"
+                mime_type: "application/pdf"
+                size_bytes: 430029
+                is_downloaded: true
+                is_outgoing: true
+            })
+        }, t, RichTestMsg.Edit, .None, .None, .Some(RichTestMsg.Edit), { url =>
+            RichTestMsg.SearchChanged(url.clone())
+        }) { code => RichTestMsg.SearchChanged(code.clone()) }
+    }
+}
+
+test "tahoe document, audio, and voice note cards center circle and flush inline stamp" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RichTestMsg>(512, 900.0, 900.0)
+    let kind = scene.step_outline_with(stamp_test_fixture(), mut win, ui.OutlineText {}, draw_media_geom_tahoe)
+    assert !(kind is .Idle)
+
+    let root = ui.Id.root().child("geom_tahoe_root")
+    assert_inline_media_geometry(scene, "tahoe_doc_out", root.child("tahoe_msg_501").child("bubble"), "doc_circle", "doc_meta", "doc_text", "doc_sub", "doc_stamp_pos", true)
+    assert_inline_media_geometry(scene, "tahoe_doc_in", root.child("tahoe_msg_502").child("bubble"), "doc_circle", "doc_meta", "doc_text", "doc_sub", "doc_stamp_pos", true)
+    assert_inline_media_geometry(scene, "tahoe_audio_out", root.child("tahoe_msg_503").child("bubble"), "audio_play_btn", "audio_meta", "audio_text", "track_sub", "audio_stamp_pos", true)
+    assert_inline_media_geometry(scene, "tahoe_voice_in", root.child("tahoe_msg_504").child("bubble"), "audio_play_btn", "voice_body", "voice_text", "voice_dur", "voice_stamp_pos", true)
+    assert_captioned_doc_tahoe(scene, root.child("tahoe_msg_505").child("bubble"))
+}
+
+test "standard document, audio, and voice note cards center circle and flush inline stamp" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RichTestMsg>(512, 900.0, 900.0)
+    let kind = scene.step_outline_with(stamp_test_fixture(), mut win, ui.OutlineText {}, draw_media_geom_standard)
+    assert !(kind is .Idle)
+
+    let root = ui.Id.root().child("geom_standard_root")
+    assert_inline_media_geometry(scene, "std_doc_out", root.child("msg_601").child("bubble"), "doc_circle", "doc_meta", "doc_text", "doc_sub", "doc_stamp_pos", false)
+    assert_inline_media_geometry(scene, "std_doc_in", root.child("msg_602").child("bubble"), "doc_circle", "doc_meta", "doc_text", "doc_sub", "doc_stamp_pos", false)
+    assert_inline_media_geometry(scene, "std_audio_out", root.child("msg_603").child("bubble"), "audio_play_btn", "audio_meta", "audio_text", "track_sub", "audio_stamp_pos", false)
+    assert_inline_media_geometry(scene, "std_voice_in", root.child("msg_604").child("bubble"), "audio_play_btn", "voice_body", "voice_text", "voice_dur", "voice_stamp_pos", false)
+    assert_captioned_doc_standard(scene, root.child("msg_605").child("bubble"))
+}
+
+priv fn assert_media_aspect(size: ui.Size, w_px: i64, h_px: i64) {
+    let expected = w_px.to_f32() / h_px.to_f32()
+    let actual = size.w / size.h
+    assert (actual - expected).abs() <= 0.002
+    assert size.w > 0.0 && size.h > 0.0
+}
+
+test "media_display_size preserves exact aspect ratio for wide, ultra-wide, tall, square, and small photos" {
+    let wide = media_display_size(1200, 400)
+    assert (wide.w - 280.0).abs() <= 0.01
+    assert (wide.h - 93.3333).abs() <= 0.02
+    assert_media_aspect(wide, 1200, 400)
+
+    let ultra = media_display_size(1600, 200)
+    assert (ultra.w - 280.0).abs() <= 0.01
+    assert (ultra.h - 35.0).abs() <= 0.01
+    assert_media_aspect(ultra, 1600, 200)
+
+    let tall = media_display_size(400, 1200)
+    assert (tall.w - 80.0).abs() <= 0.01
+    assert (tall.h - 240.0).abs() <= 0.01
+    assert_media_aspect(tall, 400, 1200)
+
+    let thin_tall = media_display_size(150, 1200)
+    assert (thin_tall.w - 30.0).abs() <= 0.01
+    assert (thin_tall.h - 240.0).abs() <= 0.01
+    assert_media_aspect(thin_tall, 150, 1200)
+
+    let square = media_display_size(800, 800)
+    assert (square.w - 240.0).abs() <= 0.01
+    assert (square.h - 240.0).abs() <= 0.01
+    assert_media_aspect(square, 800, 800)
+
+    let small = media_display_size(160, 100)
+    assert (small.w - 160.0).abs() <= 0.01
+    assert (small.h - 100.0).abs() <= 0.01
+    assert_media_aspect(small, 160, 100)
+
+    let tiny = media_display_size(10, 10)
+    assert (tiny.w - 48.0).abs() <= 0.01
+    assert (tiny.h - 48.0).abs() <= 0.01
+    assert_media_aspect(tiny, 10, 10)
+}
+
+@derive(Copy)
+priv struct PhotoShapeFixture {
+    wide_raw: u32
+    ultra_raw: u32
+    tall_raw: u32
+    square_raw: u32
+    small_raw: u32
+}
+
+priv fn draw_photo_shape_fixture(fx: PhotoShapeFixture, mut v: ui.View<RichTestMsg>) {
+    let t = design_tokens(.MacOs, true)
+    let msg_wide = Message { id: 1101, chat_id: 1, sender_name: "", is_outgoing: false, text: "January 2027 / February 2027 calendar overview", date: 1 }
+    let msg_ultra = Message { id: 1102, chat_id: 1, sender_name: "", is_outgoing: false, text: "", date: 1 }
+    let msg_tall = Message { id: 1103, chat_id: 1, sender_name: "", is_outgoing: false, text: "", date: 1 }
+    let msg_square = Message { id: 1104, chat_id: 1, sender_name: "", is_outgoing: false, text: "", date: 1 }
+    let msg_small = Message { id: 1105, chat_id: 1, sender_name: "", is_outgoing: false, text: "", date: 1 }
+    v.col("photo_shape_root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0), gap: 8.0 }) { mut v =>
+        tahoe_message_bubble(mut v, msg_wide, TahoeBubbleMeta {
+            is_last_in_group: true
+            has_media: true
+            media_raw_id: fx.wide_raw
+            media_w: 1200
+            media_h: 400
+            media_kind: "photo"
+            time_label: "12:00"
+        }, t, RichTestMsg.CancelMode, .None, .None, .None, { _url => RichTestMsg.CancelMode }, { _code => RichTestMsg.CancelMode })
+
+        tahoe_message_bubble(mut v, msg_ultra, TahoeBubbleMeta {
+            is_last_in_group: true
+            has_media: true
+            media_raw_id: fx.ultra_raw
+            media_w: 1600
+            media_h: 200
+            media_kind: "photo"
+            time_label: "12:01"
+        }, t, RichTestMsg.CancelMode, .None, .None, .None, { _url => RichTestMsg.CancelMode }, { _code => RichTestMsg.CancelMode })
+
+        tahoe_message_bubble(mut v, msg_tall, TahoeBubbleMeta {
+            is_last_in_group: true
+            has_media: true
+            media_raw_id: fx.tall_raw
+            media_w: 400
+            media_h: 1200
+            media_kind: "photo"
+            time_label: "12:02"
+        }, t, RichTestMsg.CancelMode, .None, .None, .None, { _url => RichTestMsg.CancelMode }, { _code => RichTestMsg.CancelMode })
+
+        tahoe_message_bubble(mut v, msg_square, TahoeBubbleMeta {
+            is_last_in_group: true
+            has_media: true
+            media_raw_id: fx.square_raw
+            media_w: 800
+            media_h: 800
+            media_kind: "photo"
+            time_label: "12:03"
+        }, t, RichTestMsg.CancelMode, .None, .None, .None, { _url => RichTestMsg.CancelMode }, { _code => RichTestMsg.CancelMode })
+
+        tahoe_message_bubble(mut v, msg_small, TahoeBubbleMeta {
+            is_last_in_group: true
+            has_media: true
+            media_raw_id: fx.small_raw
+            media_w: 160
+            media_h: 100
+            media_kind: "photo"
+            time_label: "12:04"
+        }, t, RichTestMsg.CancelMode, .None, .None, .None, { _url => RichTestMsg.CancelMode }, { _code => RichTestMsg.CancelMode })
+    }
+}
+
+priv fn assert_photo_shape_rect(
+    scene: ui.Scene<RichTestMsg>,
+    msg_id: i64,
+    w_px: i64,
+    h_px: i64,
+    has_caption: bool,
+) {
+    let bubble = rich_rect_or_zero(scene, ui.Id.root().child("photo_shape_root").child("tahoe_msg_${msg_id}").child("bubble"))
+    let media = rich_rect_or_zero(scene, ui.Id.root().child("photo_shape_root").child("tahoe_msg_${msg_id}").child("bubble").child("media"))
+    let expected = media_display_size(w_px, h_px)
+    assert bubble.w > 0.0 && bubble.h > 0.0
+    assert (media.w - expected.w).abs() <= 0.05
+    assert (media.h - expected.h).abs() <= 0.05
+    assert_media_aspect(ui.Size { w: media.w, h: media.h }, w_px, h_px)
+    assert (media.x - bubble.x - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert ((bubble.x + bubble.w) - (media.x + media.w) - MEDIA_FRAME_INSET).abs() <= 0.5
+    assert (media.y - bubble.y - MEDIA_FRAME_INSET).abs() <= 0.5
+    if (!has_caption) {
+        assert ((bubble.y + bubble.h) - (media.y + media.h) - MEDIA_FRAME_INSET).abs() <= 0.5
+    }
+    assert media.x >= bubble.x - 0.01 && media.x + media.w <= bubble.x + bubble.w + 0.01
+    assert media.y >= bubble.y - 0.01 && media.y + media.h <= bubble.y + bubble.h + 0.01
+    assert bubble.w <= 480.01
+    assert media.w <= 280.01
+    assert media.h <= 240.01
+}
+
+test "inline photo bubbles preserve unclipped aspect ratios and 2pt concentric framing for all shapes" {
+    let win = ui.Window.headless(.Dark)
+    let scene = ui.Scene.open<RichTestMsg>(1024, 1000.0, 1200.0)
+    let fx = PhotoShapeFixture {
+        wide_raw: 0u32
+        ultra_raw: 0u32
+        tall_raw: 0u32
+        square_raw: 0u32
+        small_raw: 0u32
+    }
+    let kind = scene.step_outline_with(fx, mut win, ui.OutlineText {}, draw_photo_shape_fixture)
+    assert !(kind is .Idle)
+    assert_photo_shape_rect(scene, 1101, 1200, 400, true)
+    assert_photo_shape_rect(scene, 1102, 1600, 200, false)
+    assert_photo_shape_rect(scene, 1103, 400, 1200, false)
+    assert_photo_shape_rect(scene, 1104, 800, 800, false)
+    assert_photo_shape_rect(scene, 1105, 160, 100, false)
+}
+
+priv fn make_edge_photo_rgba(w: u64, h: u64) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    let edge: u64 = 4u64
+    for y in 0..h {
+        for x in 0..w {
+            let r: u8 = 42u8
+            let g: u8 = 48u8
+            let b: u8 = 58u8
+            if x % 20u64 == 0u64 || y % 20u64 == 0u64 {
+                r = 210u8
+                g = 216u8
+                b = 226u8
+            }
+            if x < edge {
+                r = 255u8
+                g = 0u8
+                b = 0u8
+            } else if x >= w - edge {
+                r = 0u8
+                g = 255u8
+                b = 0u8
+            }
+            if y < edge {
+                r = 0u8
+                g = 0u8
+                b = 255u8
+            } else if y >= h - edge {
+                r = 255u8
+                g = 255u8
+                b = 0u8
+            }
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(255u8)
+        }
+    }
+    pixels
+}
+
+test "inline photo edge strips render Retina 2x verification screenshot" {
+    provide { std.sys.SystemEnv, ui.WindowHost } {
+        let out_path = match std.sys.Env.var("BT_PHOTO_SHOT_OUT") {
+            .Some(p) if !p.trim().is_empty() => p.trim().clone()
+            _ => return
+        }
+        let win = ui.Window.open(
+            1280.0,
+            1200.0,
+            "Inline Photo Aspect Ratio Verification",
+            .Dark,
+            ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+        )
+        assert win.is_open()
+
+        let wide_rgba = make_edge_photo_rgba(1200u64, 400u64)
+        let ultra_rgba = make_edge_photo_rgba(1600u64, 200u64)
+        let tall_rgba = make_edge_photo_rgba(400u64, 1200u64)
+        let square_rgba = make_edge_photo_rgba(800u64, 800u64)
+        let small_rgba = make_edge_photo_rgba(160u64, 100u64)
+        let wide_img = win.upload_image(wide_rgba.view_of(), 1200u64, 400u64)
+        let ultra_img = win.upload_image(ultra_rgba.view_of(), 1600u64, 200u64)
+        let tall_img = win.upload_image(tall_rgba.view_of(), 400u64, 1200u64)
+        let square_img = win.upload_image(square_rgba.view_of(), 800u64, 800u64)
+        let small_img = win.upload_image(small_rgba.view_of(), 160u64, 100u64)
+        assert wide_img.raw != 0u32 && ultra_img.raw != 0u32 && tall_img.raw != 0u32 && square_img.raw != 0u32 && small_img.raw != 0u32
+
+        let scene = ui.Scene.open<RichTestMsg>(1024, 1280.0, 1200.0)
+        let fx = PhotoShapeFixture {
+            wide_raw: wide_img.raw
+            ultra_raw: ultra_img.raw
+            tall_raw: tall_img.raw
+            square_raw: square_img.raw
+            small_raw: small_img.raw
+        }
+        let kind = scene.step_host_with(fx, mut win, draw_photo_shape_fixture)
+        assert !(kind is .Idle)
+        let _ = win.present_offscreen(mut scene, kind, true)
+        assert win.screenshot(out_path)
+        win.close()
+    }
+}
+
+
+test "format_view_count compacts channel view counts like Telegram" {
+    assert format_view_count(0) == ""
+    assert format_view_count(-5) == ""
+    assert format_view_count(173) == "173"
+    assert format_view_count(1000) == "1K"
+    assert format_view_count(1200) == "1.2K"
+    assert format_view_count(12345) == "12K"
+    assert format_view_count(1500000) == "1.5M"
+}
+
+priv fn readonly_channel_menu_state() -> AppState {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    s.tz_offset_secs = 0
+    s.my_user_id = 1
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: -1009000
+        title: "Hacker News"
+        last_message: "Read more: https://example.com/story"
+        unread_count: 0
+        order: 10
+        chat_kind: ChatKind.Channel
+        group_id: 9000
+    }))
+    apply_event(mut s, TdEvent.HistoryLoaded {
+        chat_id: -1009000
+        messages: [
+            Message {
+                id: 11
+                chat_id: -1009000
+                sender_name: "Chat -1009000"
+                is_outgoing: false
+                text: "Read more: https://example.com/story"
+                date: 1735400100
+                sender_chat_id: -1009000
+                author_signature: "Editorial"
+            },
+        ]
+    })
+    set_message_links(mut s.rich, 11, [
+        MessageLink {
+            label: "https://example.com/story"
+            url: "https://example.com/story"
+            start_byte: 11u64
+            end_byte: 37u64
+        },
+    ])
+    select_chat(mut s, -1009000)
+    s
+}
+
+test "message menu on a read-only channel hides Reply, Edit, Pin Message, and Delete and keeps Copy Text and Open Link" {
+    let s = readonly_channel_menu_state()
+    let items = message_menu_items(s, -1009000, 11)
+    assert items.len() == 2
+    assert items[0].label == "Copy Text"
+    assert items[0].symbol == "doc.on.doc"
+    assert items[1].label == "Open Link"
+    assert items[1].symbol == "link"
+    for i in 0..items.len() {
+        let label = items[i].label
+        assert label != "Reply"
+        assert label != "Edit"
+        assert label != "Pin Message"
+        assert label != "Delete"
+    }
 }

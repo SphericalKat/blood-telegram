@@ -136,7 +136,7 @@ test "parse_message_media_and_reply parses photo sizes, reply, reactions, sticke
             assert message_id == 501
             assert chat_id == 42
             assert reply_to_message_id == 400
-            assert media == MediaAttachment { file_id: 2, local_path: "/tmp/m.jpg", width: 320, height: 240, kind: "photo", file_name: "" }
+            assert media == MediaAttachment { file_id: 3, local_path: "/tmp/x.jpg", width: 1280, height: 960, kind: "photo", file_name: "" }
         }
         _ => assert false
     }
@@ -155,10 +155,10 @@ test "parse_message_media_and_reply parses photo sizes, reply, reactions, sticke
     assert large_evs.len() == 1
     match large_evs[0] {
         RichTdEvent.MessageMediaParsed { media, .. } => {
-            assert media.file_id == 11
-            assert media.width == 1600
-            assert media.height == 1200
-            assert media.local_path == "/tmp/w.jpg"
+            assert media.file_id == 10
+            assert media.width == 800
+            assert media.height == 600
+            assert media.local_path == ""
         }
         _ => assert false
     }
@@ -169,7 +169,7 @@ test "parse_message_media_and_reply parses photo sizes, reply, reactions, sticke
     match batch_evs[0] {
         RichTdEvent.MessageMediaParsed { message_id, media, .. } => {
             assert message_id == 601
-            assert media == MediaAttachment { file_id: 21, local_path: "/tmp/t.webp", width: 128, height: 128, kind: "sticker", file_name: "" }
+            assert media == MediaAttachment { file_id: 21, local_path: "/tmp/t.webp", width: 512, height: 512, kind: "sticker", file_name: "", thumb_file_id: 21, thumb_local_path: "/tmp/t.webp" }
         }
         _ => assert false
     }
@@ -186,6 +186,56 @@ test "parse_message_media_and_reply parses photo sizes, reply, reactions, sticke
             assert reply_to_message_id == 600
             assert media.file_id == 0
             assert media.kind == ""
+        }
+        _ => assert false
+    }
+}
+
+test "messageSticker parses dimensions and static thumbnail for webp, tgs, and webm" {
+    let webp_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":701,\"chat_id\":42,\"content\":{\"@type\":\"messageSticker\",\"sticker\":{\"width\":512,\"height\":256,\"format\":{\"@type\":\"stickerFormatWebp\"},\"thumbnail\":{\"width\":128,\"height\":128,\"file\":{\"id\":11,\"local\":{\"path\":\"/tmp/w.webp\",\"is_downloading_completed\":true}}},\"sticker\":{\"id\":12,\"local\":{\"path\":\"/tmp/s.webp\",\"is_downloading_completed\":true}}}}}}"
+    let webp_evs = parse_message_media_and_reply(webp_msg)
+    assert webp_evs.len() == 1
+    match webp_evs[0] {
+        RichTdEvent.MessageMediaParsed { media, .. } => {
+            assert media.file_id == 12
+            assert media.local_path == "/tmp/s.webp"
+            assert media.width == 512
+            assert media.height == 256
+            assert media.kind == "sticker"
+            assert media.thumb_file_id == 11
+            assert media.thumb_local_path == "/tmp/w.webp"
+        }
+        _ => assert false
+    }
+
+    let tgs_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":702,\"chat_id\":42,\"content\":{\"@type\":\"messageSticker\",\"sticker\":{\"width\":512,\"height\":512,\"format\":{\"@type\":\"stickerFormatTgs\"},\"thumbnail\":{\"width\":128,\"height\":128,\"file\":{\"id\":21,\"local\":{\"path\":\"/tmp/t.webp\",\"is_downloading_completed\":true}}},\"sticker\":{\"id\":22,\"local\":{\"path\":\"/tmp/s.tgs\",\"is_downloading_completed\":true}}}}}}"
+    let tgs_evs = parse_message_media_and_reply(tgs_msg)
+    assert tgs_evs.len() == 1
+    match tgs_evs[0] {
+        RichTdEvent.MessageMediaParsed { media, .. } => {
+            assert media.file_id == 21
+            assert media.local_path == "/tmp/t.webp"
+            assert media.width == 512
+            assert media.height == 512
+            assert media.kind == "sticker"
+            assert media.thumb_file_id == 21
+            assert media.thumb_local_path == "/tmp/t.webp"
+        }
+        _ => assert false
+    }
+
+    let webm_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":703,\"chat_id\":42,\"content\":{\"@type\":\"messageSticker\",\"sticker\":{\"width\":256,\"height\":512,\"format\":{\"@type\":\"stickerFormatWebm\"},\"thumbnail\":{\"width\":128,\"height\":128,\"file\":{\"id\":31,\"local\":{\"path\":\"/tmp/v.webp\",\"is_downloading_completed\":true}}},\"sticker\":{\"id\":32,\"local\":{\"path\":\"/tmp/s.webm\",\"is_downloading_completed\":true}}}}}}"
+    let webm_evs = parse_message_media_and_reply(webm_msg)
+    assert webm_evs.len() == 1
+    match webm_evs[0] {
+        RichTdEvent.MessageMediaParsed { media, .. } => {
+            assert media.file_id == 31
+            assert media.local_path == "/tmp/v.webp"
+            assert media.width == 256
+            assert media.height == 512
+            assert media.kind == "sticker"
+            assert media.thumb_file_id == 31
+            assert media.thumb_local_path == "/tmp/v.webp"
         }
         _ => assert false
     }
@@ -576,6 +626,54 @@ test "parse_message_media_and_reply parses photo caption formatting entities" {
     assert saw_entities
 }
 
+test "rich media captions stay pure while pinned previews keep media labels" {
+    let edited_photo = "{\"@type\":\"updateMessageContent\",\"chat_id\":42,\"message_id\":7,\"new_content\":{\"@type\":\"messagePhoto\",\"caption\":{\"text\":\"Updated caption\"}}}"
+    assert parse_rich_td_event(edited_photo) == RichTdEvent.MessageEdited {
+        chat_id: 42
+        message_id: 7
+        new_text: "Updated caption"
+    }
+
+    let edited_video = "{\"@type\":\"updateMessageContent\",\"chat_id\":42,\"message_id\":8,\"new_content\":{\"@type\":\"messageVideo\"}}"
+    assert parse_rich_td_event(edited_video) == RichTdEvent.MessageEdited {
+        chat_id: 42
+        message_id: 8
+        new_text: ""
+    }
+
+    let pinned_photo = "{\"@type\":\"foundChatMessages\",\"@extra\":\"pinned:42\",\"messages\":[{\"id\":9,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"caption\":{\"text\":\"Retarded ad is in hdr\"}}}]}"
+    assert parse_rich_td_event(pinned_photo) == RichTdEvent.PinnedMessageLoaded {
+        chat_id: 42
+        message_id: 9
+        text: "Photo Retarded ad is in hdr"
+    }
+
+    let pinned_photo_empty = "{\"@type\":\"foundChatMessages\",\"@extra\":\"pinned:42\",\"messages\":[{\"id\":10,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\"}}]}"
+    assert parse_rich_td_event(pinned_photo_empty) == RichTdEvent.PinnedMessageLoaded {
+        chat_id: 42
+        message_id: 10
+        text: "Photo"
+    }
+
+    let pinned_gif = "{\"@type\":\"foundChatMessages\",\"@extra\":\"pinned:42\",\"messages\":[{\"id\":11,\"chat_id\":42,\"content\":{\"@type\":\"messageAnimation\",\"caption\":{\"text\":\"nice\"}}}]}"
+    assert parse_rich_td_event(pinned_gif) == RichTdEvent.PinnedMessageLoaded {
+        chat_id: 42
+        message_id: 11
+        text: "GIF nice"
+    }
+
+    let search_photo = "{\"@type\":\"foundChatMessages\",\"@extra\":\"search:42\",\"messages\":[{\"id\":12,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"caption\":{\"text\":\"sunset\"}}}]}"
+    match parse_rich_td_event(search_photo) {
+        RichTdEvent.SearchMessagesResult { chat_id, messages } => {
+            assert chat_id == 42
+            assert messages.len() == 1
+            assert messages[0].text == "sunset"
+            assert messages[0].media_kind == "photo"
+        }
+        _ => assert false
+    }
+}
+
 test "parse_rich_td_event parses messageViewers with @extra routing" {
     let raw = "{\"@type\":\"messageViewers\",\"@extra\":\"viewers:42:7\",\"viewers\":[{\"@type\":\"messageViewer\",\"user_id\":11,\"view_date\":1700000100},{\"@type\":\"messageViewer\",\"user_id\":22,\"view_date\":1700000200},{\"@type\":\"messageViewer\",\"user_id\":33,\"view_date\":1700000300}]}"
     assert parse_rich_td_event(raw) == RichTdEvent.MessageViewersLoaded {
@@ -631,4 +729,408 @@ test "parse_rich_td_event clears viewers loading on a viewers error" {
         == RichTdEvent.None
     assert parse_rich_td_event("{\"@type\":\"error\",\"code\":400,\"message\":\"PHONE_NUMBER_INVALID\"}")
         == RichTdEvent.None
+}
+
+test "photo size selection rejects cropped and outline TDLib sizes when box sizes exist" {
+    let cropped_vs_box = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":801,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"m\",\"width\":320,\"height\":150,\"photo\":{\"id\":1,\"local\":{\"path\":\"/tmp/m.jpg\",\"is_downloading_completed\":true}}},{\"type\":\"c\",\"width\":640,\"height\":640,\"photo\":{\"id\":2,\"local\":{\"path\":\"/tmp/c.jpg\",\"is_downloading_completed\":true}}},{\"type\":\"x\",\"width\":800,\"height\":375,\"photo\":{\"id\":3,\"local\":{\"path\":\"/tmp/x.jpg\",\"is_downloading_completed\":true}}}]}}}}"
+    let evs = parse_message_media_and_reply(cropped_vs_box)
+    assert evs.len() == 1
+    match evs[0] {
+        RichTdEvent.MessageMediaParsed { media, .. } => {
+            assert media.file_id == 3
+            assert media.width == 800
+            assert media.height == 375
+            assert media.local_path == "/tmp/x.jpg"
+        }
+        _ => assert false
+    }
+
+    let all_cropped_types = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":802,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"a\",\"width\":160,\"height\":160,\"photo\":{\"id\":11,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}},{\"type\":\"b\",\"width\":320,\"height\":320,\"photo\":{\"id\":12,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}},{\"type\":\"c\",\"width\":640,\"height\":640,\"photo\":{\"id\":13,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}},{\"type\":\"d\",\"width\":1280,\"height\":1280,\"photo\":{\"id\":14,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}},{\"type\":\"y\",\"width\":1280,\"height\":640,\"photo\":{\"id\":15,\"local\":{\"path\":\"/tmp/y.jpg\",\"is_downloading_completed\":true}}}]}}}}"
+    let evs2 = parse_message_media_and_reply(all_cropped_types)
+    assert evs2.len() == 1
+    match evs2[0] {
+        RichTdEvent.MessageMediaParsed { media, .. } => {
+            assert media.file_id == 15
+            assert media.width == 1280
+            assert media.height == 640
+        }
+        _ => assert false
+    }
+
+    let outline_vs_box = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":803,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"i\",\"width\":100,\"height\":100,\"photo\":{\"id\":21,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}},{\"type\":\"j\",\"width\":200,\"height\":200,\"photo\":{\"id\":22,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}},{\"type\":\"s\",\"width\":90,\"height\":45,\"photo\":{\"id\":23,\"local\":{\"path\":\"/tmp/s.jpg\",\"is_downloading_completed\":true}}}]}}}}"
+    let evs3 = parse_message_media_and_reply(outline_vs_box)
+    assert evs3.len() == 1
+    match evs3[0] {
+        RichTdEvent.MessageMediaParsed { media, .. } => {
+            assert media.file_id == 23
+            assert media.width == 90
+            assert media.height == 45
+        }
+        _ => assert false
+    }
+
+    let cropped_only = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":804,\"chat_id\":42,\"content\":{\"@type\":\"messagePhoto\",\"photo\":{\"sizes\":[{\"type\":\"b\",\"width\":320,\"height\":320,\"photo\":{\"id\":31,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}},{\"type\":\"c\",\"width\":640,\"height\":640,\"photo\":{\"id\":32,\"local\":{\"path\":\"\",\"is_downloading_completed\":false}}}]}}}}"
+    let evs4 = parse_message_media_and_reply(cropped_only)
+    assert evs4.len() == 1
+    match evs4[0] {
+        RichTdEvent.MessageMediaParsed { media, .. } => {
+            assert media.file_id == 32
+            assert media.width == 640
+            assert media.height == 640
+        }
+        _ => assert false
+    }
+}
+
+test "req_get_supergroup emits exact getSupergroup payload" {
+    assert req_get_supergroup(555) == "{\"@type\":\"getSupergroup\",\"@extra\":\"sgroup:555\",\"supergroup_id\":555}"
+    assert req_get_supergroup(9000000000) == "{\"@type\":\"getSupergroup\",\"@extra\":\"sgroup:9000000000\",\"supergroup_id\":9000000000}"
+}
+
+test "parse_rich_td_event parses updateChatPermissions" {
+    let forbidden = "{\"@type\":\"updateChatPermissions\",\"chat_id\":42,\"permissions\":{\"@type\":\"chatPermissions\",\"can_send_basic_messages\":false,\"can_send_media_messages\":false}}"
+    assert parse_rich_td_event(forbidden) == RichTdEvent.ChatPermissionsUpdated { chat_id: 42, can_send_basic_messages: false }
+
+    let allowed = "{\"@type\":\"updateChatPermissions\",\"chat_id\":42,\"permissions\":{\"@type\":\"chatPermissions\",\"can_send_basic_messages\":true}}"
+    assert parse_rich_td_event(allowed) == RichTdEvent.ChatPermissionsUpdated { chat_id: 42, can_send_basic_messages: true }
+
+    let missing_field = "{\"@type\":\"updateChatPermissions\",\"chat_id\":42,\"permissions\":{\"@type\":\"chatPermissions\"}}"
+    assert parse_rich_td_event(missing_field) == RichTdEvent.ChatPermissionsUpdated { chat_id: 42, can_send_basic_messages: true }
+
+    let missing_permissions = "{\"@type\":\"updateChatPermissions\",\"chat_id\":42}"
+    assert parse_rich_td_event(missing_permissions) == RichTdEvent.ChatPermissionsUpdated { chat_id: 42, can_send_basic_messages: true }
+}
+
+test "parse_rich_td_event parses updateSupergroup and direct supergroup member counts" {
+    let upd = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"member_count\":31830,\"status\":{\"@type\":\"chatMemberStatusMember\"}}}"
+    assert parse_rich_td_event(upd) == RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id: 555, member_count: 31830 }
+
+    let direct = "{\"@type\":\"supergroup\",\"id\":555,\"member_count\":31830,\"status\":{\"@type\":\"chatMemberStatusMember\"}}"
+    assert parse_rich_td_event(direct) == RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id: 555, member_count: 31830 }
+
+    let zero_count = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"member_count\":0}}"
+    assert parse_rich_td_event(zero_count) is RichTdEvent.None
+
+    let direct_zero = "{\"@type\":\"supergroup\",\"id\":555,\"member_count\":0}"
+    assert parse_rich_td_event(direct_zero) is RichTdEvent.None
+
+    let bad_id = "{\"@type\":\"supergroup\",\"id\":0,\"member_count\":10}"
+    assert parse_rich_td_event(bad_id) is RichTdEvent.None
+
+    let missing = "{\"@type\":\"updateSupergroup\"}"
+    assert parse_rich_td_event(missing) is RichTdEvent.None
+}
+
+test "parse_message_media_and_reply parses all six supergroup status variants from updateSupergroup" {
+    let creator = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"member_count\":10,\"status\":{\"@type\":\"chatMemberStatusCreator\",\"is_member\":true}}}"
+    let evs_creator = parse_message_media_and_reply(creator)
+    assert evs_creator.len() == 1
+    assert evs_creator[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            can_post: true
+            can_edit: true
+            can_delete: true
+            can_pin: true
+            is_admin_or_creator: true
+            is_member: true
+        }
+    }
+
+    // Creator missing is_member defaults to true.
+    let creator_default = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"status\":{\"@type\":\"chatMemberStatusCreator\"}}}"
+    let evs_creator_default = parse_message_media_and_reply(creator_default)
+    assert evs_creator_default.len() == 1
+    assert evs_creator_default[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            can_post: true
+            can_edit: true
+            can_delete: true
+            can_pin: true
+            is_admin_or_creator: true
+            is_member: true
+        }
+    }
+
+    // Creator who left (is_member false) loses all posting/admin rights.
+    let creator_left = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"status\":{\"@type\":\"chatMemberStatusCreator\",\"is_member\":false}}}"
+    let evs_creator_left = parse_message_media_and_reply(creator_left)
+    assert evs_creator_left.len() == 1
+    assert evs_creator_left[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            is_member: false
+        }
+    }
+
+    let admin = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"member_count\":31830,\"status\":{\"@type\":\"chatMemberStatusAdministrator\",\"rights\":{\"@type\":\"chatAdministratorRights\",\"can_post_messages\":true,\"can_edit_messages\":false,\"can_delete_messages\":true,\"can_pin_messages\":false}}}}"
+    let evs_admin = parse_message_media_and_reply(admin)
+    assert evs_admin.len() == 1
+    assert evs_admin[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            can_post: true
+            can_edit: false
+            can_delete: true
+            can_pin: false
+            is_admin_or_creator: true
+            is_member: true
+        }
+    }
+
+    // Administrator with missing rights object has no posting/editing/deleting/pinning rights.
+    let admin_no_rights = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"status\":{\"@type\":\"chatMemberStatusAdministrator\"}}}"
+    let evs_admin_no_rights = parse_message_media_and_reply(admin_no_rights)
+    assert evs_admin_no_rights.len() == 1
+    assert evs_admin_no_rights[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            is_admin_or_creator: true
+            is_member: true
+        }
+    }
+
+    let member = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"status\":{\"@type\":\"chatMemberStatusMember\"}}}"
+    let evs_member = parse_message_media_and_reply(member)
+    assert evs_member.len() == 1
+    assert evs_member[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            is_member: true
+        }
+    }
+
+    let restricted = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"status\":{\"@type\":\"chatMemberStatusRestricted\",\"is_member\":true,\"permissions\":{\"@type\":\"chatPermissions\",\"can_send_basic_messages\":false}}}}"
+    let evs_restricted = parse_message_media_and_reply(restricted)
+    assert evs_restricted.len() == 1
+    assert evs_restricted[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            is_member: true
+            is_restricted: true
+            restricted_can_send: false
+        }
+    }
+
+    // Restricted member defaults: is_member true, restricted_can_send true.
+    let restricted_default = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"status\":{\"@type\":\"chatMemberStatusRestricted\"}}}"
+    let evs_restricted_default = parse_message_media_and_reply(restricted_default)
+    assert evs_restricted_default.len() == 1
+    assert evs_restricted_default[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            is_member: true
+            is_restricted: true
+            restricted_can_send: true
+        }
+    }
+
+    let restricted_left = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"status\":{\"@type\":\"chatMemberStatusRestricted\",\"is_member\":false,\"permissions\":{\"@type\":\"chatPermissions\",\"can_send_basic_messages\":true}}}}"
+    let evs_restricted_left = parse_message_media_and_reply(restricted_left)
+    assert evs_restricted_left.len() == 1
+    assert evs_restricted_left[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            is_member: false
+            is_restricted: true
+            restricted_can_send: true
+        }
+    }
+
+    let left = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"status\":{\"@type\":\"chatMemberStatusLeft\"}}}"
+    let evs_left = parse_message_media_and_reply(left)
+    assert evs_left.len() == 1
+    assert evs_left[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            is_member: false
+        }
+    }
+
+    let banned = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":555,\"status\":{\"@type\":\"chatMemberStatusBanned\"}}}"
+    let evs_banned = parse_message_media_and_reply(banned)
+    assert evs_banned.len() == 1
+    assert evs_banned[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 555
+        rights: SupergroupRights {
+            is_member: false
+            is_banned: true
+        }
+    }
+}
+
+test "parse_message_media_and_reply parses direct supergroup responses and ignores missing status" {
+    let direct = "{\"@type\":\"supergroup\",\"id\":777,\"member_count\":42,\"status\":{\"@type\":\"chatMemberStatusAdministrator\",\"rights\":{\"@type\":\"chatAdministratorRights\",\"can_post_messages\":true,\"can_edit_messages\":true,\"can_delete_messages\":true,\"can_pin_messages\":true}}}"
+    let evs = parse_message_media_and_reply(direct)
+    assert evs.len() == 1
+    assert evs[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 777
+        rights: SupergroupRights {
+            can_post: true
+            can_edit: true
+            can_delete: true
+            can_pin: true
+            is_admin_or_creator: true
+            is_member: true
+        }
+    }
+
+    let direct_creator = "{\"@type\":\"supergroup\",\"id\":777,\"status\":{\"@type\":\"chatMemberStatusCreator\"}}"
+    let evs_creator = parse_message_media_and_reply(direct_creator)
+    assert evs_creator.len() == 1
+    assert evs_creator[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 777
+        rights: SupergroupRights {
+            can_post: true
+            can_edit: true
+            can_delete: true
+            can_pin: true
+            is_admin_or_creator: true
+            is_member: true
+        }
+    }
+
+    let direct_member = "{\"@type\":\"supergroup\",\"id\":777,\"status\":{\"@type\":\"chatMemberStatusMember\"}}"
+    let evs_member = parse_message_media_and_reply(direct_member)
+    assert evs_member.len() == 1
+    assert evs_member[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 777
+        rights: SupergroupRights {
+            is_member: true
+        }
+    }
+
+    let direct_banned = "{\"@type\":\"supergroup\",\"id\":777,\"status\":{\"@type\":\"chatMemberStatusBanned\"}}"
+    let evs_banned = parse_message_media_and_reply(direct_banned)
+    assert evs_banned.len() == 1
+    assert evs_banned[0] == RichTdEvent.SupergroupRightsUpdated {
+        group_id: 777
+        rights: SupergroupRights {
+            is_member: false
+            is_banned: true
+        }
+    }
+
+    // Missing status emits no rights event.
+    let no_status = "{\"@type\":\"supergroup\",\"id\":777,\"member_count\":42}"
+    assert parse_message_media_and_reply(no_status).is_empty()
+
+    let upd_no_status = "{\"@type\":\"updateSupergroup\",\"supergroup\":{\"id\":777,\"member_count\":42}}"
+    assert parse_message_media_and_reply(upd_no_status).is_empty()
+
+    // Invalid group id is ignored.
+    let bad_group = "{\"@type\":\"supergroup\",\"id\":0,\"status\":{\"@type\":\"chatMemberStatusMember\"}}"
+    assert parse_message_media_and_reply(bad_group).is_empty()
+}
+
+test "parse_message_media_and_reply emits MessageViewCountUpdated for all message carriers" {
+    // updateMessageInteractionInfo
+    let interaction = "{\"@type\":\"updateMessageInteractionInfo\",\"chat_id\":42,\"message_id\":100,\"interaction_info\":{\"view_count\":173,\"reactions\":{\"reactions\":[{\"type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":\"🔥\"},\"total_count\":3,\"is_chosen\":false}]}}}"
+    let evs_interaction = parse_message_media_and_reply(interaction)
+    assert evs_interaction.len() == 1
+    assert evs_interaction[0] == RichTdEvent.MessageViewCountUpdated { chat_id: 42, message_id: 100, view_count: 173 }
+
+    // Zero view count emits nothing.
+    let interaction_zero = "{\"@type\":\"updateMessageInteractionInfo\",\"chat_id\":42,\"message_id\":100,\"interaction_info\":{\"view_count\":0}}"
+    assert parse_message_media_and_reply(interaction_zero).is_empty()
+
+    // updateNewMessage with reactions + views
+    let new_msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":501,\"chat_id\":-100123,\"interaction_info\":{\"view_count\":608,\"reactions\":{\"reactions\":[{\"type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":\"😢\"},\"total_count\":7,\"is_chosen\":false}]}},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"post\"}}}}"
+    let evs_new = parse_message_media_and_reply(new_msg)
+    assert evs_new.len() == 2
+    assert evs_new[0] == RichTdEvent.MessageReactionsUpdated {
+        chat_id: -100123
+        message_id: 501
+        reactions: [ReactionChip { emoji: "😢", count: 7, is_chosen: false }]
+    }
+    assert evs_new[1] == RichTdEvent.MessageViewCountUpdated { chat_id: -100123, message_id: 501, view_count: 608 }
+
+    // updateNewMessage with views only
+    let new_msg_views_only = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":502,\"chat_id\":-100123,\"interaction_info\":{\"view_count\":1000},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"views only\"}}}}"
+    let evs_views_only = parse_message_media_and_reply(new_msg_views_only)
+    assert evs_views_only.len() == 1
+    assert evs_views_only[0] == RichTdEvent.MessageViewCountUpdated { chat_id: -100123, message_id: 502, view_count: 1000 }
+
+    // messages batch
+    let batch = "{\"@type\":\"messages\",\"messages\":[{\"id\":601,\"chat_id\":42,\"interaction_info\":{\"view_count\":12},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"a\"}}},{\"id\":602,\"chat_id\":42,\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"b\"}}}]}"
+    let evs_batch = parse_message_media_and_reply(batch)
+    assert evs_batch.len() == 1
+    assert evs_batch[0] == RichTdEvent.MessageViewCountUpdated { chat_id: 42, message_id: 601, view_count: 12 }
+
+    // direct message response
+    let direct = "{\"@type\":\"message\",\"id\":77,\"chat_id\":42,\"interaction_info\":{\"view_count\":55},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"hello\"}}}"
+    let evs_direct = parse_message_media_and_reply(direct)
+    assert evs_direct.len() == 1
+    assert evs_direct[0] == RichTdEvent.MessageViewCountUpdated { chat_id: 42, message_id: 77, view_count: 55 }
+
+    // Direct message with zero views emits nothing.
+    let direct_zero = "{\"@type\":\"message\",\"id\":78,\"chat_id\":42,\"interaction_info\":{\"view_count\":0},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"hello\"}}}"
+    assert parse_message_media_and_reply(direct_zero).is_empty()
+}
+
+test "parse_reaction_chips parses reactionTypePaid as star chip and keeps skipping custom emoji" {
+    let raw = "{\"@type\":\"updateMessageInteractionInfo\",\"chat_id\":42,\"message_id\":100,\"interaction_info\":{\"reactions\":{\"reactions\":[{\"type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":\"👍\"},\"total_count\":2,\"is_chosen\":false},{\"type\":{\"@type\":\"reactionTypePaid\"},\"total_count\":5,\"is_chosen\":true},{\"type\":{\"@type\":\"reactionTypeCustomEmoji\",\"custom_emoji_id\":\"99\"},\"total_count\":1,\"is_chosen\":false},{\"type\":{\"@type\":\"reactionTypePaid\"},\"total_count\":1,\"is_chosen\":false}]}}}"
+    match parse_rich_td_event(raw) {
+        RichTdEvent.MessageReactionsUpdated { chat_id, message_id, reactions } => {
+            assert chat_id == 42
+            assert message_id == 100
+            assert reactions.len() == 3
+            assert reactions[0].emoji == "👍"
+            assert reactions[0].count == 2
+            assert !reactions[0].is_chosen
+            assert !reactions[0].is_paid
+            assert reactions[1].emoji == "⭐"
+            assert reactions[1].count == 5
+            assert reactions[1].is_chosen
+            assert reactions[1].is_paid
+            assert reactions[2].emoji == "⭐"
+            assert reactions[2].count == 1
+            assert !reactions[2].is_chosen
+            assert reactions[2].is_paid
+        }
+        _ => assert false
+    }
+
+    // Paid reaction inside updateNewMessage also marks is_paid.
+    let msg = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":700,\"chat_id\":-100123,\"interaction_info\":{\"reactions\":{\"reactions\":[{\"type\":{\"@type\":\"reactionTypePaid\"},\"total_count\":4,\"is_chosen\":true}]}},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"stars\"}}}}"
+    let evs = parse_message_media_and_reply(msg)
+    assert evs.len() == 1
+    match evs[0] {
+        RichTdEvent.MessageReactionsUpdated { reactions, .. } => {
+            assert reactions.len() == 1
+            assert reactions[0].emoji == "⭐"
+            assert reactions[0].count == 4
+            assert reactions[0].is_chosen
+            assert reactions[0].is_paid
+        }
+        _ => assert false
+    }
+}
+
+test "parse_rich_message populates sender_chat_id and empty sender_name for chat senders" {
+    let search = "{\"@type\":\"foundChatMessages\",\"@extra\":\"search:-100999\",\"total_count\":1,\"messages\":[{\"id\":88,\"chat_id\":-100999,\"is_outgoing\":false,\"date\":1700001000,\"sender_id\":{\"@type\":\"messageSenderChat\",\"chat_id\":-100999},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"channel post\"}}}]}"
+    match parse_rich_td_event(search) {
+        RichTdEvent.SearchMessagesResult { chat_id, messages } => {
+            assert chat_id == -100999
+            assert messages.len() == 1
+            assert messages[0].id == 88
+            assert messages[0].sender_chat_id == -100999
+            assert messages[0].sender_user_id == 0
+            assert messages[0].sender_name == ""
+            assert messages[0].text == "channel post"
+        }
+        _ => assert false
+    }
+
+    let search_user = "{\"@type\":\"foundChatMessages\",\"@extra\":\"search:42\",\"total_count\":1,\"messages\":[{\"id\":89,\"chat_id\":42,\"is_outgoing\":false,\"date\":1700001001,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":5},\"content\":{\"@type\":\"messageText\",\"text\":{\"text\":\"user post\"}}}]}"
+    match parse_rich_td_event(search_user) {
+        RichTdEvent.SearchMessagesResult { messages, .. } => {
+            assert messages.len() == 1
+            assert messages[0].sender_chat_id == 0
+            assert messages[0].sender_user_id == 5
+            assert messages[0].sender_name == "User 5"
+        }
+        _ => assert false
+    }
 }

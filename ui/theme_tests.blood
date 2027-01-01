@@ -67,6 +67,55 @@ priv fn blend_over(fg: u32, bg: u32, alpha: f64) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
+priv fn color_to_hex(c: ui.Color) -> u32 {
+    let r = ui.linear_to_srgb_u8(c.r).to_u32()
+    let g = ui.linear_to_srgb_u8(c.g).to_u32()
+    let b = ui.linear_to_srgb_u8(c.b).to_u32()
+    (r << 16) | (g << 8) | b
+}
+
+priv fn contrast_color_hex(fg: ui.Color, bg: u32) -> f64 {
+    contrast_ratio(color_to_hex(fg), bg)
+}
+
+priv fn composite_over_hex(c: ui.Color, bg: u32) -> u32 {
+    blend_over(color_to_hex(c), bg, c.a.to_f64())
+}
+
+priv fn assert_light_role_aa(h: PaletteHex, check_selected: bool) {
+    assert meets_aa(h.accent, h.accent_subtle)
+    assert meets_aa(h.accent, h.sidebar)
+    assert meets_aa(h.accent, h.surface)
+    assert meets_aa(h.accent, h.canvas)
+    assert meets_aa(h.accent, h.bubble_in_bg)
+    assert meets_aa(h.accent, blend_over(h.accent, h.bubble_in_bg, 0.12))
+    if check_selected {
+        assert meets_aa(h.accent, h.bubble_out_bg)
+        assert meets_aa(h.accent, h.surface_selected)
+    }
+
+    assert meets_aa(h.success, h.bubble_in_bg)
+    assert meets_aa(h.success, blend_over(h.success, h.bubble_in_bg, 0.12))
+    assert meets_aa(h.danger, h.surface_elevated)
+    assert meets_aa(h.danger, h.danger_subtle)
+    assert meets_aa(h.text_muted, h.bubble_in_bg)
+    assert meets_aa(h.text_muted, h.surface)
+}
+
+priv fn assert_muted_badge_aa(t: DesignTokens, h: PaletteHex) {
+    let un = muted_badge_colors(t, false)
+    let un_bg = composite_over_hex(un.bg, h.sidebar)
+    assert contrast_ratio(color_to_hex(un.fg), un_bg) >= 4.5
+
+    let sel = muted_badge_colors(t, true)
+    let sel_bg = if sel.bg.a < 1.0 {
+        composite_over_hex(sel.bg, h.surface_selected)
+    } else {
+        color_to_hex(sel.bg)
+    }
+    assert contrast_ratio(color_to_hex(sel.fg), sel_bg) >= 4.5
+}
+
 test "all 6 platform dark and light palettes meet WCAG AA contrast" {
     assert_palette_aa(palette_hex_for(.MacOs, true))
     assert_palette_aa(palette_hex_for(.MacOs, false))
@@ -81,17 +130,18 @@ test "platform design tokens capture distinct OS geometry and cues" {
     assert mac.corner_shape == ui.CornerShape.Squircle
     assert mac.selected_row_accent_fill
     assert !mac.selected_row_left_bar
-    assert mac.folder_rail_w == 78.0
+    assert mac.folder_rail_w == 82.0
     assert mac.sidebar_w == 292.0
-    assert mac.row_h == 67.0
-    assert mac.avatar_row == 48.0
+    assert mac.header_h == 50.0
+    assert mac.row_h == 70.0
+    assert mac.avatar_row == 50.0
     assert mac.avatar_msg == 30.0
     assert mac.avatar_header == 36.0
-    assert mac.row_radius == 12.0
+    assert mac.row_radius == 14.0
     assert mac.card_outer_radius == 16.0
-    assert mac.bubble_outer_radius == 17.0
-    assert mac.bubble_inner_radius == 5.0
-    assert mac.search_radius == 17.0
+    assert mac.bubble_outer_radius == 15.0
+    assert mac.bubble_inner_radius == 7.0
+    assert mac.search_radius == 15.0
     assert mac.composer_radius == 19.0
     assert mac.shortcut_label == "Cmd+K"
 
@@ -118,7 +168,7 @@ test "platform design tokens capture distinct OS geometry and cues" {
     assert lin.shortcut_label == "Ctrl+K"
 }
 
-test "sender quote palette is deterministic and meets WCAG AA on all incoming bubbles" {
+test "sender quote palette is deterministic, official in dark mode, and meets WCAG AA in light mode" {
     let q1 = sender_quote_accent_hex(12345, true)
     let q2 = sender_quote_accent_hex(12345, true)
     let neg = sender_quote_accent_hex(-987654321, false)
@@ -132,31 +182,165 @@ test "sender quote palette is deterministic and meets WCAG AA on all incoming bu
     let lin_d = palette_hex_for(.Linux, true)
     let lin_l = palette_hex_for(.Linux, false)
 
+    // Official dark peer hues sampled from the macOS reference captures: blue, magenta,
+    // pink quote bar, green quote bar, purple owner, and orange. Bars and sender names keep
+    // these exact hues; quoted author ink is lifted toward white at render time for AA.
+    assert sender_quote_accent_hex(0, true) == 0x4187c3u32
+    assert sender_quote_accent_hex(1, true) == 0xb3588bu32
+    assert sender_quote_accent_hex(2, true) == 0xc6508cu32
+    assert sender_quote_accent_hex(3, true) == 0x3eaa1fu32
+    assert sender_quote_accent_hex(4, true) == 0x8c62ccu32
+    assert sender_quote_accent_hex(5, true) == 0xbc7a40u32
     for i in 0..6 {
         let dark_c = sender_quote_accent_hex(i.to_i64(), true)
-        let light_c = sender_quote_accent_hex(i.to_i64(), false)
-        assert meets_aa(dark_c, mac_d.bubble_in_bg)
-        assert meets_aa(dark_c, blend_over(dark_c, mac_d.bubble_in_bg, 0.14))
-        assert meets_aa(dark_c, win_d.bubble_in_bg)
-        assert meets_aa(dark_c, blend_over(dark_c, win_d.bubble_in_bg, 0.14))
-        assert meets_aa(dark_c, lin_d.bubble_in_bg)
-        assert meets_aa(dark_c, blend_over(dark_c, lin_d.bubble_in_bg, 0.14))
-
-        assert meets_aa(light_c, mac_l.bubble_in_bg)
-        assert meets_aa(light_c, blend_over(light_c, mac_l.bubble_in_bg, 0.11))
-        assert meets_aa(light_c, win_l.bubble_in_bg)
-        assert meets_aa(light_c, blend_over(light_c, win_l.bubble_in_bg, 0.11))
-        assert meets_aa(light_c, lin_l.bubble_in_bg)
-        assert meets_aa(light_c, blend_over(light_c, lin_l.bubble_in_bg, 0.11))
+        assert contrast_ratio(dark_c, mac_d.bubble_in_bg) >= 3.0
+        assert contrast_ratio(dark_c, win_d.bubble_in_bg) >= 3.0
+        assert contrast_ratio(dark_c, lin_d.bubble_in_bg) >= 2.8
+        for j in 0..6 {
+            if i != j {
+                assert dark_c != sender_quote_accent_hex(j.to_i64(), true)
+            }
+        }
     }
+    for i in 0..7 {
+        let light_c = sender_quote_accent_hex(i.to_i64(), false)
+        assert meets_aa(light_c, mac_l.bubble_in_bg)
+        assert meets_aa(light_c, blend_over(light_c, mac_l.bubble_in_bg, 0.10))
+        assert meets_aa(light_c, win_l.bubble_in_bg)
+        assert meets_aa(light_c, blend_over(light_c, win_l.bubble_in_bg, 0.10))
+        assert meets_aa(light_c, lin_l.bubble_in_bg)
+        assert meets_aa(light_c, blend_over(light_c, lin_l.bubble_in_bg, 0.10))
+    }
+
+    // Dark quote fills use a 4% linear-light tint of the official hue over #1F2C3C.
+    assert mac_d.bubble_in_bg == 0x1f2c3cu32
+    assert mac_d.bubble_out_bg == 0x3e6aa9u32
+    assert mac_d.bubble_in_meta == 0xb7c7d6u32
+    assert mac_d.bubble_out_meta == 0xdceeffu32
 
     // Verify Color constructors return non-empty alpha values.
     let bg_d = sender_quote_bg(0, true)
     let bg_l = sender_quote_bg(0, false)
     let fg_d = sender_quote_accent(0, true)
     assert bg_d.a > 0.0 && bg_d.a < 0.5
-    assert bg_l.a > 0.0 && bg_l.a < 0.5
+    assert bg_l.a > 0.09 && bg_l.a < 0.11
     assert fg_d.a == 1.0
+}
+
+test "light mode accent, success, and danger roles meet WCAG AA" {
+    assert_light_role_aa(palette_hex_for(.MacOs, false), false)
+    assert_light_role_aa(palette_hex_for(.Windows, false), true)
+    assert_light_role_aa(palette_hex_for(.Linux, false), true)
+}
+
+test "macOS light muted text meets WCAG AA on canvas and folder rail" {
+    let h = MACOS_LIGHT_HEX
+    assert contrast_ratio(h.text_muted, h.canvas) >= 4.5
+    assert contrast_ratio(h.text_muted, h.folder_rail_bg) >= 4.5
+    assert contrast_ratio(h.bubble_in_meta, h.canvas) >= 4.5
+    assert contrast_ratio(h.bubble_in_meta, h.folder_rail_bg) >= 4.5
+}
+
+test "light peer quote colors are seven distinct AA hues" {
+    for i in 0..7 {
+        let ci = sender_quote_accent_hex(i.to_i64(), false)
+        assert meets_aa(ci, 0xffffffu32)
+        assert meets_aa(ci, blend_over(ci, 0xffffffu32, 0.10))
+        for j in 0..7 {
+            if i != j {
+                assert ci != sender_quote_accent_hex(j.to_i64(), false)
+            }
+        }
+    }
+}
+
+test "bubble_uses_light_ink selects saturated outgoing bubbles and all dark bubbles" {
+    assert bubble_uses_light_ink(design_tokens(.MacOs, true), false)
+    assert bubble_uses_light_ink(design_tokens(.Windows, true), true)
+    assert bubble_uses_light_ink(design_tokens(.Linux, true), false)
+    assert bubble_uses_light_ink(design_tokens(.MacOs, false), true)
+    assert !bubble_uses_light_ink(design_tokens(.MacOs, false), false)
+    assert !bubble_uses_light_ink(design_tokens(.Windows, false), true)
+    assert !bubble_uses_light_ink(design_tokens(.Windows, false), false)
+    assert !bubble_uses_light_ink(design_tokens(.Linux, false), true)
+    assert !bubble_uses_light_ink(design_tokens(.Linux, false), false)
+}
+
+test "reply_quote_colors keeps outgoing and incoming light quotes readable" {
+    let mac_l = design_tokens(.MacOs, false)
+    let mac_p = palette_hex_for(.MacOs, false)
+    for i in 0..7 {
+        let seed = i.to_i32()
+        let rq = reply_quote_colors(mac_l, true, seed)
+        assert color_to_hex(rq.bar) == 0xffffffu32
+        assert color_to_hex(rq.title) == 0xffffffu32
+        assert color_to_hex(rq.text) == 0xffffffu32
+        assert rq.bar.a == 1.0
+        assert rq.title.a == 1.0
+        assert rq.text.a > 0.87 && rq.text.a < 0.89
+        assert color_to_hex(rq.bg) == 0xffffffu32
+        assert rq.bg.a >= 0.16 && rq.bg.a <= 0.20
+        assert rq.hover_bg.a > rq.bg.a
+        assert rq.pressed_bg.a > rq.hover_bg.a
+        // Opaque white title stays AA on the outgoing blue bubble.
+        assert contrast_color_hex(rq.title, mac_p.bubble_out_bg) >= 4.5
+        // The 18% white quote fill stays legible at WCAG large-text contrast (>= 3.0:1).
+        let fill = composite_over_hex(rq.bg, mac_p.bubble_out_bg)
+        assert contrast_ratio(0xffffffu32, fill) >= 3.0
+        assert contrast_ratio(0xffffffu32, fill) < contrast_ratio(0xffffffu32, mac_p.bubble_out_bg)
+    }
+
+    let win_l = design_tokens(.Windows, false)
+    let win_p = palette_hex_for(.Windows, false)
+    let lin_l = design_tokens(.Linux, false)
+    let lin_p = palette_hex_for(.Linux, false)
+    for i in 0..7 {
+        let seed = i.to_i32()
+        let wq = reply_quote_colors(win_l, true, seed)
+        assert color_to_hex(wq.bar) == win_p.accent
+        assert color_to_hex(wq.title) == win_p.accent
+        assert color_to_hex(wq.text) == win_p.bubble_out_text
+        assert wq.bg.a > 0.10 && wq.bg.a < 0.12
+        assert contrast_ratio(color_to_hex(wq.bar), win_p.bubble_out_bg) >= 4.5
+        let wfill = composite_over_hex(wq.bg, win_p.bubble_out_bg)
+        assert contrast_ratio(color_to_hex(wq.bar), wfill) >= 4.5
+
+        let lq = reply_quote_colors(lin_l, true, seed)
+        assert color_to_hex(lq.bar) == lin_p.accent
+        assert color_to_hex(lq.title) == lin_p.accent
+        assert color_to_hex(lq.text) == lin_p.bubble_out_text
+        assert lq.bg.a > 0.10 && lq.bg.a < 0.12
+        assert contrast_ratio(color_to_hex(lq.bar), lin_p.bubble_out_bg) >= 4.5
+        let lfill = composite_over_hex(lq.bg, lin_p.bubble_out_bg)
+        assert contrast_ratio(color_to_hex(lq.bar), lfill) >= 4.5
+
+        let inq = reply_quote_colors(mac_l, false, seed)
+        let expected = sender_quote_accent(i.to_i64(), false)
+        assert color_to_hex(inq.bar) == color_to_hex(expected)
+        assert color_to_hex(inq.title) == color_to_hex(expected)
+        assert color_to_hex(inq.text) == mac_p.bubble_in_text
+        assert inq.bg.a > 0.09 && inq.bg.a < 0.11
+        assert contrast_ratio(color_to_hex(inq.bar), mac_p.bubble_in_bg) >= 4.5
+        let ifill = composite_over_hex(inq.bg, mac_p.bubble_in_bg)
+        assert contrast_ratio(color_to_hex(inq.bar), ifill) >= 4.5
+        assert contrast_ratio(color_to_hex(inq.text), ifill) >= 4.5
+    }
+}
+
+test "muted_badge_colors meets WCAG AA in light and dark modes" {
+    let mac_l = design_tokens(.MacOs, false)
+    let win_l = design_tokens(.Windows, false)
+    let lin_l = design_tokens(.Linux, false)
+    assert_muted_badge_aa(mac_l, palette_hex_for(.MacOs, false))
+    assert_muted_badge_aa(win_l, palette_hex_for(.Windows, false))
+    assert_muted_badge_aa(lin_l, palette_hex_for(.Linux, false))
+
+    let mac_d = design_tokens(.MacOs, true)
+    let win_d = design_tokens(.Windows, true)
+    let lin_d = design_tokens(.Linux, true)
+    assert_muted_badge_aa(mac_d, palette_hex_for(.MacOs, true))
+    assert_muted_badge_aa(win_d, palette_hex_for(.Windows, true))
+    assert_muted_badge_aa(lin_d, palette_hex_for(.Linux, true))
 }
 
 test "chat_initials extracts uppercase initials cleanly" {

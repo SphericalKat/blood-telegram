@@ -6,11 +6,141 @@ priv const MEDIA_DEFAULT_W: f32 = 220.0
 priv const MEDIA_DEFAULT_H: f32 = 165.0
 priv const MEDIA_MIN_DIM: f32 = 48.0
 priv const STICKER_MAX_DIM: f32 = 168.0
-priv const STICKER_DEFAULT_DIM: f32 = 160.0
-priv const STICKER_EMPTY_DIM: f32 = 120.0
-priv const STICKER_MIN_DIM: f32 = 64.0
+/// Tight bubble-to-media inset for inline photos and videos (Telegram-native `2pt` frame).
+pub const MEDIA_FRAME_INSET: f32 = 2.0
+/// Interior corner radius for media edges that do not touch the bubble outline.
+pub const MEDIA_INTERIOR_RADIUS: f32 = 6.0
+/// Smallest allowed concentric media corner radius.
+pub const MEDIA_MIN_CONCENTRIC_RADIUS: f32 = 3.0
 priv const INFO_DRAWER_W: f32 = 280.0
 priv const INFO_AVATAR_SIZE: f32 = 72.0
+/// Official media-card geometry: `40pt` circular action button and `56pt` total bubble height.
+priv const MEDIA_CARD_CIRCLE_D: f32 = 40.0
+priv const MEDIA_CARD_CONTENT_H: f32 = 40.0
+/// Gap from the circular action button to the text stack (`10.5pt`).
+priv const MEDIA_CARD_TEXT_GAP: f32 = 10.0
+/// Widest text column that still fits inside the `340pt` media-card bound.
+priv const MEDIA_CARD_META_MAX_W: f32 = 289.0
+priv const MEDIA_CARD_TITLE_BOX_H: f32 = 18.0
+priv const MEDIA_CARD_SUB_BOX_H: f32 = 17.0
+priv const MEDIA_CARD_LINE_GAP: f32 = 1.5
+priv const MEDIA_CARD_TEXT_TOP: f32 = 0.5
+priv const MEDIA_CARD_STAMP_RIGHT: f32 = 0.0
+priv const MEDIA_CARD_STAMP_BOTTOM: f32 = 0.0
+priv const MEDIA_CARD_TIME_PT: f32 = 11.0
+priv const MEDIA_CARD_RECEIPT_PT: f32 = 13.35
+/// In-bubble reaction pill geometry (`26pt` capsule, `5pt` pill/row gaps, `19x20pt` emoji box).
+priv const RX_PILL_H: f32 = 26.0
+priv const RX_GAP: f32 = 5.0
+priv const RX_PILL_PAD_L: f32 = 7.0
+priv const RX_PILL_PAD_R: f32 = 9.0
+priv const RX_PILL_GAP: f32 = 4.0
+priv const RX_EMOJI_W: f32 = 19.0
+priv const RX_EMOJI_H: f32 = 20.0
+priv const RX_EMOJI_PT: f32 = 15.5
+priv const RX_COUNT_PT: f32 = 11.5
+/// Widest content column inside a `480pt` message bubble (`22pt` horizontal bubble padding).
+priv const RX_ROW_MAX_W: f32 = 458.0
+/// Gap reserved between the last reaction row and the inline stamp before they share a row.
+priv const RX_INLINE_STAMP_GAP: f32 = 10.0
+/// Width of the macOS `eye` SF Symbol glyph in the views stamp.
+priv const RX_EYE_ICON_W: f32 = 12.0
+
+/// Formats a channel post view count the way Telegram does: plain below `1000`, one decimal
+/// below `10000` (`1.2K`, or `1K` when the tenths digit is zero), whole thousands below one
+/// million (`12K`), and one decimal millions (`1.2M`, or `1M` when the tenths digit is zero).
+pub fn format_view_count(views: i64) -> str {
+    if views <= 0 {
+        return ""
+    }
+    if views < 1000 {
+        return "${views}"
+    }
+    if views < 10000 {
+        let tenths = (views + 50) / 100
+        let whole = tenths / 10
+        let frac = tenths % 10
+        if frac == 0 {
+            return "${whole}K"
+        }
+        return "${whole}.${frac}K"
+    }
+    if views < 1000000 {
+        let thousands = (views + 500) / 1000
+        if thousands >= 1000 {
+            return "1M"
+        }
+        return "${thousands}K"
+    }
+    let tenths = (views + 50000) / 100000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if frac == 0 {
+        return "${whole}M"
+    }
+    return "${whole}.${frac}M"
+}
+
+/// Count label inside a reaction pill: compact view formatting at `1000+`, plain digits below.
+priv fn reaction_count_label(count: i64) -> str {
+    if count >= 1000 {
+        return format_view_count(count)
+    }
+    "${count}"
+}
+
+/// Semibold tabular digits shared by reaction pill counts and the views stamp.
+priv fn reaction_count_font() -> ui.Font {
+    ui.Font {
+        size_pt: RX_COUNT_PT
+        face: ui.FACE_SEMIBOLD
+        align: .Left
+        tabular_digits: true
+    }
+}
+
+/// Greedy row packing of reaction pills against `max_w`. Returns the row index for each pill.
+priv fn pack_reaction_rows<Msg>(mut v: ui.View<Msg>, counts: Vec<i64>, max_w: f32) -> Vec<u64> {
+    let row_of: Vec<u64> = []
+    let row_count: u64 = 0u64
+    let cur_w: f32 = 0.0
+    for i in 0..counts.len() {
+        let w = reaction_pill_width(mut v, counts[i])
+        if row_count == 0u64 {
+            row_count = 1u64
+            row_of.push(0u64)
+            cur_w = w
+        } else if cur_w + RX_GAP + w <= max_w {
+            row_of.push(row_count - 1u64)
+            cur_w += RX_GAP + w
+        } else {
+            row_count += 1u64
+            row_of.push(row_count - 1u64)
+            cur_w = w
+        }
+    }
+    row_of
+}
+
+/// Number of rows produced by `pack_reaction_rows`.
+priv fn reaction_row_count(row_of: Vec<u64>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..row_of.len() {
+        if row_of[i] + 1u64 > n {
+            n = row_of[i] + 1u64
+        }
+    }
+    n
+}
+
+/// Estimated laid-out width of one reaction pill (`7 + 19 + 4 + count_w + 9`).
+priv fn reaction_pill_width<Msg>(mut v: ui.View<Msg>, count: i64) -> f32 {
+    let w: f32 = RX_PILL_PAD_L + RX_EMOJI_W + RX_PILL_PAD_R
+    if count > 0 {
+        w += RX_PILL_GAP + v.measure_text(reaction_count_label(count), reaction_count_font())
+    }
+    w
+}
 
 /// Compact horizontal folder pill/tab strip placed below Search in the sidebar.
 /// Uses platform-native active styling: macOS rounded pill, Windows Fluent underline pill,
@@ -58,63 +188,15 @@ pub fn reply_quote_inline<Msg>(
     t: DesignTokens,
     move on_jump: Option<Msg>,
 ) {
-    let p = t.colors
-    let light_out_bubble = is_outgoing && !t.dark && !(t.platform is .MacOs)
-    let use_light_ink = is_outgoing && !light_out_bubble
+    let rq = reply_quote_colors(t, is_outgoing, 0)
     let is_clickable = on_jump is .Some(_)
 
-    let bg = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
-    } else if is_outgoing {
-        p.accent.with_alpha(0.11)
-    } else if t.dark {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
-    } else {
-        ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
-    }
-    let hover_bg: Option<ui.Color> = if is_clickable {
-        if use_light_ink {
-            .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.24))
-        } else if is_outgoing {
-            .Some(p.accent.with_alpha(0.19))
-        } else if t.dark {
-            .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
-        } else {
-            .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.10))
-        }
-    } else {
-        .None
-    }
-    let pressed_bg: Option<ui.Color> = if is_clickable {
-        if use_light_ink {
-            .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.30))
-        } else if is_outgoing {
-            .Some(p.accent.with_alpha(0.25))
-        } else if t.dark {
-            .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
-        } else {
-            .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.14))
-        }
-    } else {
-        .None
-    }
-    let bar_color = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.85)
-    } else {
-        p.accent
-    }
-    let sender_color = if use_light_ink {
-        p.bubble_out_text
-    } else {
-        p.accent
-    }
-    let snippet_color = if use_light_ink {
-        p.bubble_out_meta
-    } else if is_outgoing {
-        p.bubble_out_meta
-    } else {
-        p.bubble_in_meta
-    }
+    let bg = rq.bg
+    let hover_bg: Option<ui.Color> = if is_clickable { .Some(rq.hover_bg) } else { .None }
+    let pressed_bg: Option<ui.Color> = if is_clickable { .Some(rq.pressed_bg) } else { .None }
+    let bar_color = rq.bar
+    let sender_color = rq.title
+    let snippet_color = rq.text
 
     let box_st = v.style(ui.Style {
         bg: .Some(bg)
@@ -225,6 +307,7 @@ pub fn composer_mode_bar<Msg>(
 }
 
 /// Interactive emoji and tabular count reaction pills below a message bubble.
+/// Wraps greedily into rows when the pills exceed the reaction row width.
 pub fn reaction_row<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -239,27 +322,190 @@ pub fn reaction_row<Msg>(
     if mut_len == 0 {
         return
     }
-    let justify: ui.Justify = if is_outgoing { .End } else { .Start }
+    let valid_emojis: Vec<str> = []
+    let valid_counts: Vec<i64> = []
+    let valid_chosens: Vec<bool> = []
+    let valid_indices: Vec<u64> = []
+    for i in 0..mut_len {
+        if !emojis[i].is_empty() && counts[i] >= 0 {
+            valid_emojis.push(emojis[i].clone())
+            valid_counts.push(counts[i])
+            valid_chosens.push(chosens[i])
+            valid_indices.push(i)
+        }
+    }
+    if valid_emojis.is_empty() {
+        return
+    }
+    let row_of = pack_reaction_rows(mut v, valid_counts, RX_ROW_MAX_W)
+    let row_count = reaction_row_count(row_of)
     let row_st = v.style(ui.Style {
         pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 2.0 }
         fade_enter: true
         transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
-
-    v.row(key, ui.Box {
+    let align: ui.Align = if is_outgoing { .End } else { .Start }
+    v.col(key, ui.Box {
         style: row_st
         w: .Fill
         h: .Hug
-        gap: SPACE_XS
-        justify
-        align: .Center
+        gap: RX_GAP
+        align
     }) { mut v =>
-        for i in 0..mut_len {
-            let emoji = emojis[i]
-            let count = counts[i]
-            let chosen = chosens[i]
-            if !emoji.is_empty() && count >= 0 {
-                reaction_pill(mut v, i, emoji, count, chosen, t, on_toggle(emoji))
+        for r in 0..row_count {
+            v.row("line_${r}", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: RX_GAP
+                align: .Center
+            }) { mut v =>
+                for i in 0..valid_emojis.len() {
+                    if row_of[i] == r {
+                        reaction_pill(
+                            mut v,
+                            valid_indices[i],
+                            valid_emojis[i],
+                            valid_counts[i],
+                            valid_chosens[i],
+                            is_outgoing,
+                            t,
+                            on_toggle(valid_emojis[i]),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// In-bubble reaction pills with greedy multi-row wrapping plus the right-aligned signature,
+/// views, and timestamp stamp. When the last reaction row leaves room for the stamp, both share
+/// one horizontal row; otherwise the stamp sits in a right-aligned `time_row` below.
+pub fn bubble_reactions_footer<Msg>(
+    mut v: ui.View<Msg>,
+    reactions: Vec<ReactionBadge>,
+    is_outgoing: bool,
+    max_w: f32,
+    pad: ui.Insets,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    views: i64,
+    signature: str,
+    meta_color: ui.Color,
+    ts_pt: f32,
+    t: DesignTokens,
+    on_toggle_reaction: |str| -> Msg,
+) {
+    let emojis: Vec<str> = []
+    let counts: Vec<i64> = []
+    let chosens: Vec<bool> = []
+    for r in reactions {
+        if !r.emoji.is_empty() && r.count >= 0 {
+            emojis.push(r.emoji.clone())
+            counts.push(r.count)
+            chosens.push(r.chosen)
+        }
+    }
+    let n = emojis.len()
+    let has_stamp = !ts.is_empty() || !(receipt_kind is .None) || views > 0 || !signature.trim().is_empty()
+    if n == 0u64 && !has_stamp {
+        return
+    }
+    let stamp_w: f32 = if has_stamp {
+        rich_message_stamp_with_views_width_pt(mut v, ts, receipt_kind, views, signature, t, ts_pt)
+    } else {
+        0.0
+    }
+    let row_of = pack_reaction_rows(mut v, counts, max_w)
+    let row_count = reaction_row_count(row_of)
+    let last_line_w: f32 = if n > 0u64 {
+        let last_r = row_count - 1u64
+        let w: f32 = 0.0
+        for i in 0..n {
+            if row_of[i] == last_r {
+                if w > 0.0 { w += RX_GAP }
+                w += reaction_pill_width(mut v, counts[i])
+            }
+        }
+        w
+    } else {
+        0.0
+    }
+    let stamp_inline = has_stamp && n > 0u64 && last_line_w + 10.0 + stamp_w <= max_w
+    let footer_st = v.style(ui.Style { pad })
+    v.col("rx_footer", ui.Box {
+        style: footer_st
+        w: .Fill
+        h: .Hug
+        gap: RX_GAP
+        align: .Start
+    }) { mut v =>
+        let global_idx: u64 = 0u64
+        for r in 0..row_count {
+            if stamp_inline && r + 1u64 == row_count {
+                v.row("rx_line_${r}", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: RX_GAP
+                    justify: .Start
+                    align: .End
+                }) { mut v =>
+                    for i in 0..n {
+                        if row_of[i] == r {
+                            reaction_pill(
+                                mut v,
+                                global_idx,
+                                emojis[i],
+                                counts[i],
+                                chosens[i],
+                                is_outgoing,
+                                t,
+                                on_toggle_reaction(emojis[i]),
+                            )
+                            global_idx += 1u64
+                        }
+                    }
+                    v.spacer("rx_gap", .Fill, .Fixed { pt: 1.0 })
+                    rich_message_stamp_with_views_pt(mut v, ts, receipt_kind, views, signature, meta_color, t, ts_pt)
+                }
+            } else {
+                v.row("rx_line_${r}", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    gap: RX_GAP
+                    justify: .Start
+                    align: .Center
+                }) { mut v =>
+                    for i in 0..n {
+                        if row_of[i] == r {
+                            reaction_pill(
+                                mut v,
+                                global_idx,
+                                emojis[i],
+                                counts[i],
+                                chosens[i],
+                                is_outgoing,
+                                t,
+                                on_toggle_reaction(emojis[i]),
+                            )
+                            global_idx += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        if has_stamp && !stamp_inline {
+            let time_row_st = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+            })
+            v.row("time_row", ui.Box {
+                style: time_row_st
+                w: .Fill
+                h: .Hug
+                justify: .End
+                align: .Center
+            }) { mut v =>
+                rich_message_stamp_with_views_pt(mut v, ts, receipt_kind, views, signature, meta_color, t, ts_pt)
             }
         }
     }
@@ -268,6 +514,63 @@ pub fn reaction_row<Msg>(
 /// Returns true when a media kind string represents a Telegram sticker (case-insensitive).
 pub fn is_sticker_media(kind: str) -> bool {
     ascii_eq_ignore_case(kind.trim(), "sticker")
+}
+
+/// Returns true for inline photo/video visual media kinds that use the tight `2pt` bubble frame.
+pub fn is_framed_media_kind(kind: str) -> bool {
+    let k = kind.trim()
+    k.is_empty()
+        || ascii_eq_ignore_case(k, "photo")
+        || ascii_eq_ignore_case(k, "video")
+        || ascii_eq_ignore_case(k, "gif")
+        || ascii_eq_ignore_case(k, "animation")
+}
+
+/// Exact per-corner concentric radii for an inline photo/video frame inset `inset` from a bubble.
+/// Corners on a bubble-touching edge resolve to `max(3.0, outer_r - inset)`; interior corners use
+/// `MEDIA_INTERIOR_RADIUS` (`6.0pt`).
+priv fn concentric_media_radii(outer: [f32; 4], inset: f32, at_top: bool, at_bottom: bool) -> [f32; 4] {
+    let tl = if at_top { media_concentric_edge(outer[0u64], inset) } else { MEDIA_INTERIOR_RADIUS }
+    let tr = if at_top { media_concentric_edge(outer[1u64], inset) } else { MEDIA_INTERIOR_RADIUS }
+    let br = if at_bottom { media_concentric_edge(outer[2u64], inset) } else { MEDIA_INTERIOR_RADIUS }
+    let bl = if at_bottom { media_concentric_edge(outer[3u64], inset) } else { MEDIA_INTERIOR_RADIUS }
+    [tl, tr, br, bl]
+}
+
+priv fn media_concentric_edge(outer_r: f32, inset: f32) -> f32 {
+    let raw = outer_r - inset
+    if raw > MEDIA_MIN_CONCENTRIC_RADIUS { raw } else { MEDIA_MIN_CONCENTRIC_RADIUS }
+}
+
+/// Aspect-preserved display size for an inline photo/video within the media bounds.
+pub fn media_display_size(w_px: i64, h_px: i64) -> ui.Size {
+    fit_media_size(w_px, h_px, MEDIA_MAX_W, MEDIA_MAX_H)
+}
+
+/// Legacy standalone photo frame outer radii (media frame radius plus the `2pt` inset).
+pub fn standalone_media_outer_radii(t: DesignTokens) -> [f32; 4] {
+    let frame_radius: f32 = if t.platform is .MacOs { 14.0 } else { t.control_radius + 2.0 }
+    let outer_r = frame_radius + MEDIA_FRAME_INSET
+    [outer_r, outer_r, outer_r, outer_r]
+}
+
+/// Legacy standalone video frame outer radii (video frame radius plus the `2pt` inset).
+pub fn standalone_video_outer_radii(t: DesignTokens, is_note: bool) -> [f32; 4] {
+    let frame_radius: f32 = if is_note { 92.0 } else { t.control_radius + 4.0 }
+    let outer_r = frame_radius + MEDIA_FRAME_INSET
+    [outer_r, outer_r, outer_r, outer_r]
+}
+
+/// Returns true for legacy synthetic media labels such as `"Photo"` or `"Voice message"`.
+pub fn is_redundant_media_label(text: str) -> bool {
+    text == "Photo"
+        || text == "Video"
+        || text == "Sticker"
+        || text == "GIF"
+        || text == "Document"
+        || text == "Audio"
+        || text == "Voice message"
+        || text == "Video message"
 }
 
 /// Extracts the representative emoji from a sticker message's fallback text
@@ -356,49 +659,56 @@ pub fn sticker_reply_pill<Msg>(
     let p = t.colors
     let is_clickable = on_jump is .Some(_)
     let pill_bg = if t.dark {
-        ui.Color.srgb(26u8, 39u8, 54u8, 0.84)
+        ui.Color.from_rgb(0x253d50u32, 1.0)
     } else {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.90)
     }
     let hover_bg: Option<ui.Color> = if is_clickable {
         if t.dark {
-            .Some(ui.Color.srgb(38u8, 56u8, 76u8, 0.92))
+            .Some(ui.Color.from_rgb(0x2a4358u32, 1.0))
         } else {
-            .Some(ui.Color.srgb(242u8, 246u8, 252u8, 0.96))
+            .Some(ui.Color.srgb(240u8, 246u8, 252u8, 0.96))
         }
     } else {
         .None
     }
     let pressed_bg: Option<ui.Color> = if is_clickable {
         if t.dark {
-            .Some(ui.Color.srgb(48u8, 69u8, 92u8, 0.96))
+            .Some(ui.Color.from_rgb(0x30455cu32, 1.0))
         } else {
             .Some(ui.Color.srgb(230u8, 238u8, 248u8, 0.98))
         }
     } else {
         .None
     }
-    let pill_border = if t.dark {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
+    let bar_color = if t.dark {
+        ui.Color.from_rgb(0x64bef9u32, 1.0)
     } else {
-        ui.Color.srgb(0u8, 0u8, 0u8, 0.07)
+        accent
     }
-    let box_st = v.style(ui.Style {
+    let title_color = if t.dark {
+        ui.Color.from_rgb(0x70b7e8u32, 1.0)
+    } else {
+        accent
+    }
+    let body_color = if t.dark {
+        ui.Color.from_rgb(0xfaffffu32, 1.0)
+    } else {
+        p.text_primary
+    }
+    let fill_st = v.style(ui.Style {
         bg: .Some(pill_bg)
         hover_bg
         pressed_bg
-        border_w: HAIRLINE
-        border: .Some(pill_border)
         corners: ui.CornerShape.Rounded
-        radius: 10.0
-        pad: ui.Insets { left: 7.0, top: 5.0, right: 10.0, bottom: 5.0 }
+        radius: 9.0
+        pad: ui.Insets { left: 5.0, top: 0.0, right: 8.0, bottom: 0.0 }
         clip_children: true
     })
     v.row(key, ui.Box {
-        style: box_st
-        w: .Fixed { pt: 212.0 }
-        h: .Hug
-        gap: 7.0
+        w: .Fixed { pt: 185.0 }
+        h: .Fixed { pt: 37.0 }
+        gap: 0.0
         align: .Center
     }) { mut v =>
         match move on_jump {
@@ -406,29 +716,37 @@ pub fn sticker_reply_pill<Msg>(
             .None => {}
         }
         let bar_st = v.style(ui.Style {
-            bg: .Some(accent)
+            bg: .Some(bar_color)
             corners: ui.CornerShape.Capsule
         })
         v.rect("accent_bar", ui.Box {
             style: bar_st
-            w: .Fixed { pt: 2.5 }
-            h: .Fixed { pt: 30.0 }
+            w: .Fixed { pt: 3.0 }
+            h: .Fixed { pt: 35.0 }
         })
-        v.col("quote_copy", ui.Box { w: .Fill, h: .Hug, gap: 1.5 }) { mut v =>
-            let shown_sender = if sender.trim().is_empty() { "Message" } else { sender.trim() }
-            let sender_st = v.style(ui.Style {
-                color: .Some(accent)
-                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
-                text_trim: .Cap
-            })
-            v.text_box("sender", shown_sender, .Fill, .Fixed { pt: 15.0 }, sender_st)
+        v.row("quote_fill", ui.Box {
+            style: fill_st
+            w: .Fill
+            h: .Fixed { pt: 37.0 }
+            gap: 0.0
+            align: .Center
+        }) { mut v =>
+            v.col("quote_copy", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                let shown_sender = if sender.trim().is_empty() { "Message" } else { sender.trim() }
+                let sender_st = v.style(ui.Style {
+                    color: .Some(title_color)
+                    font: ui.Font.sized(if t.platform is .MacOs { 12.5 } else { 12.0 }, ui.FACE_SEMIBOLD)
+                    text_trim: .Cap
+                })
+                v.text_box("sender", shown_sender, .Fill, .Fixed { pt: 16.0 }, sender_st)
 
-            let snippet_st = v.style(ui.Style {
-                color: .Some(p.text_primary)
-                font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-                text_trim: .Cap
-            })
-            v.text_box("snippet", clean_single_line(snippet), .Fill, .Fixed { pt: 15.0 }, snippet_st)
+                let snippet_st = v.style(ui.Style {
+                    color: .Some(body_color)
+                    font: ui.Font.sized(if t.platform is .MacOs { 13.2 } else { 12.0 }, ui.FACE_REGULAR)
+                    text_trim: .Cap
+                })
+                v.text_box("snippet", clean_single_line(snippet), .Fill, .Fixed { pt: 17.0 }, snippet_st)
+            }
         }
     }
 }
@@ -445,9 +763,25 @@ pub struct StickerBoxSpec {
     receipt: ReceiptKind = ReceiptKind.None
 }
 
+/// Fits a sticker inside a `168×168pt` bounding box while preserving its aspect ratio.
+/// Invalid dimensions fall back to `168×168pt`. Small stickers keep their natural size (no upscale).
+pub fn sticker_display_size(width: i64, height: i64) -> (f32, f32) {
+    if width <= 0 || height <= 0 {
+        return (STICKER_MAX_DIM, STICKER_MAX_DIM)
+    }
+    let wf = width.to_f32()
+    let hf = height.to_f32()
+    let sx = STICKER_MAX_DIM / wf
+    let sy = STICKER_MAX_DIM / hf
+    let scale = if sx < sy { sx } else { sy }
+    let capped = if scale > 1.0 { 1.0 } else { scale }
+    (wf * capped, hf * capped)
+}
+
 /// Renders a Telegram sticker directly on the chat canvas with ZERO chat bubble chrome:
 /// - Decoded GPU sticker (`img_raw_id != 0`): aspect-preserved up to `168×168pt` on transparent background.
-/// - Undecoded/animated fallback (`img_raw_id == 0`): transparent `120×120pt` slot with sticker emoji or subtle placeholder icon.
+/// - Undecoded/animated fallback (`img_raw_id == 0`): same fixed slot size as the decoded sticker,
+///   drawn as a translucent squircle silhouette with the sticker emoji or a soft face icon centered.
 /// - Floating dark translucent capsule timestamp + read-receipt pill anchored at the bottom-right corner.
 pub fn sticker_media_box<Msg>(
     mut v: ui.View<Msg>,
@@ -456,18 +790,10 @@ pub fn sticker_media_box<Msg>(
     t: DesignTokens,
     move on_click: Msg,
 ) {
-    let size = if spec.img_raw_id != 0u32 {
-        fit_sticker_size(spec.w_px, spec.h_px)
-    } else {
-        ui.Size { w: STICKER_EMPTY_DIM, h: STICKER_EMPTY_DIM }
-    }
-    let stack_st = v.style(ui.Style {
-        fade_enter: true
-        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
-    })
+    let (sw, sh) = sticker_display_size(spec.w_px, spec.h_px)
+    let size = ui.Size { w: sw, h: sh }
 
     v.stack(key, ui.Box {
-        style: stack_st
         w: .Fixed { pt: size.w }
         h: .Fixed { pt: size.h }
     }) { mut v =>
@@ -482,37 +808,54 @@ pub fn sticker_media_box<Msg>(
                 v.image("sticker_img", size, ui.ImageId { raw: spec.img_raw_id })
             }
         } else {
-            let emoji = extract_sticker_emoji(spec.fallback_text)
-            if !emoji.is_empty() {
-                v.row("sticker_emoji_slot", ui.Box {
-                    w: .Fixed { pt: size.w }
-                    h: .Fixed { pt: size.h }
-                    justify: .Center
-                    align: .Center
-                }) { mut v =>
-                    let emoji_st = v.style(ui.Style {
-                        font: ui.Font.aligned(64.0, ui.FACE_REGULAR, .Center)
-                    })
-                    v.text_box("emoji", emoji, .Fill, .Fixed { pt: 84.0 }, emoji_st)
-                }
+            let min_dim = if size.w < size.h { size.w } else { size.h }
+            let raw_radius = min_dim * 0.18
+            let radius = if raw_radius < 12.0 {
+                12.0
+            } else if raw_radius > 28.0 {
+                28.0
             } else {
-                let slot_bg = if t.dark {
-                    ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
+                raw_radius
+            }
+            let slot_bg = if t.dark {
+                ui.Color.srgb(255u8, 255u8, 255u8, 0.06)
+            } else {
+                ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+            }
+            let slot_st = v.style(ui.Style {
+                bg: .Some(slot_bg)
+                corners: ui.CornerShape.Squircle
+                radius: radius
+            })
+            v.row("sticker_placeholder_slot", ui.Box {
+                style: slot_st
+                w: .Fixed { pt: size.w }
+                h: .Fixed { pt: size.h }
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                let raw_glyph_pt = min_dim * 0.42
+                let glyph_pt = if raw_glyph_pt < 20.0 {
+                    20.0
+                } else if raw_glyph_pt > 64.0 {
+                    64.0
                 } else {
-                    ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+                    raw_glyph_pt
                 }
-                let slot_st = v.style(ui.Style {
-                    bg: .Some(slot_bg)
-                    corners: ui.CornerShape.Squircle
-                    radius: 24.0
-                })
-                v.row("sticker_placeholder_slot", ui.Box {
-                    style: slot_st
-                    w: .Fixed { pt: size.w }
-                    h: .Fixed { pt: size.h }
-                    justify: .Center
-                    align: .Center
-                }) { mut v =>
+                let emoji = extract_sticker_emoji(spec.fallback_text)
+                if !emoji.is_empty() {
+                    v.row("sticker_emoji_slot", ui.Box {
+                        w: .Fixed { pt: size.w }
+                        h: .Fixed { pt: size.h }
+                        justify: .Center
+                        align: .Center
+                    }) { mut v =>
+                        let emoji_st = v.style(ui.Style {
+                            font: ui.Font.aligned(glyph_pt, ui.FACE_REGULAR, .Center)
+                        })
+                        v.text_box("emoji", emoji, .Fill, .Fixed { pt: min_dim * 0.6 }, emoji_st)
+                    }
+                } else {
                     let ico_color = if t.dark {
                         ui.Color.srgb(255u8, 255u8, 255u8, 0.42)
                     } else {
@@ -520,13 +863,13 @@ pub fn sticker_media_box<Msg>(
                     }
                     let ico_st = v.style(ui.Style {
                         color: .Some(ico_color)
-                        font: ui.Font.aligned(42.0, ui.FACE_REGULAR, .Center)
+                        font: ui.Font.aligned(glyph_pt, ui.FACE_REGULAR, .Center)
                     })
                     if t.platform is .MacOs {
-                        v.icon_styled("sticker_ico", "face.smiling", ui.Size { w: 44.0, h: 44.0 }, ui.IconSpec {
+                        v.icon_styled("sticker_ico", "face.smiling", ui.Size { w: glyph_pt, h: glyph_pt }, ui.IconSpec {
                             kind: ui.IconKind.Symbol
                             weight: 0u8
-                            pt_size: 40.0
+                            pt_size: glyph_pt * 0.9
                             tint: ui.IconTint.StyleInk
                         }, ico_st)
                     } else {
@@ -545,35 +888,20 @@ pub fn sticker_media_box<Msg>(
                 justify: .End
                 align: .End
             }) { mut v =>
+                let white = ui.Color.from_rgb(0xffffffu32, 1.0)
                 let pill_st = v.style(ui.Style {
-                    bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.48))
+                    bg: .Some(ui.Color.from_rgb(0x10181eu32, 1.0))
                     corners: ui.CornerShape.Capsule
-                    pad: ui.Insets.xy(7.0, 2.5)
+                    pad: ui.Insets { left: 10.5, top: 0.0, right: 10.5, bottom: 0.0 }
                 })
                 v.row("sticker_stamp_pill", ui.Box {
                     style: pill_st
                     w: .Hug
-                    h: .Hug
-                    gap: 3.0
+                    h: .Fixed { pt: 22.0 }
+                    gap: 0.0
                     align: .Center
                 }) { mut v =>
-                    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
-                    if !spec.ts.is_empty() {
-                        let ts_font = ui.Font {
-                            size_pt: 11.0
-                            face: ui.FACE_REGULAR
-                            align: .Right
-                            tabular_digits: true
-                        }
-                        let ts_st = v.style(ui.Style {
-                            color: .Some(white)
-                            font: ts_font
-                        })
-                        v.text("time", spec.ts, ts_st)
-                    }
-                    if !(receipt_kind is .None) {
-                        draw_receipt_icon(mut v, "receipt", receipt_kind, white, 10.5, t)
-                    }
+                    media_pill_stamp(mut v, spec.ts, receipt_kind, white, t)
                 }
             }
         }
@@ -598,6 +926,13 @@ pub struct MediaCardSpec {
     is_downloading: bool = false
     is_playing: bool = false
     is_outgoing: bool = false
+    inline_stamp_time: str = ""
+    inline_stamp_receipt: ReceiptKind = .None
+}
+
+/// Returns whether a media card kind embeds its message timestamp inside the card metadata row.
+pub fn supports_inline_media_card_stamp(kind: str) -> bool {
+    kind == "document" || kind == "audio" || kind == "voice_note"
 }
 
 pub const VOICE_WAVEFORM_BAR_COUNT: u64 = 28u64
@@ -666,6 +1001,63 @@ pub fn media_content_card<Msg>(
     }
 }
 
+/// Framed media-card dispatcher used by message bubbles. Photo/video cards receive the bubble's
+/// exact outer radii so their frame clips concentrically at the tight `2pt` inset.
+priv fn media_content_card_framed<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    spec: MediaCardSpec,
+    t: DesignTokens,
+    outer_radii: [f32; 4],
+    media_at_top: bool,
+    media_at_bottom: bool,
+    tight_frame: bool,
+    float_stamp: bool,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    move on_open: Option<Msg>,
+) {
+    if spec.kind == "video" || spec.kind == "video_note" {
+        video_media_card_framed(
+            mut v,
+            key,
+            spec,
+            t,
+            outer_radii,
+            media_at_top,
+            media_at_bottom,
+            tight_frame,
+            float_stamp,
+            ts,
+            receipt_kind,
+            move on_open,
+        )
+    } else if spec.kind == "document" {
+        document_media_card(mut v, key, spec, t, move on_open)
+    } else if spec.kind == "voice_note" || spec.kind == "audio" {
+        voice_audio_card(mut v, key, spec, t, move on_open)
+    } else {
+        inline_photo_box_framed(
+            mut v,
+            key,
+            spec.img_raw_id,
+            spec.w_px,
+            spec.h_px,
+            spec.kind,
+            spec.file_name,
+            spec.status_hint,
+            t,
+            outer_radii,
+            media_at_top,
+            media_at_bottom,
+            float_stamp,
+            ts,
+            receipt_kind,
+            .None,
+        )
+    }
+}
+
 /// Native Telegram video and round video-note card with upfront aspect-preserved sizing,
 /// thumbnail image (or dark tinted frame), centered translucent play button, and top-left
 /// duration + file-size badge.
@@ -674,6 +1066,40 @@ pub fn video_media_card<Msg>(
     key: str,
     spec: MediaCardSpec,
     t: DesignTokens,
+    move on_open: Option<Msg>,
+) {
+    let is_note = spec.kind == "video_note"
+    let outer = standalone_video_outer_radii(t, is_note)
+    video_media_card_framed(
+        mut v,
+        key,
+        spec,
+        t,
+        outer,
+        true,
+        true,
+        false,
+        false,
+        "",
+        ReceiptKind.None,
+        move on_open,
+    )
+}
+
+/// Framed video card: clips its thumbnail and chrome to the bubble-concentric corner radii and can
+/// float a timestamp pill over the bottom-right corner without colliding with the top-left badge.
+priv fn video_media_card_framed<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    spec: MediaCardSpec,
+    t: DesignTokens,
+    outer_radii: [f32; 4],
+    media_at_top: bool,
+    media_at_bottom: bool,
+    tight_frame: bool,
+    float_stamp: bool,
+    ts: str,
+    receipt_kind: ReceiptKind,
     move on_open: Option<Msg>,
 ) {
     let is_note = spec.kind == "video_note"
@@ -687,14 +1113,25 @@ pub fn video_media_card<Msg>(
     } else {
         ui.Color.from_rgb(0x222f3eu32, 1.0)
     }
-    let corner_shape = if is_note { ui.CornerShape.Circle } else { t.corner_shape }
-    let radius: f32 = if is_note { 92.0 } else { t.control_radius + 4.0 }
+    let legacy_r: f32 = if is_note { 92.0 } else { t.control_radius + 4.0 }
+    let inner_radii: [f32; 4] = if tight_frame && !is_note {
+        concentric_media_radii(outer_radii, MEDIA_FRAME_INSET, media_at_top, media_at_bottom)
+    } else {
+        [legacy_r, legacy_r, legacy_r, legacy_r]
+    }
+    let corner_shape = if is_note {
+        ui.CornerShape.Circle
+    } else if tight_frame {
+        ui.CornerShape.Rounded
+    } else {
+        t.corner_shape
+    }
     let frame_st = v.style(ui.Style {
         bg: .Some(bg)
-        border_w: HAIRLINE
+        border_w: if tight_frame { 0.0 } else { HAIRLINE }
         border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
+        radii: .Some(ui.CornerRadii.from_array(inner_radii))
         corners: corner_shape
-        radius
         clip_children: true
     })
 
@@ -750,7 +1187,6 @@ pub fn video_media_card<Msg>(
         // Centered dark translucent circular Play button
         let play_btn_st = v.style(ui.Style {
             bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.56))
-            hover_bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.72))
             border_w: HAIRLINE
             border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.22))
             corners: ui.CornerShape.Circle
@@ -850,11 +1286,16 @@ pub fn video_media_card<Msg>(
                 }
             }
         }
+
+        if float_stamp {
+            media_floating_stamp(mut v, size, ts, receipt_kind, t)
+        }
     }
 }
 
-/// Native Telegram horizontal document/file card (`42pt` circular accent icon, bold filename,
-/// muted formatted size + extension).
+/// Native Telegram horizontal document/file card (`40pt` circular action icon, bold filename,
+/// muted formatted size + action/extension, optional inline timestamp/receipt stamp flush
+/// bottom-right inside the `56pt` bubble).
 pub fn document_media_card<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -863,29 +1304,35 @@ pub fn document_media_card<Msg>(
     move on_open: Option<Msg>,
 ) {
     let p = t.colors
-    let light_out_bubble = spec.is_outgoing && !t.dark && !(t.platform is .MacOs)
-    let use_light_ink = spec.is_outgoing && !light_out_bubble
+    let use_light_ink = spec.is_outgoing && bubble_uses_light_ink(t, spec.is_outgoing)
+    let has_inline_stamp = !spec.inline_stamp_time.is_empty() || !(spec.inline_stamp_receipt is .None)
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
 
-    let icon_bg = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.24)
+    let icon_bg = if use_light_ink { white } else { p.accent }
+    let icon_pressed_bg = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.78)
     } else {
-        p.accent
+        p.accent_pressed
     }
-    let icon_fg = ui.Color.from_rgb(0xffffffu32, 1.0)
+    let icon_fg = if use_light_ink { p.bubble_out_bg } else { white }
     let title_fg = if spec.is_outgoing { p.bubble_out_text } else { p.bubble_in_text }
-    let meta_fg = if spec.is_outgoing { p.bubble_out_meta } else { p.bubble_in_meta }
-    let hover_bg = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.12)
+    let meta_fg = media_card_meta_color(t, spec.is_outgoing)
+    let receipt_fg = media_card_receipt_color(t, spec.is_outgoing)
+    let pressed_bg = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
     } else {
-        p.surface_hover
+        p.surface_pressed
     }
+    let card_pad_v: f32 = if t.platform is .MacOs { 2.0 } else { 0.0 }
+    let card_pad_r: f32 = if t.platform is .MacOs { 0.0 } else { 0.0 }
 
     let card_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(pressed_bg)
+        pressed_opacity: .Some(0.92)
         corners: ui.CornerShape.Rounded
-        radius: 8.0
-        pad: ui.Insets.xy(2.0, 2.0)
+        radius: 16.0
+        pad: ui.Insets { left: 0.0, top: card_pad_v, right: card_pad_r, bottom: card_pad_v }
         animate: true
         transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
@@ -899,6 +1346,8 @@ pub fn document_media_card<Msg>(
     let ext_label = file_extension_label(spec.file_name, spec.mime_type)
     let sub_label = if spec.is_downloading {
         if !size_label.is_empty() { "Downloading... · $size_label" } else { "Downloading..." }
+    } else if t.platform is .MacOs && spec.is_downloaded && !size_label.is_empty() {
+        "$size_label - Show in Finder"
     } else if !size_label.is_empty() && !ext_label.is_empty() {
         "$size_label · $ext_label"
     } else if !size_label.is_empty() {
@@ -911,13 +1360,24 @@ pub fn document_media_card<Msg>(
         "Click to download"
     }
 
+    let title_font = media_card_title_font(t)
+    let sub_font = media_card_sub_font(t, true)
+    let title_w = v.measure_text(shown_name, title_font)
+    let sub_w = v.measure_text(sub_label, sub_font)
+    let sub_need_w = if has_inline_stamp {
+        sub_w + media_card_stamp_width(mut v, spec.inline_stamp_time, spec.inline_stamp_receipt, t) + 6.0
+    } else {
+        sub_w
+    }
+    let raw_meta_w = if title_w > sub_need_w { title_w } else { sub_need_w }
+    let meta_w = if raw_meta_w > MEDIA_CARD_META_MAX_W { MEDIA_CARD_META_MAX_W } else { raw_meta_w }
+    let meta_w_box = meta_w + 0.25
+
     v.row(key, ui.Box {
         style: card_st
         w: .Hug
         h: .Hug
-        min_w: 236.0
-        max_w: 320.0
-        gap: 10.0
+        gap: MEDIA_CARD_TEXT_GAP
         align: .Center
     }) { mut v =>
         match move on_open {
@@ -930,18 +1390,21 @@ pub fn document_media_card<Msg>(
 
         let badge_st = v.style(ui.Style {
             bg: .Some(icon_bg)
+            pressed_bg: .Some(icon_pressed_bg)
             corners: ui.CornerShape.Circle
+            animate: true
+            transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
         })
         v.row("doc_circle", ui.Box {
             style: badge_st
-            w: .Fixed { pt: 42.0 }
-            h: .Fixed { pt: 42.0 }
+            w: .Fixed { pt: 40.0 }
+            h: .Fixed { pt: 40.0 }
             justify: .Center
             align: .Center
         }) { mut v =>
             let ico_st = v.style(ui.Style {
                 color: .Some(icon_fg)
-                font: ui.Font.aligned(17.0, ui.FACE_SEMIBOLD, .Center)
+                font: ui.Font.aligned(18.0, ui.FACE_SEMIBOLD, .Center)
             })
             if t.platform is .MacOs {
                 let sym = if spec.is_downloading {
@@ -951,10 +1414,10 @@ pub fn document_media_card<Msg>(
                 } else {
                     "arrow.down"
                 }
-                v.icon_styled("doc_ico", sym, ui.Size { w: 19.0, h: 19.0 }, ui.IconSpec {
+                v.icon_styled("doc_ico", sym, ui.Size { w: 21.5, h: 21.5 }, ui.IconSpec {
                     kind: ui.IconKind.Symbol
                     weight: 1u8
-                    pt_size: 18.0
+                    pt_size: 21.5
                     tint: ui.IconTint.StyleInk
                 }, ico_st)
             } else {
@@ -963,31 +1426,50 @@ pub fn document_media_card<Msg>(
             }
         }
 
-        v.col("doc_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.stack("doc_meta", ui.Box {
+            w: .Fixed { pt: meta_w_box }
+            h: .Fixed { pt: MEDIA_CARD_CONTENT_H }
+        }) { mut v =>
             let name_st = v.style(ui.Style {
                 color: .Some(title_fg)
-                font: ui.Font.sized(t.font_body - 0.5, ui.FACE_SEMIBOLD)
+                font: title_font
                 text_trim: .Cap
             })
-            v.text_box("doc_name", shown_name, .Fill, .Fixed { pt: 17.0 }, name_st)
-
-            let sub_font = ui.Font {
-                size_pt: t.font_meta + 0.5
-                face: ui.FACE_REGULAR
-                tabular_digits: true
-            }
             let sub_st = v.style(ui.Style {
                 color: .Some(meta_fg)
                 font: sub_font
                 text_trim: .Cap
             })
-            v.text_box("doc_sub", sub_label, .Fill, .Fixed { pt: 15.0 }, sub_st)
+            let text_col_st = v.style(ui.Style {
+                pad: ui.Insets { left: 0.0, top: MEDIA_CARD_TEXT_TOP, right: 0.0, bottom: 0.0 }
+            })
+            v.col("doc_text", ui.Box {
+                style: text_col_st
+                w: .Fixed { pt: meta_w_box }
+                h: .Fixed { pt: MEDIA_CARD_CONTENT_H }
+                gap: MEDIA_CARD_LINE_GAP
+            }) { mut v =>
+                v.text_box("doc_name", shown_name, .Fixed { pt: meta_w_box }, .Fixed { pt: MEDIA_CARD_TITLE_BOX_H }, name_st)
+                v.text_box("doc_sub", sub_label, .Fixed { pt: meta_w_box }, .Fixed { pt: MEDIA_CARD_SUB_BOX_H }, sub_st)
+            }
+            if has_inline_stamp {
+                v.row("doc_stamp_pos", ui.Box {
+                    w: .Fixed { pt: meta_w_box }
+                    h: .Fixed { pt: MEDIA_CARD_CONTENT_H + 1.0 }
+                    pad: ui.Insets { left: 0.0, top: 0.0, right: MEDIA_CARD_STAMP_RIGHT, bottom: MEDIA_CARD_STAMP_BOTTOM }
+                    justify: .End
+                    align: .End
+                }) { mut v =>
+                    media_card_stamp(mut v, spec.inline_stamp_time, spec.inline_stamp_receipt, meta_fg, receipt_fg, t)
+                }
+            }
         }
     }
 }
 
 /// Native Telegram voice note waveform card and audio track card (`40pt` circular Play/Pause
-/// button, 28-bar scaled 5-bit waveform or track title/performer, tabular duration label).
+/// button, 28-bar scaled 5-bit waveform or track title/performer, tabular duration label,
+/// optional inline timestamp/receipt stamp flush bottom-right inside the `56pt` bubble).
 pub fn voice_audio_card<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -996,19 +1478,22 @@ pub fn voice_audio_card<Msg>(
     move on_open: Option<Msg>,
 ) {
     let p = t.colors
-    let light_out_bubble = spec.is_outgoing && !t.dark && !(t.platform is .MacOs)
-    let use_light_ink = spec.is_outgoing && !light_out_bubble
+    let use_light_ink = spec.is_outgoing && bubble_uses_light_ink(t, spec.is_outgoing)
+    let has_inline_stamp = !spec.inline_stamp_time.is_empty() || !(spec.inline_stamp_receipt is .None)
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
 
-    let btn_bg = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, if spec.is_playing { 0.34 } else { 0.24 })
+    let btn_bg = if use_light_ink { white } else { p.accent }
+    let btn_pressed_bg = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.78)
     } else {
-        p.accent
+        p.accent_pressed
     }
-    let btn_fg = ui.Color.from_rgb(0xffffffu32, 1.0)
+    let btn_fg = if use_light_ink { p.bubble_out_bg } else { white }
     let title_fg = if spec.is_outgoing { p.bubble_out_text } else { p.bubble_in_text }
-    let meta_fg = if spec.is_outgoing { p.bubble_out_meta } else { p.bubble_in_meta }
+    let meta_fg = media_card_meta_color(t, spec.is_outgoing)
+    let receipt_fg = media_card_receipt_color(t, spec.is_outgoing)
     let bar_active = if use_light_ink {
-        ui.Color.from_rgb(0xffffffu32, 1.0)
+        white
     } else {
         p.accent
     }
@@ -1017,19 +1502,21 @@ pub fn voice_audio_card<Msg>(
     } else {
         p.accent.with_alpha(0.36)
     }
-    let hover_bg = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.12)
+    let pressed_bg = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
     } else {
-        p.surface_hover
+        p.surface_pressed
     }
 
     let is_audio_track = spec.kind == "audio"
+    let card_pad_v: f32 = if t.platform is .MacOs { 2.0 } else { 0.0 }
     let card_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(pressed_bg)
+        pressed_opacity: .Some(0.92)
         corners: ui.CornerShape.Rounded
-        radius: 8.0
-        pad: ui.Insets.xy(2.0, 2.0)
+        radius: 16.0
+        pad: ui.Insets { left: 0.0, top: card_pad_v, right: 0.0, bottom: card_pad_v }
         animate: true
         transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
@@ -1044,13 +1531,56 @@ pub fn voice_audio_card<Msg>(
         "0:00"
     }
 
+    let title_font = media_card_title_font(t)
+    let sub_font = media_card_sub_font(t, true)
+    let bars = sample_waveform_bars(spec.waveform, VOICE_WAVEFORM_BAR_COUNT)
+    let voice_bar_gap: f32 = 3.0
+    let voice_bar_w: f32 = 2.5
+    let waveform_w = bars.len().to_f32() * voice_bar_w + (bars.len() - 1u64).to_f32() * voice_bar_gap
+    let track_title = if !spec.title.trim().is_empty() {
+        clean_single_line(spec.title)
+    } else if !spec.file_name.trim().is_empty() {
+        clean_single_line(spec.file_name)
+    } else {
+        "Audio"
+    }
+    let track_sub = if spec.is_downloading {
+        "Downloading..."
+    } else if !spec.performer.trim().is_empty() && !dur_label.is_empty() {
+        "${clean_single_line(spec.performer)} · $dur_label"
+    } else if !spec.performer.trim().is_empty() {
+        clean_single_line(spec.performer)
+    } else {
+        dur_label
+    }
+    let sub_text = if is_audio_track {
+        track_sub
+    } else if spec.is_playing {
+        "Playing · $dur_label"
+    } else {
+        dur_label
+    }
+    let stamp_reserve = if has_inline_stamp {
+        media_card_stamp_width(mut v, spec.inline_stamp_time, spec.inline_stamp_receipt, t) + 6.0
+    } else {
+        0.0
+    }
+    let raw_meta_w = if is_audio_track {
+        let tw = v.measure_text(track_title, title_font)
+        let sw = v.measure_text(sub_text, sub_font) + stamp_reserve
+        if tw > sw { tw } else { sw }
+    } else {
+        let dw = v.measure_text(sub_text, sub_font) + stamp_reserve
+        if waveform_w > dw { waveform_w } else { dw }
+    }
+    let meta_w = if raw_meta_w > MEDIA_CARD_META_MAX_W { MEDIA_CARD_META_MAX_W } else { raw_meta_w }
+    let meta_w_box = if meta_w > 2.0 { meta_w + 0.25 } else { 2.0 }
+
     v.row(key, ui.Box {
         style: card_st
         w: .Hug
         h: .Hug
-        min_w: 232.0
-        max_w: 320.0
-        gap: 10.0
+        gap: MEDIA_CARD_TEXT_GAP
         align: .Center
     }) { mut v =>
         match move on_open {
@@ -1063,7 +1593,10 @@ pub fn voice_audio_card<Msg>(
 
         let play_st = v.style(ui.Style {
             bg: .Some(btn_bg)
+            pressed_bg: .Some(btn_pressed_bg)
             corners: ui.CornerShape.Circle
+            animate: true
+            transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
         })
         v.row("audio_play_btn", ui.Box {
             style: play_st
@@ -1071,11 +1604,16 @@ pub fn voice_audio_card<Msg>(
             h: .Fixed { pt: 40.0 }
             justify: .Center
             align: .Center
-            pad: ui.Insets { left: if spec.is_playing { 0.0 } else { 1.5 }, top: 0.0, right: 0.0, bottom: 0.0 }
+            pad: ui.Insets {
+                left: if spec.is_playing || spec.is_downloading { 0.0 } else { 2.0 }
+                top: 0.0
+                right: 0.0
+                bottom: 0.0
+            }
         }) { mut v =>
             let ico_st = v.style(ui.Style {
                 color: .Some(btn_fg)
-                font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center)
+                font: ui.Font.aligned(16.0, ui.FACE_SEMIBOLD, .Center)
             })
             if t.platform is .MacOs {
                 let sym = if spec.is_downloading {
@@ -1085,10 +1623,10 @@ pub fn voice_audio_card<Msg>(
                 } else {
                     "play.fill"
                 }
-                v.icon_styled("play_ico", sym, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {
+                v.icon_styled("play_ico", sym, ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec {
                     kind: ui.IconKind.Symbol
                     weight: 1u8
-                    pt_size: 15.0
+                    pt_size: 17.0
                     tint: ui.IconTint.StyleInk
                 }, ico_st)
             } else {
@@ -1097,77 +1635,82 @@ pub fn voice_audio_card<Msg>(
             }
         }
 
-        if is_audio_track {
-            let track_title = if !spec.title.trim().is_empty() {
-                clean_single_line(spec.title)
-            } else if !spec.file_name.trim().is_empty() {
-                clean_single_line(spec.file_name)
-            } else {
-                "Audio"
-            }
-            let track_sub = if spec.is_downloading {
-                "Downloading..."
-            } else if !spec.performer.trim().is_empty() && !dur_label.is_empty() {
-                "${clean_single_line(spec.performer)} · $dur_label"
-            } else if !spec.performer.trim().is_empty() {
-                clean_single_line(spec.performer)
-            } else {
-                dur_label
-            }
-            v.col("audio_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        v.stack(if is_audio_track { "audio_meta" } else { "voice_body" }, ui.Box {
+            w: .Fixed { pt: meta_w_box }
+            h: .Fixed { pt: MEDIA_CARD_CONTENT_H }
+        }) { mut v =>
+            if is_audio_track {
                 let title_st = v.style(ui.Style {
                     color: .Some(title_fg)
-                    font: ui.Font.sized(t.font_body - 0.5, ui.FACE_SEMIBOLD)
+                    font: title_font
                     text_trim: .Cap
                 })
-                v.text_box("track_title", track_title, .Fill, .Fixed { pt: 17.0 }, title_st)
-
-                let sub_font = ui.Font {
-                    size_pt: t.font_meta + 0.5
-                    face: ui.FACE_REGULAR
-                    tabular_digits: true
-                }
                 let sub_st = v.style(ui.Style {
                     color: .Some(meta_fg)
                     font: sub_font
                     text_trim: .Cap
                 })
-                v.text_box("track_sub", track_sub, .Fill, .Fixed { pt: 15.0 }, sub_st)
-            }
-        } else {
-            let bars = sample_waveform_bars(spec.waveform, VOICE_WAVEFORM_BAR_COUNT)
-            v.col("voice_body", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
-                v.row("waveform", ui.Box {
-                    w: .Hug
-                    h: .Fixed { pt: 22.0 }
-                    gap: 2.5
-                    align: .Center
-                }) { mut v =>
-                    for i in 0..bars.len() {
-                        let is_lit = spec.is_playing && i < (bars.len() * 2u64) / 3u64
-                        let bar_color = if is_lit { bar_active } else { bar_inactive }
-                        let bar_st = v.style(ui.Style {
-                            bg: .Some(bar_color)
-                            corners: ui.CornerShape.Capsule
-                        })
-                        v.rect("b_${i}", ui.Box {
-                            style: bar_st
-                            w: .Fixed { pt: 2.5 }
-                            h: .Fixed { pt: bars[i] }
-                        })
-                    }
-                }
-                let dur_font = ui.Font {
-                    size_pt: t.font_meta + 0.5
-                    face: if spec.is_playing { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
-                    tabular_digits: true
-                }
-                let dur_st = v.style(ui.Style {
-                    color: .Some(if spec.is_playing { title_fg } else { meta_fg })
-                    font: dur_font
+                let text_col_st = v.style(ui.Style {
+                    pad: ui.Insets { left: 0.0, top: MEDIA_CARD_TEXT_TOP, right: 0.0, bottom: 0.0 }
                 })
-                let sub_text = if spec.is_playing { "Playing · $dur_label" } else { dur_label }
-                v.text("voice_dur", sub_text, dur_st)
+                v.col("audio_text", ui.Box {
+                    style: text_col_st
+                    w: .Fixed { pt: meta_w_box }
+                    h: .Fixed { pt: MEDIA_CARD_CONTENT_H }
+                    gap: MEDIA_CARD_LINE_GAP
+                }) { mut v =>
+                    v.text_box("track_title", track_title, .Fixed { pt: meta_w_box }, .Fixed { pt: MEDIA_CARD_TITLE_BOX_H }, title_st)
+                    v.text_box("track_sub", sub_text, .Fixed { pt: meta_w_box }, .Fixed { pt: MEDIA_CARD_SUB_BOX_H }, sub_st)
+                }
+            } else {
+                v.col("voice_text", ui.Box {
+                    w: .Fixed { pt: meta_w_box }
+                    h: .Fixed { pt: MEDIA_CARD_CONTENT_H }
+                    gap: 1.0
+                }) { mut v =>
+                    v.row("waveform", ui.Box {
+                        w: .Hug
+                        h: .Fixed { pt: 22.0 }
+                        gap: voice_bar_gap
+                        align: .Center
+                    }) { mut v =>
+                        for i in 0..bars.len() {
+                            let is_lit = spec.is_playing && i < (bars.len() * 2u64) / 3u64
+                            let bar_color = if is_lit { bar_active } else { bar_inactive }
+                            let bar_st = v.style(ui.Style {
+                                bg: .Some(bar_color)
+                                corners: ui.CornerShape.Capsule
+                            })
+                            v.rect("b_${i}", ui.Box {
+                                style: bar_st
+                                w: .Fixed { pt: voice_bar_w }
+                                h: .Fixed { pt: bars[i] }
+                            })
+                        }
+                    }
+                    let dur_font = ui.Font {
+                        size_pt: if t.platform is .MacOs { 12.5 } else { t.font_meta + 0.5 }
+                        face: if spec.is_playing { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+                        tabular_digits: true
+                    }
+                    let dur_st = v.style(ui.Style {
+                        color: .Some(if spec.is_playing { title_fg } else { meta_fg })
+                        font: dur_font
+                        text_trim: .Cap
+                    })
+                    v.text_box("voice_dur", sub_text, .Fixed { pt: meta_w_box }, .Fixed { pt: 16.0 }, dur_st)
+                }
+            }
+            if has_inline_stamp {
+                v.row(if is_audio_track { "audio_stamp_pos" } else { "voice_stamp_pos" }, ui.Box {
+                    w: .Fixed { pt: meta_w_box }
+                    h: .Fixed { pt: MEDIA_CARD_CONTENT_H + 1.0 }
+                    pad: ui.Insets { left: 0.0, top: 0.0, right: MEDIA_CARD_STAMP_RIGHT, bottom: MEDIA_CARD_STAMP_BOTTOM }
+                    justify: .End
+                    align: .End
+                }) { mut v =>
+                    media_card_stamp(mut v, spec.inline_stamp_time, spec.inline_stamp_receipt, meta_fg, receipt_fg, t)
+                }
             }
         }
     }
@@ -1187,35 +1730,76 @@ pub fn inline_photo_box<Msg>(
     t: DesignTokens,
     move on_click: Option<Msg>,
 ) {
+    let outer = standalone_media_outer_radii(t)
+    inline_photo_box_framed(
+        mut v,
+        key,
+        img_raw_id,
+        w_px,
+        h_px,
+        kind_label,
+        file_name,
+        status_hint,
+        t,
+        outer,
+        true,
+        true,
+        false,
+        "",
+        ReceiptKind.None,
+        move on_click,
+    )
+}
+
+/// Framed photo/video renderer used inside message bubbles. Clips both the loaded texture and the
+/// pre-load placeholder to the exact per-corner concentric radii derived from the bubble's outer
+/// radii, and optionally floats a translucent timestamp pill inside the media bottom-right corner.
+priv fn inline_photo_box_framed<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    img_raw_id: u32,
+    w_px: i64,
+    h_px: i64,
+    kind_label: str,
+    file_name: str,
+    status_hint: str,
+    t: DesignTokens,
+    outer_radii: [f32; 4],
+    media_at_top: bool,
+    media_at_bottom: bool,
+    float_stamp: bool,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    move on_click: Option<Msg>,
+) {
     let p = t.colors
-    let size = fit_media_size(w_px, h_px, MEDIA_MAX_W, MEDIA_MAX_H)
+    let size = media_display_size(w_px, h_px)
+    let inner_radii = concentric_media_radii(outer_radii, MEDIA_FRAME_INSET, media_at_top, media_at_bottom)
+    let radii_val = ui.CornerRadii.from_array(inner_radii)
     if img_raw_id != 0u32 {
-        let outline = if t.dark {
-            ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
-        } else {
-            ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
-        }
-        let frame_radius: f32 = if t.platform is .MacOs { 14.0 } else { t.control_radius + 2.0 }
         let frame_st = v.style(ui.Style {
-            bg: .Some(p.surface)
-            border_w: 1.0
-            border: .Some(outline)
-            corners: t.corner_shape
-            radius: frame_radius
+            bg: .Some(ui.Color.clear())
+            radii: .Some(radii_val)
+            corners: ui.CornerShape.Rounded
             clip_children: true
         })
-        v.row(key, ui.Box {
+        let img_st = v.style(ui.Style {
+            radii: .Some(radii_val)
+            corners: ui.CornerShape.Rounded
+        })
+        v.stack(key, ui.Box {
             style: frame_st
             w: .Fixed { pt: size.w }
             h: .Fixed { pt: size.h }
-            justify: .Center
-            align: .Center
         }) { mut v =>
             match move on_click {
                 .Some(msg) => v.on_click(move msg)
                 .None => {}
             }
-            v.image("media_img", size, ui.ImageId { raw: img_raw_id })
+            v.image_styled("media_img", size, ui.ImageId { raw: img_raw_id }, img_st)
+            if float_stamp {
+                media_floating_stamp(mut v, size, ts, receipt_kind, t)
+            }
         }
         return
     }
@@ -1225,70 +1809,263 @@ pub fn inline_photo_box<Msg>(
         bg: .Some(p.surface_elevated)
         border_w: HAIRLINE
         border: .Some(p.border)
-        corners: t.corner_shape
-        radius: t.control_radius + 2.0
-        pad: ui.Insets.xy(SPACE_MD, SPACE_MD)
+        radii: .Some(radii_val)
+        corners: ui.CornerShape.Rounded
         clip_children: true
     })
-    let reserve_exact_size = w_px > 0 && h_px > 0 && (shown_kind == "Photo" || shown_kind == "Video" || shown_kind == "GIF" || shown_kind == "Animation")
-    v.row(key, ui.Box {
+    let kind_key = shown_kind.trim()
+    let reserve_exact_size = w_px > 0 && h_px > 0
+        && (ascii_eq_ignore_case(kind_key, "Photo")
+            || ascii_eq_ignore_case(kind_key, "Video")
+            || ascii_eq_ignore_case(kind_key, "GIF")
+            || ascii_eq_ignore_case(kind_key, "Animation"))
+    let box_w: ui.Sizing = ui.Sizing.Fixed { pt: if reserve_exact_size { size.w } else { MEDIA_DEFAULT_W } }
+    let box_h: ui.Sizing = if reserve_exact_size { ui.Sizing.Fixed { pt: size.h } } else { ui.Sizing.Hug }
+    v.stack(key, ui.Box {
         style: card_st
-        w: if reserve_exact_size { .Fixed { pt: size.w } } else { .Fixed { pt: MEDIA_DEFAULT_W } }
-        h: if reserve_exact_size { .Fixed { pt: size.h } } else { .Hug }
-        min_h: 64.0
-        gap: SPACE_SM
-        align: .Center
+        w: box_w
+        h: box_h
     }) { mut v =>
         match move on_click {
             .Some(msg) => v.on_click(move msg)
             .None => {}
         }
-        let badge_st = v.style(ui.Style {
-            bg: .Some(p.accent_subtle)
-            corners: ui.CornerShape.Circle
-        })
-        v.row("media_ico_bg", ui.Box {
-            style: badge_st
-            w: .Fixed { pt: 36.0 }
-            h: .Fixed { pt: 36.0 }
-            justify: .Center
+        v.row("media_placeholder", ui.Box {
+            w: box_w
+            h: box_h
+            min_h: 64.0
+            gap: SPACE_SM
             align: .Center
+            pad: ui.Insets.xy(SPACE_MD, SPACE_MD)
         }) { mut v =>
-            let ico_st = v.style(ui.Style { color: .Some(p.accent) })
-            if t.platform is .MacOs {
-                let sym = media_sf_symbol(shown_kind)
-                v.icon_styled("ico", sym, ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec {
-                    kind: ui.IconKind.Symbol
-                    weight: 1u8
-                    pt_size: 16.0
-                    tint: ui.IconTint.StyleInk
-                }, ico_st)
-            } else {
-                v.text("ico_txt", media_glyph(shown_kind), ico_st)
+            let badge_st = v.style(ui.Style {
+                bg: .Some(p.accent_subtle)
+                corners: ui.CornerShape.Circle
+            })
+            v.row("media_ico_bg", ui.Box {
+                style: badge_st
+                w: .Fixed { pt: 36.0 }
+                h: .Fixed { pt: 36.0 }
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                let ico_st = v.style(ui.Style { color: .Some(p.accent) })
+                if t.platform is .MacOs {
+                    let sym = media_sf_symbol(shown_kind)
+                    v.icon_styled("ico", sym, ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec {
+                        kind: ui.IconKind.Symbol
+                        weight: 1u8
+                        pt_size: 16.0
+                        tint: ui.IconTint.StyleInk
+                    }, ico_st)
+                } else {
+                    v.text("ico_txt", media_glyph(shown_kind), ico_st)
+                }
+            }
+
+            v.col("media_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                let kind_st = v.style(ui.Style {
+                    color: .Some(p.text_primary)
+                    font: ui.Font.sized(t.font_body - 0.5, ui.FACE_SEMIBOLD)
+                    text_trim: .Cap
+                })
+                v.text_box("kind", shown_kind, .Fill, .Fixed { pt: 16.0 }, kind_st)
+
+                let sub_text = if !file_name.trim().is_empty() {
+                    file_name
+                } else if !status_hint.trim().is_empty() {
+                    status_hint
+                } else {
+                    "Downloading..."
+                }
+                let sub_st = v.style(ui.Style {
+                    color: .Some(p.text_secondary)
+                    font: ui.Font.sized(t.font_meta, ui.FACE_REGULAR)
+                    text_trim: .Cap
+                })
+                v.text_box("fname", clean_single_line(sub_text), .Fill, .Fixed { pt: 15.0 }, sub_st)
             }
         }
+        if float_stamp {
+            media_floating_stamp(mut v, size, ts, receipt_kind, t)
+        }
+    }
+}
 
-        v.col("media_meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-            let kind_st = v.style(ui.Style {
-                color: .Some(p.text_primary)
-                font: ui.Font.sized(t.font_body - 0.5, ui.FACE_SEMIBOLD)
-                text_trim: .Cap
-            })
-            v.text_box("kind", shown_kind, .Fill, .Fixed { pt: 16.0 }, kind_st)
+priv fn media_card_title_font(t: DesignTokens) -> ui.Font {
+    if t.platform is .MacOs {
+        ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    } else {
+        ui.Font.sized(t.font_body - 0.5, ui.FACE_SEMIBOLD)
+    }
+}
 
-            let sub_text = if !file_name.trim().is_empty() {
-                file_name
-            } else if !status_hint.trim().is_empty() {
-                status_hint
-            } else {
-                "Downloading..."
+priv fn media_card_sub_font(t: DesignTokens, tabular: bool) -> ui.Font {
+    if t.platform is .MacOs {
+        ui.Font {
+            size_pt: 14.35
+            face: ui.FACE_REGULAR
+            tabular_digits: tabular
+        }
+    } else {
+        ui.Font {
+            size_pt: t.font_meta + 0.5
+            face: ui.FACE_REGULAR
+            tabular_digits: tabular
+        }
+    }
+}
+
+/// Outgoing dark-theme media cards use crisp `#EDF9FE` metadata on the blue bubble.
+priv fn media_card_meta_color(t: DesignTokens, is_outgoing: bool) -> ui.Color {
+    if is_outgoing && t.dark {
+        ui.Color.srgb(237u8, 249u8, 254u8, 1.0)
+    } else if is_outgoing {
+        t.colors.bubble_out_meta
+    } else {
+        t.colors.bubble_in_meta
+    }
+}
+
+/// Outgoing dark-theme media cards use crisp `#EDF9FE` metadata with `#CADAEA` read receipts;
+/// all other themes reuse the bubble metadata ink.
+priv fn media_card_receipt_color(t: DesignTokens, is_outgoing: bool) -> ui.Color {
+    if is_outgoing && t.dark {
+        ui.Color.srgb(202u8, 218u8, 234u8, 1.0)
+    } else if is_outgoing {
+        t.colors.bubble_out_meta
+    } else {
+        t.colors.bubble_in_meta
+    }
+}
+
+/// Advance width reserved for the inline media-card stamp cluster.
+priv fn media_card_stamp_width<Msg>(
+    mut v: ui.View<Msg>,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    t: DesignTokens,
+) -> f32 {
+    if ts.is_empty() && (receipt_kind is .None) {
+        return 0.0
+    }
+    let w: f32 = 0.0
+    if !ts.is_empty() {
+        let ts_font = ui.Font {
+            size_pt: MEDIA_CARD_TIME_PT
+            face: ui.FACE_REGULAR
+            align: .Right
+            tabular_digits: true
+        }
+        w += v.measure_text(ts, ts_font)
+    }
+    if !(receipt_kind is .None) {
+        if !ts.is_empty() {
+            w += 1.0
+        }
+        w += rich_receipt_width(mut v, receipt_kind, MEDIA_CARD_RECEIPT_PT, t)
+    }
+    w
+}
+
+/// Renders the Telegram media-card stamp cluster: `11pt` tabular time and a slightly larger
+/// double-check receipt so it reads cleanly on blue outgoing bubbles.
+priv fn media_card_stamp<Msg>(
+    mut v: ui.View<Msg>,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    time_color: ui.Color,
+    receipt_color: ui.Color,
+    t: DesignTokens,
+) {
+    if ts.is_empty() && (receipt_kind is .None) {
+        return
+    }
+    v.row("stamp", ui.Box { w: .Hug, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+        if !ts.is_empty() {
+            let ts_font = ui.Font {
+                size_pt: MEDIA_CARD_TIME_PT
+                face: ui.FACE_REGULAR
+                align: .Right
+                tabular_digits: true
             }
-            let sub_st = v.style(ui.Style {
-                color: .Some(p.text_secondary)
-                font: ui.Font.sized(t.font_meta, ui.FACE_REGULAR)
+            let ts_st = v.style(ui.Style {
+                color: .Some(time_color)
+                font: ts_font
                 text_trim: .Cap
             })
-            v.text_box("fname", clean_single_line(sub_text), .Fill, .Fixed { pt: 15.0 }, sub_st)
+            v.text("time", ts, ts_st)
+        }
+        if !(receipt_kind is .None) {
+            draw_receipt_icon(mut v, "receipt", receipt_kind, receipt_color, MEDIA_CARD_RECEIPT_PT, t)
+        }
+    }
+}
+
+/// Dark translucent Telegram timestamp pill floating `8pt` inside the media bottom-right corner.
+priv fn media_floating_stamp<Msg>(
+    mut v: ui.View<Msg>,
+    size: ui.Size,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    t: DesignTokens,
+) {
+    if ts.is_empty() && (receipt_kind is .None) {
+        return
+    }
+    let pass_st = v.style(ui.Style { blocks_input: false })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x11181eu32, 1.0))
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 0.0 }
+    })
+    v.col("media_ts_anchor", ui.Box {
+        style: pass_st
+        w: .Fixed { pt: size.w }
+        h: .Fixed { pt: size.h }
+        justify: .End
+        align: .End
+        pad: ui.Insets.all(8.0)
+    }) { mut v =>
+        v.row("media_ts_pill", ui.Box {
+            style: pill_st
+            w: .Hug
+            h: .Fixed { pt: 22.0 }
+            align: .Center
+        }) { mut v =>
+            let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+            media_pill_stamp(mut v, ts, receipt_kind, white, t)
+        }
+    }
+}
+
+/// Floating media timestamp pill contents: proportional `11pt` time and a `13.35pt` receipt
+/// icon, centered inside a `22pt` dark capsule.
+priv fn media_pill_stamp<Msg>(
+    mut v: ui.View<Msg>,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    ink: ui.Color,
+    t: DesignTokens,
+) {
+    if ts.is_empty() && (receipt_kind is .None) {
+        return
+    }
+    v.row("stamp", ui.Box { w: .Hug, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
+        if !ts.is_empty() {
+            let ts_font = ui.Font {
+                size_pt: MEDIA_CARD_TIME_PT
+                face: ui.FACE_REGULAR
+                align: .Right
+            }
+            let ts_st = v.style(ui.Style {
+                color: .Some(ink)
+                font: ts_font
+            })
+            v.text("time", ts, ts_st)
+        }
+        if !(receipt_kind is .None) {
+            draw_receipt_icon(mut v, "receipt", receipt_kind, ink, MEDIA_CARD_RECEIPT_PT, t)
         }
     }
 }
@@ -1339,58 +2116,94 @@ pub fn message_action_bar<Msg>(
     }
 }
 
-/// Collapsible in-chat search strip docked under the chat header.
+/// Collapsible in-chat search bar docked under the chat header.
+/// On macOS Tahoe it floats as a `40pt` Liquid Glass capsule that replaces the pinned banner;
+/// other platforms keep the compact docked strip. No text input draws a blue focus ring.
 pub fn chat_search_bar<Msg>(
     mut v: ui.View<Msg>,
     query: str,
     result_count: u64,
     focused: bool,
+    aux_frost: f32,
     t: DesignTokens,
     on_change: |move str| -> Msg,
     move on_close: Msg,
 ) {
     let p = t.colors
-    let strip_st = v.style(ui.Style {
-        bg: .Some(p.surface)
-        border_w: HAIRLINE
-        border: .Some(p.border)
-        pad: ui.Insets.xy(SPACE_MD, 6.0)
-        fade_enter: true
-        fade_exit: true
-        enter_dy: -6.0
-        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
-    })
+    let is_mac = t.platform is .MacOs
+    let strip_style = if is_mac {
+        let fill = if t.dark {
+            ui.Color.srgb(38u8, 44u8, 52u8, if aux_frost > 0.0 { 0.66 } else { 0.74 })
+        } else {
+            ui.Color.srgb(255u8, 255u8, 255u8, if aux_frost > 0.0 { 0.76 } else { 0.84 })
+        }
+        ui.Style {
+            bg: .Some(fill)
+            border_w: if t.dark { 0.75 } else { 0.85 }
+            border: .Some(tahoe_glass_border(t))
+            corners: ui.CornerShape.Capsule
+            glass: ui.Glass.Surface
+            glass_rim: .Some(tahoe_surface_rim(t))
+            overlay: true
+            blocks_input: true
+            frost: aux_frost
+            pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 0.0 }
+            fade_enter: true
+            fade_exit: true
+            enter_dy: -6.0
+            transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+        }
+    } else {
+        ui.Style {
+            bg: .Some(p.surface)
+            border_w: HAIRLINE
+            border: .Some(p.border)
+            pad: ui.Insets.xy(SPACE_MD, 6.0)
+            fade_enter: true
+            fade_exit: true
+            enter_dy: -6.0
+            transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+        }
+    }
+    let strip_st = v.style(strip_style)
+    let bar_h: ui.Sizing = if is_mac { .Fixed { pt: 40.0 } } else { .Hug }
 
     v.row("chat_search_bar", ui.Box {
         style: strip_st
         w: .Fill
-        h: .Hug
-        gap: SPACE_SM
+        h: bar_h
+        gap: if is_mac { 6.0 } else { SPACE_SM }
         align: .Center
     }) { mut v =>
-        let focus_ring = ui.Color.srgb(10u8, 132u8, 255u8, 0.45)
+        let recessed = if t.dark {
+            ui.Color.srgb(0u8, 0u8, 0u8, 0.16)
+        } else {
+            ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+        }
         let field_wrap_st = v.style(ui.Style {
-            bg: .Some(if t.dark {
+            bg: .Some(if is_mac {
+                recessed
+            } else if t.dark {
                 ui.Color.srgb(255u8, 255u8, 255u8, 0.05)
             } else {
-                ui.Color.srgb(0u8, 0u8, 0u8, 0.04)
+                ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
             })
-            border_w: if focused { 1.5 } else { 0.5 }
-            border: .Some(if focused { focus_ring } else { p.border.with_alpha(0.55) })
-            corners: t.corner_shape
-            radius: t.search_radius
+            border_w: if is_mac { 0.0 } else { 0.5 }
+            border: .Some(if is_mac { ui.Color.clear() } else { p.border.with_alpha(0.55) })
+            corners: if is_mac { ui.CornerShape.Capsule } else { t.corner_shape }
+            radius: if is_mac { 14.0 } else { t.search_radius }
             pad: ui.Insets { left: SPACE_SM, top: 0.0, right: SPACE_XS, bottom: 0.0 }
             transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
         })
         v.row("cs_field_wrap", ui.Box {
             style: field_wrap_st
             w: .Fill
-            h: .Fixed { pt: 30.0 }
+            h: .Fixed { pt: if is_mac { 28.0 } else { 30.0 } }
             gap: 6.0
             align: .Center
         }) { mut v =>
             let ico_st = v.style(ui.Style { color: .Some(p.text_muted) })
-            if t.platform is .MacOs {
+            if is_mac {
                 v.icon_styled("cs_ico", "magnifyingglass", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec {
                     kind: ui.IconKind.Symbol
                     weight: 0u8
@@ -1403,6 +2216,7 @@ pub fn chat_search_bar<Msg>(
             let input_st = v.style(ui.Style {
                 bg: .Some(ui.Color.clear())
                 color: .Some(p.text_primary)
+                caret_ink: .Some(p.text_primary)
                 font: ui.Font.sized(t.font_body - 0.5, ui.FACE_REGULAR)
                 pad: ui.Insets.xy(2.0, 4.0)
             })
@@ -1424,10 +2238,38 @@ pub fn chat_search_bar<Msg>(
             tabular_digits: true
         }
         let count_st = v.style(ui.Style {
-            color: .Some(p.text_secondary)
+            color: .Some(if is_mac && t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.86) } else { p.text_secondary })
             font: count_font
         })
         v.text("cs_count", match_label, count_st)
+
+        if is_mac {
+            let nav_ink = if t.dark {
+                ui.Color.srgb(255u8, 255u8, 255u8, 0.55)
+            } else {
+                p.text_muted
+            }
+            let nav_st = v.style(ui.Style { color: .Some(nav_ink) })
+            v.row("cs_nav", ui.Box {
+                w: .Hug
+                h: .Hug
+                gap: 2.0
+                align: .Center
+            }) { mut v =>
+                v.icon_styled("cs_prev", "chevron.up", ui.Size { w: 11.0, h: 11.0 }, ui.IconSpec {
+                    kind: ui.IconKind.Symbol
+                    weight: 1u8
+                    pt_size: 10.5
+                    tint: ui.IconTint.StyleInk
+                }, nav_st)
+                v.icon_styled("cs_next", "chevron.down", ui.Size { w: 11.0, h: 11.0 }, ui.IconSpec {
+                    kind: ui.IconKind.Symbol
+                    weight: 1u8
+                    pt_size: 10.5
+                    tint: ui.IconTint.StyleInk
+                }, nav_st)
+            }
+        }
 
         dismiss_icon_button(mut v, "cs_close", t, move on_close)
     }
@@ -1763,7 +2605,6 @@ priv fn folder_tab_pill<Msg>(
     }
     let tab_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(if active { ui.Color.clear() } else { p.surface_hover })
         pressed_bg: .Some(if active { ui.Color.clear() } else { p.surface_pressed })
         corners: shape
         radius
@@ -1816,29 +2657,102 @@ priv fn folder_tab_pill<Msg>(
     }
 }
 
+/// Resolved colors for one reaction pill state.
+@derive(Copy)
+priv struct ReactionPillPalette {
+    bg: ui.Color
+    hover: ui.Color
+    pressed: ui.Color
+    ink: ui.Color
+}
+
+/// Official Telegram reaction pill palette per `(dark, is_outgoing, chosen)` (spec Section 1.2).
+priv fn reaction_pill_palette(t: DesignTokens, is_outgoing: bool, chosen: bool) -> ReactionPillPalette {
+    if is_outgoing {
+        if t.dark {
+            if chosen {
+                ReactionPillPalette {
+                    bg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+                    hover: ui.Color.from_rgb(0xf0f6ffu32, 1.0)
+                    pressed: ui.Color.from_rgb(0xdcebffu32, 1.0)
+                    ink: ui.Color.from_rgb(0x2c5b96u32, 1.0)
+                }
+            } else {
+                ReactionPillPalette {
+                    bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
+                    hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.24)
+                    pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.30)
+                    ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+                }
+            }
+        } else if chosen {
+            ReactionPillPalette {
+                bg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+                hover: ui.Color.from_rgb(0xf0f6ffu32, 1.0)
+                pressed: ui.Color.from_rgb(0xdcebffu32, 1.0)
+                ink: ui.Color.from_rgb(0x1e67bau32, 1.0)
+            }
+        } else {
+            ReactionPillPalette {
+                bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.20)
+                hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.28)
+                pressed: ui.Color.srgb(255u8, 255u8, 255u8, 0.34)
+                ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            }
+        }
+    } else if t.dark {
+        if chosen {
+            ReactionPillPalette {
+                bg: ui.Color.from_rgb(0x3898ffu32, 1.0)
+                hover: ui.Color.from_rgb(0x4da5ffu32, 1.0)
+                pressed: ui.Color.from_rgb(0x2584ebu32, 1.0)
+                ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            }
+        } else {
+            ReactionPillPalette {
+                bg: ui.Color.from_rgb(0x243f5du32, 1.0)
+                hover: ui.Color.from_rgb(0x2b4b6eu32, 1.0)
+                pressed: ui.Color.from_rgb(0x1e354fu32, 1.0)
+                ink: ui.Color.from_rgb(0xeef8ffu32, 1.0)
+            }
+        }
+    } else if chosen {
+        ReactionPillPalette {
+            bg: ui.Color.from_rgb(0x1e67bau32, 1.0)
+            hover: ui.Color.from_rgb(0x18579fu32, 1.0)
+            pressed: ui.Color.from_rgb(0x134783u32, 1.0)
+            ink: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        }
+    } else {
+        ReactionPillPalette {
+            bg: ui.Color.from_rgb(0xe8f2fcu32, 1.0)
+            hover: ui.Color.from_rgb(0xdcebfau32, 1.0)
+            pressed: ui.Color.from_rgb(0xcfe2f6u32, 1.0)
+            ink: ui.Color.from_rgb(0x1e67bau32, 1.0)
+        }
+    }
+}
+
+/// Borderless `26pt` capsule reaction pill with centered emoji box and tabular count.
 priv fn reaction_pill<Msg>(
     mut v: ui.View<Msg>,
     idx: u64,
     emoji: str,
     count: i64,
     chosen: bool,
+    is_outgoing: bool,
     t: DesignTokens,
     move on_toggle: Msg,
 ) {
-    let p = t.colors
-    let bg = if chosen { p.accent_subtle } else { p.surface_elevated }
-    let hover_bg = if chosen { p.accent.with_alpha(0.22) } else { p.surface_hover }
-    let border_c = if chosen { p.accent.with_alpha(0.55) } else { p.border }
-    let count_c = if chosen { p.accent } else { p.text_secondary }
+    let pal = reaction_pill_palette(t, is_outgoing, chosen)
     let pill_st = v.style(ui.Style {
-        bg: .Some(bg)
-        hover_bg: .Some(hover_bg)
-        pressed_bg: .Some(p.surface_pressed)
-        pressed_opacity: .Some(0.82)
-        border_w: HAIRLINE
-        border: .Some(border_c)
+        bg: .Some(pal.bg)
+        hover_bg: .Some(pal.hover)
+        pressed_bg: .Some(pal.pressed)
+        border_w: 0.0
+        border: .None
         corners: ui.CornerShape.Capsule
-        pad: ui.Insets.xy(8.0, 0.0)
+        pad: ui.Insets { left: RX_PILL_PAD_L, top: 0.0, right: RX_PILL_PAD_R, bottom: 0.0 }
         animate: true
         transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
@@ -1846,28 +2760,23 @@ priv fn reaction_pill<Msg>(
     v.row("react_${idx}", ui.Box {
         style: pill_st
         w: .Hug
-        h: .Fixed { pt: 24.0 }
-        gap: 4.0
+        h: .Fixed { pt: RX_PILL_H }
+        gap: RX_PILL_GAP
         align: .Center
     }) { mut v =>
         v.on_click(move on_toggle)
         let emoji_st = v.style(ui.Style {
-            font: ui.Font.sized(t.font_body - 1.0, ui.FACE_REGULAR)
+            color: .Some(pal.ink)
+            font: ui.Font.aligned(RX_EMOJI_PT, ui.FACE_REGULAR, .Center)
         })
-        v.text("emoji", emoji, emoji_st)
-
+        v.text_box("emoji", emoji, .Fixed { pt: RX_EMOJI_W }, .Fixed { pt: RX_EMOJI_H }, emoji_st)
         if count > 0 {
-            let count_font = ui.Font {
-                size_pt: t.font_meta
-                face: if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
-                align: .Left
-                tabular_digits: true
-            }
             let count_st = v.style(ui.Style {
-                color: .Some(count_c)
-                font: count_font
+                color: .Some(pal.ink)
+                font: reaction_count_font()
+                text_trim: .Cap
             })
-            v.text("count", "${count}", count_st)
+            v.text("count", reaction_count_label(count), count_st)
         }
     }
 }
@@ -1977,7 +2886,6 @@ priv fn drawer_action_row<Msg>(
     let id = v.scope_id().child(key)
     let row_st = v.style(ui.Style {
         bg: .Some(bg)
-        hover_bg: .Some(p.surface_hover)
         pressed_bg: .Some(p.surface_pressed)
         border_w: HAIRLINE
         border: .Some(if action.active { p.accent.with_alpha(0.35) } else { p.border })
@@ -2050,23 +2958,6 @@ priv fn drawer_stat_row<Msg>(
     }
 }
 
-priv fn fit_sticker_size(w_px: i64, h_px: i64) -> ui.Size {
-    if w_px <= 0 || h_px <= 0 {
-        return ui.Size { w: STICKER_DEFAULT_DIM, h: STICKER_DEFAULT_DIM }
-    }
-    let wf = w_px.to_f32()
-    let hf = h_px.to_f32()
-    let sx = STICKER_MAX_DIM / wf
-    let sy = STICKER_MAX_DIM / hf
-    let scale = if sx < sy { sx } else { sy }
-    let capped = if scale > 1.0 { 1.0 } else { scale }
-    let rw = wf * capped
-    let rh = hf * capped
-    let out_w = if rw < STICKER_MIN_DIM { STICKER_MIN_DIM } else { rw }
-    let out_h = if rh < STICKER_MIN_DIM { STICKER_MIN_DIM } else { rh }
-    ui.Size { w: out_w, h: out_h }
-}
-
 priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
     if a.len() != b.len() {
         return false
@@ -2091,12 +2982,15 @@ priv fn fit_media_size(w_px: i64, h_px: i64, max_w: f32, max_h: f32) -> ui.Size 
     let hf = h_px.to_f32()
     let sx = max_w / wf
     let sy = max_h / hf
-    let scale = if sx < sy { sx } else { sy }
-    let capped = if scale > 1.0 { 1.0 } else { scale }
-    let rw = wf * capped
-    let rh = hf * capped
-    let out_w = if rw < MEDIA_MIN_DIM { MEDIA_MIN_DIM } else { rw }
-    let out_h = if rh < MEDIA_MIN_DIM { MEDIA_MIN_DIM } else { rh }
+    let fit_scale = if sx < sy { sx } else { sy }
+    let capped = if fit_scale > 1.0 { 1.0 } else { fit_scale }
+    let max_scale = fit_scale
+    let min_dim = if wf < hf { wf } else { hf }
+    let up_scale = MEDIA_MIN_DIM / min_dim
+    let desired = if capped > up_scale { capped } else { up_scale }
+    let scale = if desired < max_scale { desired } else { max_scale }
+    let out_w = wf * scale
+    let out_h = hf * scale
     ui.Size { w: out_w, h: out_h }
 }
 
@@ -2204,7 +3098,6 @@ pub fn pending_photo_chip<Msg>(
 
         let close_st = v.style(ui.Style {
             bg: .Some(p.surface)
-            hover_bg: .Some(p.surface_hover)
             pressed_bg: .Some(p.surface_pressed)
             pressed_opacity: .Some(0.72)
             corners: ui.CornerShape.Circle
@@ -2247,11 +3140,10 @@ pub fn link_preview_card<Msg>(
     move on_open: Msg,
 ) {
     let p = t.colors
-    let light_out_bubble = is_outgoing && !t.dark && !(t.platform is .MacOs)
-    let use_light_ink = is_outgoing && !light_out_bubble
+    let use_light_ink = is_outgoing && bubble_uses_light_ink(t, is_outgoing)
 
     let bg = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
     } else if is_outgoing {
         p.accent.with_alpha(0.11)
     } else if t.dark {
@@ -2259,27 +3151,33 @@ pub fn link_preview_card<Msg>(
     } else {
         ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
     }
-    let hover_bg = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.22)
-    } else {
-        p.accent.with_alpha(if t.dark { 0.20 } else { 0.14 })
-    }
     let bar_color = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.88)
+        ui.Color.from_rgb(0xffffffu32, 1.0)
     } else {
         p.accent
     }
     let site_color = if use_light_ink {
-        p.bubble_out_text
+        ui.Color.from_rgb(0xffffffu32, 1.0)
     } else {
         p.accent
     }
-    let title_color = if is_outgoing { p.bubble_out_text } else { p.bubble_in_text }
-    let desc_color = if is_outgoing { p.bubble_out_meta } else { p.bubble_in_meta }
+    let title_color = if use_light_ink {
+        ui.Color.from_rgb(0xffffffu32, 1.0)
+    } else if is_outgoing {
+        p.bubble_out_text
+    } else {
+        p.bubble_in_text
+    }
+    let desc_color = if use_light_ink {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.86)
+    } else if is_outgoing {
+        p.bubble_out_meta
+    } else {
+        p.bubble_in_meta
+    }
 
     let card_st = v.style(ui.Style {
         bg: .Some(bg)
-        hover_bg: .Some(hover_bg)
         corners: ui.CornerShape.Rounded
         radius: 6.0
         pad: ui.Insets { left: 6.0, top: 6.0, right: SPACE_SM, bottom: 6.0 }
@@ -2586,6 +3484,7 @@ pub fn find_first_unread_incoming_index(msgs: Vec<Message>, anchor_id: i64) -> i
 }
 
 /// Full-width subtle tinted divider placed above the first unread incoming message of a chat session.
+/// Dark mode renders a `28pt` capsule strip (`#21303E` fill, `#A7B6C5` label).
 /// Intentionally has no enter/exit animation so scroll offsets stay deterministic.
 pub fn unread_messages_divider<Msg>(
     mut v: ui.View<Msg>,
@@ -2594,17 +3493,17 @@ pub fn unread_messages_divider<Msg>(
 ) {
     let p = t.colors
     let bar_bg = if t.dark {
-        ui.Color.srgb(38u8, 52u8, 74u8, 0.58)
+        ui.Color.from_rgb(0x21303eu32, 1.0)
     } else {
-        p.accent.with_alpha(0.09)
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.88)
     }
     let bar_border = if t.dark {
-        ui.Color.srgb(120u8, 175u8, 255u8, 0.16)
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.05)
     } else {
-        p.accent.with_alpha(0.18)
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
     }
     let ink = if t.dark {
-        ui.Color.srgb(184u8, 218u8, 255u8, 0.94)
+        ui.Color.from_rgb(0xa7b6c5u32, 1.0)
     } else {
         p.accent
     }
@@ -2615,7 +3514,8 @@ pub fn unread_messages_divider<Msg>(
         bg: .Some(bar_bg)
         border: .Some(bar_border)
         border_w: 0.5
-        pad: ui.Insets.xy(SPACE_MD, 5.0)
+        corners: ui.CornerShape.Capsule
+        pad: ui.Insets.xy(SPACE_MD, 0.0)
     })
     v.row(key, ui.Box {
         style: wrap_st
@@ -2627,7 +3527,7 @@ pub fn unread_messages_divider<Msg>(
         v.row("bar", ui.Box {
             style: bar_st
             w: .Fill
-            h: .Hug
+            h: .Fixed { pt: 28.0 }
             justify: .Center
             align: .Center
         }) { mut v =>
@@ -3060,21 +3960,83 @@ pub fn rich_message_stamp_width<Msg>(
     receipt_kind: ReceiptKind,
     t: DesignTokens,
 ) -> f32 {
+    rich_message_stamp_width_pt(mut v, ts, receipt_kind, t, 10.5)
+}
+
+/// Measures the meta stamp cluster at an explicit timestamp point size.
+pub fn rich_message_stamp_width_pt<Msg>(
+    mut v: ui.View<Msg>,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    t: DesignTokens,
+    ts_pt: f32,
+) -> f32 {
+    rich_message_stamp_with_views_width_pt(mut v, ts, receipt_kind, 0, "", t, ts_pt)
+}
+
+/// Font for the views count and timestamp inside the meta stamp cluster.
+priv fn stamp_meta_font(pt: f32) -> ui.Font {
+    ui.Font {
+        size_pt: pt
+        face: ui.FACE_REGULAR
+        align: .Right
+        tabular_digits: true
+    }
+}
+
+/// Font for an optional channel author signature inside the meta stamp cluster.
+priv fn stamp_signature_font(pt: f32) -> ui.Font {
+    ui.Font {
+        size_pt: pt
+        face: ui.FACE_MEDIUM
+        align: .Left
+        tabular_digits: false
+    }
+}
+
+/// Font for the non-macOS `👁` views fallback glyph.
+priv fn stamp_eye_glyph_font(pt: f32) -> ui.Font {
+    ui.Font.aligned(pt + 1.0, ui.FACE_REGULAR, .Center)
+}
+
+/// Measures the extended meta stamp cluster: optional `"signature, "`, optional eye icon plus
+/// formatted view count, optional timestamp, and optional receipt icon, with `3pt` row gaps.
+pub fn rich_message_stamp_with_views_width_pt<Msg>(
+    mut v: ui.View<Msg>,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    views: i64,
+    signature: str,
+    t: DesignTokens,
+    ts_pt: f32,
+) -> f32 {
+    let sig = signature.trim()
+    let views_text = format_view_count(views)
     let w: f32 = 0.0
-    if !ts.is_empty() {
-        let ts_font = ui.Font {
-            size_pt: 10.5
-            face: ui.FACE_REGULAR
-            align: .Right
-            tabular_digits: true
+    let parts: u64 = 0u64
+    if !sig.is_empty() {
+        w += v.measure_text("${sig}, ", stamp_signature_font(ts_pt))
+        parts += 1u64
+    }
+    if !views_text.is_empty() {
+        if parts > 0u64 { w += 3.0 }
+        if t.platform is .MacOs {
+            w += RX_EYE_ICON_W
+        } else {
+            w += v.measure_text("👁", stamp_eye_glyph_font(ts_pt))
         }
-        w += v.measure_text(ts, ts_font)
+        w += 3.0 + v.measure_text(views_text, stamp_meta_font(ts_pt))
+        parts += 1u64
+    }
+    if !ts.is_empty() {
+        if parts > 0u64 { w += 3.0 }
+        w += v.measure_text(ts, stamp_meta_font(ts_pt))
+        parts += 1u64
     }
     if !(receipt_kind is .None) {
-        if !ts.is_empty() {
-            w += 3.0
-        }
-        w += rich_receipt_width(mut v, receipt_kind, 10.5, t)
+        if parts > 0u64 { w += 3.0 }
+        w += rich_receipt_width(mut v, receipt_kind, ts_pt, t)
+        parts += 1u64
     }
     w
 }
@@ -3087,26 +4049,89 @@ pub fn rich_message_stamp<Msg>(
     meta_color: ui.Color,
     t: DesignTokens,
 ) {
-    if ts.is_empty() && (receipt_kind is .None) {
+    rich_message_stamp_pt(mut v, ts, receipt_kind, meta_color, t, 10.5)
+}
+
+/// Renders the meta stamp cluster at an explicit timestamp point size.
+pub fn rich_message_stamp_pt<Msg>(
+    mut v: ui.View<Msg>,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    meta_color: ui.Color,
+    t: DesignTokens,
+    ts_pt: f32,
+) {
+    rich_message_stamp_with_views_pt(mut v, ts, receipt_kind, 0, "", meta_color, t, ts_pt)
+}
+
+/// Renders the extended meta stamp cluster: optional `"signature, "`, optional eye icon plus
+/// formatted view count, timestamp, and receipt icon, all in `meta_color` with tabular digits.
+pub fn rich_message_stamp_with_views_pt<Msg>(
+    mut v: ui.View<Msg>,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    views: i64,
+    signature: str,
+    meta_color: ui.Color,
+    t: DesignTokens,
+    ts_pt: f32,
+) {
+    let sig = signature.trim()
+    let views_text = format_view_count(views)
+    if sig.is_empty() && views_text.is_empty() && ts.is_empty() && (receipt_kind is .None) {
         return
     }
     v.row("stamp", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-        if !ts.is_empty() {
-            let ts_font = ui.Font {
-                size_pt: 10.5
-                face: ui.FACE_REGULAR
-                align: .Right
-                tabular_digits: true
+        if !sig.is_empty() {
+            let sig_st = v.style(ui.Style {
+                color: .Some(meta_color)
+                font: stamp_signature_font(ts_pt)
+                text_trim: .Cap
+            })
+            v.text("sig", "${sig}, ", sig_st)
+        }
+        if !views_text.is_empty() {
+            if t.platform is .MacOs {
+                let eye_st = v.style(ui.Style {
+                    color: .Some(meta_color)
+                })
+                v.row("eye", ui.Box {
+                    w: .Fixed { pt: RX_EYE_ICON_W }
+                    h: .Fixed { pt: RX_EYE_ICON_W }
+                    justify: .Center
+                    align: .Center
+                }) { mut v =>
+                    v.icon_styled("eye_ico", "eye", ui.Size { w: RX_EYE_ICON_W, h: RX_EYE_ICON_W }, ui.IconSpec {
+                        kind: ui.IconKind.Symbol
+                        weight: 1u8
+                        pt_size: RX_EYE_ICON_W
+                        tint: ui.IconTint.StyleInk
+                    }, eye_st)
+                }
+            } else {
+                let eye_st = v.style(ui.Style {
+                    color: .Some(meta_color)
+                    font: stamp_eye_glyph_font(ts_pt)
+                })
+                v.text("eye_glyph", "👁", eye_st)
             }
+            let views_st = v.style(ui.Style {
+                color: .Some(meta_color)
+                font: stamp_meta_font(ts_pt)
+                text_trim: .Cap
+            })
+            v.text("views", views_text, views_st)
+        }
+        if !ts.is_empty() {
             let ts_st = v.style(ui.Style {
                 color: .Some(meta_color)
-                font: ts_font
+                font: stamp_meta_font(ts_pt)
                 text_trim: .Cap
             })
             v.text("time", ts, ts_st)
         }
         if !(receipt_kind is .None) {
-            draw_receipt_icon(mut v, "receipt", receipt_kind, meta_color, 10.5, t)
+            draw_receipt_icon(mut v, "receipt", receipt_kind, meta_color, ts_pt, t)
         }
     }
 }
@@ -3125,6 +4150,7 @@ pub fn inline_rich_message_text<Msg>(
     text_color: ui.Color,
     is_outgoing: bool,
     max_w: f32,
+    pad: ui.Insets,
     t: DesignTokens,
     on_open_url: |str| -> Msg,
     on_copy_code: |str| -> Msg,
@@ -3133,6 +4159,7 @@ pub fn inline_rich_message_text<Msg>(
         let body_st = v.style(ui.Style {
             color: .Some(text_color)
             font: body_font
+            pad: pad
         })
         v.text(key, text, body_st)
         return
@@ -3143,6 +4170,7 @@ pub fn inline_rich_message_text<Msg>(
         let body_st = v.style(ui.Style {
             color: .Some(text_color)
             font: body_font
+            pad: pad
         })
         v.text(key, text, body_st)
         return
@@ -3154,6 +4182,7 @@ pub fn inline_rich_message_text<Msg>(
                     let body_st = v.style(ui.Style {
                         color: .Some(text_color)
                         font: body_font
+                        pad: pad
                     })
                     v.text(key, text, body_st)
                     return
@@ -3171,6 +4200,7 @@ pub fn inline_rich_message_text<Msg>(
         text_color,
         is_outgoing,
         max_w,
+        pad,
         t,
         false,
         "",
@@ -3178,6 +4208,7 @@ pub fn inline_rich_message_text<Msg>(
         ui.Color.clear(),
         on_open_url,
         on_copy_code,
+        10.5,
     )
 }
 
@@ -3194,12 +4225,54 @@ pub fn rich_message_with_inline_stamp<Msg>(
     text_color: ui.Color,
     is_outgoing: bool,
     max_w: f32,
+    pad: ui.Insets,
     t: DesignTokens,
     ts: str,
     receipt_kind: ReceiptKind,
     meta_color: ui.Color,
     on_open_url: |str| -> Msg,
     on_copy_code: |str| -> Msg,
+) -> bool {
+    rich_message_with_inline_stamp_pt(
+        mut v,
+        key,
+        text,
+        entities,
+        links,
+        body_font,
+        text_color,
+        is_outgoing,
+        max_w,
+        pad,
+        t,
+        ts,
+        receipt_kind,
+        meta_color,
+        on_open_url,
+        on_copy_code,
+        10.5,
+    )
+}
+
+/// Renders pure inline message text with a flush last-line meta stamp sized by `stamp_pt`.
+pub fn rich_message_with_inline_stamp_pt<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    entities: Vec<MessageEntity>,
+    links: Vec<MessageLink>,
+    body_font: ui.Font,
+    text_color: ui.Color,
+    is_outgoing: bool,
+    max_w: f32,
+    pad: ui.Insets,
+    t: DesignTokens,
+    ts: str,
+    receipt_kind: ReceiptKind,
+    meta_color: ui.Color,
+    on_open_url: |str| -> Msg,
+    on_copy_code: |str| -> Msg,
+    stamp_pt: f32,
 ) -> bool {
     if entities.is_empty() && links.is_empty() && !text_may_contain_url(text) {
         render_plain_text_with_inline_stamp(
@@ -3209,10 +4282,12 @@ pub fn rich_message_with_inline_stamp<Msg>(
             body_font,
             text_color,
             max_w,
+            pad,
             ts,
             receipt_kind,
             meta_color,
             t,
+            stamp_pt,
         )
         return true
     }
@@ -3226,10 +4301,12 @@ pub fn rich_message_with_inline_stamp<Msg>(
             body_font,
             text_color,
             max_w,
+            pad,
             ts,
             receipt_kind,
             meta_color,
             t,
+            stamp_pt,
         )
         return true
     }
@@ -3244,10 +4321,12 @@ pub fn rich_message_with_inline_stamp<Msg>(
                         body_font,
                         text_color,
                         max_w,
+                        pad,
                         ts,
                         receipt_kind,
                         meta_color,
                         t,
+                        stamp_pt,
                     )
                     return true
                 }
@@ -3262,6 +4341,7 @@ pub fn rich_message_with_inline_stamp<Msg>(
             text_color,
             is_outgoing,
             max_w,
+            pad,
             t,
             true,
             ts,
@@ -3269,6 +4349,7 @@ pub fn rich_message_with_inline_stamp<Msg>(
             meta_color,
             on_open_url,
             on_copy_code,
+            stamp_pt,
         )
         return true
     }
@@ -3312,12 +4393,14 @@ priv fn render_plain_text_with_inline_stamp<Msg>(
     body_font: ui.Font,
     text_color: ui.Color,
     max_w: f32,
+    pad: ui.Insets,
     ts: str,
     receipt_kind: ReceiptKind,
     meta_color: ui.Color,
     t: DesignTokens,
+    stamp_pt: f32,
 ) {
-    let stamp_w = rich_message_stamp_width(mut v, ts, receipt_kind, t)
+    let stamp_w = rich_message_stamp_width_pt(mut v, ts, receipt_kind, t, stamp_pt)
     let runs: Vec<RichInlineRun> = [RichInlineRun { text: text.clone() }]
     let wrapped = wrap_rich_inline_runs(runs, max_w) { _run, s =>
         v.measure_text(s, body_font)
@@ -3352,7 +4435,8 @@ priv fn render_plain_text_with_inline_stamp<Msg>(
         body_font.size_pt * 1.35
     }
 
-    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+    let body_col_st = v.style(ui.Style { pad: pad })
+    v.col(key, ui.Box { style: body_col_st, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
         for li in 0..lines.len() {
             let line = lines[li].clone()
             if li == last_ix && stamp_inline {
@@ -3366,7 +4450,7 @@ priv fn render_plain_text_with_inline_stamp<Msg>(
                         v.text("txt", line, body_st)
                     }
                     v.rect("stamp_gap", ui.Box { w: .Fill, h: .Hug, min_w: 8.0 })
-                    rich_message_stamp(mut v, ts, receipt_kind, meta_color, t)
+                    rich_message_stamp_pt(mut v, ts, receipt_kind, meta_color, t, stamp_pt)
                 }
             } else if line.is_empty() {
                 v.rect("ln_${li}", ui.Box {
@@ -3384,7 +4468,7 @@ priv fn render_plain_text_with_inline_stamp<Msg>(
                 justify: .End
                 align: .Center
             }) { mut v =>
-                rich_message_stamp(mut v, ts, receipt_kind, meta_color, t)
+                rich_message_stamp_pt(mut v, ts, receipt_kind, meta_color, t, stamp_pt)
             }
         }
     }
@@ -3398,6 +4482,7 @@ priv fn render_inline_rich_blocks<Msg>(
     text_color: ui.Color,
     is_outgoing: bool,
     max_w: f32,
+    pad: ui.Insets,
     t: DesignTokens,
     stamp_enabled: bool,
     stamp_ts: str,
@@ -3405,7 +4490,9 @@ priv fn render_inline_rich_blocks<Msg>(
     stamp_color: ui.Color,
     on_open_url: |str| -> Msg,
     on_copy_code: |str| -> Msg,
+    stamp_pt: f32,
 ) {
+    let p = t.colors
     let base_pt = body_font.size_pt
     let base_font = ui.Font { size_pt: base_pt, face: body_font.face }
     let bold_font = ui.Font { size_pt: base_pt, face: ui.FACE_BOLD }
@@ -3414,29 +4501,28 @@ priv fn render_inline_rich_blocks<Msg>(
     let mono_inline_font = ui.Font { size_pt: if base_pt > 1.5 { base_pt - 1.0 } else { base_pt }, face: ui.FACE_MONO }
     let mono_block_font = ui.Font { size_pt: 12.0, face: ui.FACE_MONO, line_height: 16.5 }
 
-    let light_out_bubble = is_outgoing && !t.dark && !(t.platform is .MacOs)
-    let use_light_ink = is_outgoing && !light_out_bubble
+    let use_light_ink = is_outgoing && bubble_uses_light_ink(t, is_outgoing)
 
     let accent_ink = if use_light_ink {
         ui.Color.from_rgb(0xffffffu32, 1.0)
     } else if t.dark {
         ui.Color.from_rgb(0x5ea8ffu32, 1.0)
     } else {
-        ui.Color.from_rgb(0x007affu32, 1.0)
+        p.accent
     }
     let accent_hover_ink = if use_light_ink {
-        ui.Color.from_rgb(0xd6ecffu32, 1.0)
+        ui.Color.from_rgb(0xe3f1ffu32, 1.0)
     } else if t.dark {
         ui.Color.from_rgb(0x88c0ffu32, 1.0)
     } else {
-        ui.Color.from_rgb(0x005ec2u32, 1.0)
+        p.accent_hover
     }
     let mention_ink = if use_light_ink {
         ui.Color.from_rgb(0xffffffu32, 1.0)
     } else if t.dark {
         ui.Color.from_rgb(0x70b5ffu32, 1.0)
     } else {
-        ui.Color.from_rgb(0x0066ccu32, 1.0)
+        p.accent
     }
     let ref_pill_bg = if use_light_ink {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
@@ -3450,78 +4536,80 @@ priv fn render_inline_rich_blocks<Msg>(
     } else {
         text_color.with_alpha(0.84)
     }
-    let link_hover_bg = if use_light_ink {
+    let link_pressed_bg = if use_light_ink {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
     } else if t.dark {
         ui.Color.srgb(94u8, 168u8, 255u8, 0.14)
     } else {
-        ui.Color.srgb(0u8, 122u8, 255u8, 0.10)
+        p.accent.with_alpha(0.10)
     }
     let underline_color = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.78)
-    } else {
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.85)
+    } else if t.dark {
         accent_ink.with_alpha(0.55)
+    } else {
+        p.accent.with_alpha(0.65)
     }
     let strike_color = text_color.with_alpha(0.75)
 
     let code_pill_bg = if use_light_ink {
-        ui.Color.srgb(0u8, 0u8, 0u8, 0.18)
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
     } else if t.dark {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.11)
     } else {
-        ui.Color.srgb(0u8, 0u8, 0u8, 0.07)
+        ui.Color.srgb(20u8, 34u8, 54u8, 0.07)
     }
     let code_pill_ink = if use_light_ink {
         ui.Color.from_rgb(0xffffffu32, 1.0)
     } else if t.dark {
         ui.Color.from_rgb(0x9cd3ffu32, 1.0)
     } else {
-        ui.Color.from_rgb(0x1f3a60u32, 1.0)
+        ui.Color.from_rgb(0x1a365du32, 1.0)
     }
 
     let code_box_bg = if use_light_ink {
-        ui.Color.srgb(12u8, 28u8, 52u8, 0.42)
+        ui.Color.srgb(10u8, 26u8, 52u8, 0.34)
     } else if t.dark {
         ui.Color.srgb(15u8, 19u8, 27u8, 0.72)
     } else {
-        ui.Color.srgb(22u8, 28u8, 38u8, 0.06)
+        ui.Color.srgb(20u8, 30u8, 44u8, 0.055)
     }
     let code_box_border = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.20)
     } else if t.dark {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
     } else {
-        ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.09)
     }
     let code_header_bg = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
     } else if t.dark {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.05)
     } else {
         ui.Color.srgb(0u8, 0u8, 0u8, 0.04)
     }
     let code_text_ink = if use_light_ink {
-        ui.Color.from_rgb(0xf2f7ffu32, 1.0)
+        ui.Color.from_rgb(0xffffffu32, 1.0)
     } else if t.dark {
         ui.Color.from_rgb(0xdbe7f5u32, 1.0)
     } else {
-        ui.Color.from_rgb(0x1d2430u32, 1.0)
+        ui.Color.from_rgb(0x1a1d21u32, 1.0)
     }
     let code_lang_ink = if use_light_ink {
-        ui.Color.srgb(225u8, 240u8, 255u8, 0.78)
+        ui.Color.srgb(235u8, 244u8, 255u8, 0.85)
     } else if t.dark {
         ui.Color.srgb(174u8, 192u8, 214u8, 0.85)
     } else {
-        ui.Color.srgb(60u8, 72u8, 90u8, 0.82)
+        p.text_secondary
     }
     let copy_btn_bg = if use_light_ink {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
+        ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
     } else if t.dark {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.10)
     } else {
         ui.Color.srgb(0u8, 0u8, 0u8, 0.07)
     }
-    let copy_btn_hover_bg = if use_light_ink {
+    let copy_btn_pressed_bg = if use_light_ink {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.26)
     } else if t.dark {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.18)
@@ -3531,14 +4619,12 @@ priv fn render_inline_rich_blocks<Msg>(
 
     let link_wrap_st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(link_hover_bg)
-        pressed_bg: .Some(link_hover_bg)
+        pressed_bg: .Some(link_pressed_bg)
         corners: ui.CornerShape.Rounded
         radius: 3.0
     })
     let underline_st = v.style(ui.Style {
         bg: .Some(underline_color)
-        hover_bg: .Some(accent_hover_ink)
         pressed_bg: .Some(accent_hover_ink)
         inherit_hover: true
     })
@@ -3583,8 +4669,7 @@ priv fn render_inline_rich_blocks<Msg>(
     })
     let copy_btn_st = v.style(ui.Style {
         bg: .Some(copy_btn_bg)
-        hover_bg: .Some(copy_btn_hover_bg)
-        pressed_bg: .Some(copy_btn_hover_bg)
+        pressed_bg: .Some(copy_btn_pressed_bg)
         pressed_opacity: .Some(0.8)
         corners: ui.CornerShape.Capsule
         pad: ui.Insets.xy(8.0, 2.0)
@@ -3636,7 +4721,7 @@ priv fn render_inline_rich_blocks<Msg>(
     }
 
     let stamp_w = if stamp_enabled {
-        rich_message_stamp_width(mut v, stamp_ts, stamp_receipt, t)
+        rich_message_stamp_width_pt(mut v, stamp_ts, stamp_receipt, t, stamp_pt)
     } else {
         0.0
     }
@@ -3666,7 +4751,9 @@ priv fn render_inline_rich_blocks<Msg>(
         }
     }
 
-    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+    let body_col_w: ui.Sizing = if stamp_enabled { .Fill } else { .Hug }
+    let body_col_st = v.style(ui.Style { pad: pad })
+    v.col(key, ui.Box { style: body_col_st, w: body_col_w, h: .Hug, gap: 6.0 }) { mut v =>
         for bi in 0..blocks.len() {
             match blocks[bi].clone() {
                 RichBlock.CodeBlock { language, code } => {
@@ -3712,7 +4799,8 @@ priv fn render_inline_rich_blocks<Msg>(
                     let wrapped_lines = wrapped_per_block[bi].clone()
                     let stamp_block = stamp_enabled && bi == 0 && blocks.len() == 1
                     let last_ix = if wrapped_lines.is_empty() { 0u64 } else { wrapped_lines.len() - 1 }
-                    v.col("in_${bi}", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                    let inline_col_w: ui.Sizing = if stamp_block { .Fill } else { .Hug }
+                    v.col("in_${bi}", ui.Box { w: inline_col_w, h: .Hug, gap: 2.0 }) { mut v =>
                         for li in 0..wrapped_lines.len() {
                             let line = wrapped_lines[li].clone()
                             let inline_stamp_here = stamp_block && stamp_inline && li == last_ix
@@ -3760,7 +4848,6 @@ priv fn render_inline_rich_blocks<Msg>(
                                     }
                                     let run_st = v.style(ui.Style {
                                         color: .Some(ink)
-                                        hover_color: if is_link { .Some(accent_hover_ink) } else { .None }
                                         pressed_color: if is_link { .Some(accent_hover_ink) } else { .None }
                                         font: run_font
                                         inherit_hover: is_link
@@ -3840,7 +4927,7 @@ priv fn render_inline_rich_blocks<Msg>(
                                 }
                                 if inline_stamp_here {
                                     v.rect("stamp_gap", ui.Box { w: .Fill, h: .Hug, min_w: 8.0 })
-                                    rich_message_stamp(mut v, stamp_ts, stamp_receipt, stamp_color, t)
+                                    rich_message_stamp_pt(mut v, stamp_ts, stamp_receipt, stamp_color, t, stamp_pt)
                                 }
                             }
                         }
@@ -3851,7 +4938,7 @@ priv fn render_inline_rich_blocks<Msg>(
                                 justify: .End
                                 align: .Center
                             }) { mut v =>
-                                rich_message_stamp(mut v, stamp_ts, stamp_receipt, stamp_color, t)
+                                rich_message_stamp_pt(mut v, stamp_ts, stamp_receipt, stamp_color, t, stamp_pt)
                             }
                         }
                     }
@@ -4143,7 +5230,6 @@ pub fn media_lightbox_overlay<Msg>(
     let pill_bg = ui.Color.srgb(26u8, 28u8, 34u8, 0.76)
     let pill_border = ui.Color.srgb(255u8, 255u8, 255u8, 0.16)
     let btn_bg = ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
-    let btn_hover = ui.Color.srgb(255u8, 255u8, 255u8, 0.23)
     let btn_pressed = ui.Color.srgb(255u8, 255u8, 255u8, 0.30)
     let white_hi = ui.Color.srgb(255u8, 255u8, 255u8, 0.96)
     let white_med = ui.Color.srgb(255u8, 255u8, 255u8, 0.68)
@@ -4234,7 +5320,6 @@ pub fn media_lightbox_overlay<Msg>(
             let can_next = props.photo_index < props.photo_total
             let nav_btn_st = v.style(ui.Style {
                 bg: .Some(pill_bg)
-                hover_bg: .Some(btn_hover)
                 pressed_bg: .Some(btn_pressed)
                 pressed_opacity: .Some(0.75)
                 border_w: HAIRLINE
@@ -4430,7 +5515,6 @@ pub fn media_lightbox_overlay<Msg>(
 
                         let save_btn_st = v.style(ui.Style {
                             bg: .Some(btn_bg)
-                            hover_bg: .Some(btn_hover)
                             pressed_bg: .Some(btn_pressed)
                             pressed_opacity: .Some(0.75)
                             border_w: HAIRLINE
@@ -4469,7 +5553,6 @@ pub fn media_lightbox_overlay<Msg>(
 
                         let close_btn_st = v.style(ui.Style {
                             bg: .Some(btn_bg)
-                            hover_bg: .Some(btn_hover)
                             pressed_bg: .Some(btn_pressed)
                             pressed_opacity: .Some(0.75)
                             border_w: HAIRLINE
@@ -4694,16 +5777,35 @@ pub fn message_menu_items(s: AppState, chat_id: i64, message_id: i64) -> Vec<Ctx
             viewer_user_ids: move ids
         })
     }
-    items.push(CtxMenuItem {
-        label: "Reply"
-        symbol: "arrowshape.turn.up.left"
-        action: AppMsg.StartReply {
-            message_id
-            sender: resolve_sender_name(s, msg)
-            snippet: if msg.text.trim().is_empty() { "[Media]" } else { msg.text.clone() }
-        }
-        group: 1
-    })
+    let chat_opt = find_chat_by_id(s, chat_id)
+    let can_send = match chat_opt.clone() {
+        .Some(c) => can_send_in_chat(s, c)
+        .None => false
+    }
+    let can_edit = match chat_opt.clone() {
+        .Some(c) => can_edit_message(s, c, msg)
+        .None => false
+    }
+    let can_pin = match chat_opt.clone() {
+        .Some(c) => can_pin_in_chat(s, c)
+        .None => false
+    }
+    let can_delete = match chat_opt {
+        .Some(c) => can_delete_message(s, c, msg)
+        .None => false
+    }
+    if can_send {
+        items.push(CtxMenuItem {
+            label: "Reply"
+            symbol: "arrowshape.turn.up.left"
+            action: AppMsg.StartReply {
+                message_id
+                sender: resolve_sender_name(s, msg)
+                snippet: format_message_preview_or_media(msg.text, msg.media_kind)
+            }
+            group: 1
+        })
+    }
     items.push(CtxMenuItem {
         label: "Copy Text"
         symbol: "doc.on.doc"
@@ -4718,7 +5820,7 @@ pub fn message_menu_items(s: AppState, chat_id: i64, message_id: i64) -> Vec<Ctx
             group: 1
         })
     }
-    if msg.is_outgoing {
+    if can_edit {
         items.push(CtxMenuItem {
             label: "Edit"
             symbol: "pencil"
@@ -4726,19 +5828,23 @@ pub fn message_menu_items(s: AppState, chat_id: i64, message_id: i64) -> Vec<Ctx
             group: 1
         })
     }
-    items.push(CtxMenuItem {
-        label: "Pin Message"
-        symbol: "pin"
-        action: AppMsg.PinMessage { chat_id, message_id }
-        group: 1
-    })
-    items.push(CtxMenuItem {
-        label: "Delete"
-        symbol: "trash"
-        danger: true
-        action: AppMsg.DeleteMessage { chat_id, message_id }
-        group: 2
-    })
+    if can_pin {
+        items.push(CtxMenuItem {
+            label: "Pin Message"
+            symbol: "pin"
+            action: AppMsg.PinMessage { chat_id, message_id }
+            group: 1
+        })
+    }
+    if can_delete {
+        items.push(CtxMenuItem {
+            label: "Delete"
+            symbol: "trash"
+            danger: true
+            action: AppMsg.DeleteMessage { chat_id, message_id }
+            group: 2
+        })
+    }
     items
 }
 
@@ -4750,7 +5856,7 @@ pub fn chat_menu_items(s: AppState, chat_id: i64) -> Vec<CtxMenuItem> {
         .None => return items
     }
     let pinned = chat.is_pinned || is_chat_pinned(s.rich, chat_id)
-    let muted = chat.is_muted || is_chat_muted(s.rich, chat_id)
+    let muted = is_chat_muted_effective(s, chat_id)
     items.push(CtxMenuItem {
         label: if pinned { "Unpin" } else { "Pin" }
         symbol: "pin"

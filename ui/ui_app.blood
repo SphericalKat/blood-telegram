@@ -99,7 +99,7 @@ pub const SEARCH_FIELD_KEY: str = "search_input"
 pub const COMPOSER_FIELD_KEY: str = "composer_input"
 pub const TAHOE_COMPOSER_FIELD_KEY: str = "tahoe_draft"
 pub const CHAT_SEARCH_FIELD_KEY: str = "chat_search_input"
-pub const CHAT_LIST_ROW_GAP: f32 = 1.0
+pub const CHAT_LIST_ROW_GAP: f32 = 0.0
 pub const TAHOE_CHAT_ROW_STRIDE: f32 = TAHOE_ROW_H + CHAT_LIST_ROW_GAP
 
 /// Folds a root-relative container path into the exact `ui.Id` that a leaf keyed under it owns.
@@ -127,6 +127,7 @@ pub fn composer_field_id(platform: PlatformStyle) -> ui.Id {
             "tahoe_floating_composer",
             "input_shadow",
             "input_pill",
+            "input_row",
             TAHOE_COMPOSER_FIELD_KEY,
         ])
     } else {
@@ -141,6 +142,7 @@ pub fn search_field_id(platform: PlatformStyle) -> ui.Id {
         field_id_from_path([
             "root",
             "workspace",
+            "card_slot",
             "tahoe_chat_card",
             "search_wrap",
             "search_box",
@@ -190,7 +192,9 @@ priv fn build_media_card_spec(
             }
             let is_downloaded = !m.local_path.is_empty()
                 || (m.file_id > 0 && s.rich.media_file_paths.contains(m.file_id))
-            let is_downloading = m.file_id > 0 && s.downloading_media_file_ids.contains(m.file_id)
+            let is_downloading = !is_downloaded
+                && m.file_id > 0
+                && s.downloading_media_file_ids.contains(m.file_id)
             let is_playing = s.playing_voice_msg_id == .Some(msg_id)
             let card = MediaCardSpec {
                 img_raw_id: message_media_raw_id(s.rich, msg_id)
@@ -232,7 +236,7 @@ pub fn chat_list_row_stride(platform: PlatformStyle) -> f32 {
 /// Returns the exact `ui.Id` of the sidebar chat list scroll container.
 pub fn chat_list_scroll_id(platform: PlatformStyle) -> ui.Id {
     match platform {
-        .MacOs => ui.key("root").child("workspace").child("tahoe_chat_card").child("chat_list_stack").child("chat_list")
+        .MacOs => ui.key("root").child("workspace").child("card_slot").child("tahoe_chat_card").child("chat_list_stack").child("chat_list")
         _ => ui.key("root").child("workspace").child("sidebar_wrap").child("sidebar").child("chat_list")
     }
 }
@@ -302,6 +306,180 @@ pub const INITIAL_BOTTOM_SCROLL_SEED: f32 = 1_000_000_000.0
 /// Returns the exact `ui.Id` of the active chat's message scroll container.
 pub fn msg_list_scroll_id(_platform: PlatformStyle, chat_id: i64) -> ui.Id {
     ui.key("root").child("workspace").child("chat_pane").child("pane_stack").child("msg_list_${chat_id}")
+}
+
+priv fn picker_visibility_sig(store: PickerStore) -> u64 {
+    let sig: u64 = if store.open { 1u64 } else { 0u64 }
+    let tab: u64 = match store.active_tab {
+        PickerTab.Emoji => 1u64
+        PickerTab.Stickers => 2u64
+        PickerTab.Gifs => 3u64
+    }
+    let pack: i64 = if store.active_sticker_pack < 0 { 0 } else { store.active_sticker_pack + 2 }
+    sig
+        + tab * 31u64
+        + pack.to_u64() * 131u64
+        + store.active_emoji_cat * 17u64
+        + store.search_query.len() * 7u64
+        + store.sticker_sets.len() * 13u64
+        + store.recent_stickers.len() * 11u64
+        + store.favorite_stickers.len() * 5u64
+        + store.saved_gifs.len() * 3u64
+        + store.search_stickers.len() * 19u64
+}
+
+/// Marks media files attached to messages overlapping the active chat viewport as protected so the
+/// GPU media pool cannot evict textures the user is looking at. Link preview thumbnails, rendered
+/// sticker/on-demand thumbnails, and open-picker thumbnails are protected too; unused static
+/// sticker thumbnails are skipped. Falls back to the last 24 messages when layout is unavailable.
+pub fn sync_visible_media_protection(mut s: AppState, scene: ui.Scene<AppMsg>) {
+    s.visible_media_sync_count += 1u64
+    let ids: Vec<i64> = []
+    let seen: Set<i64> = Set.new()
+    if s.selected_chat_id is .Some(cid) {
+        let visible_mids: Vec<i64> = []
+        let scroll_id = msg_list_scroll_id(s.platform, cid)
+        let have_layout = false
+        let scroll_ix_opt = scene.slab.v.decl.find(scroll_id)
+        if scroll_ix_opt is .Some(scroll_ix) {
+            let u = scroll_ix.to_u64()
+            if u < scene.slab.shown.presented.len() && u < scene.slab.shown.id.len() && scene.slab.shown.id[u] == scroll_id {
+                have_layout = true
+                let vp = scene.slab.shown.presented[u]
+                let decl = scene.slab.v.decl
+                let shown = scene.slab.shown
+                let end = decl.end[u].to_u64()
+                let child = u + 1u64
+                if s.messages_by_chat.get_view(cid) is .Some(msgs) {
+                    for i in 0..msgs.len() {
+                        let mid = msgs[i].id
+                        let want = scroll_id.child("mb_wrap_${mid}")
+                        let guard = 0u64
+                        while child < end && child < decl.id.len() && decl.id[child] != want && guard < 100000u64 {
+                            let next = decl.end[child].to_u64()
+                            if next <= child {
+                                child += 1u64
+                            } else {
+                                child = next
+                            }
+                            guard += 1u64
+                        }
+                        if child >= end || child >= decl.id.len() || decl.id[child] != want {
+                            break
+                        }
+                        if child < shown.presented.len() {
+                            let mr = shown.presented[child]
+                            if mr.h > 0.0 && mr.y + mr.h > vp.y + 0.5 && mr.y < vp.y + vp.h {
+                                visible_mids.push(mid)
+                            }
+                        }
+                        let next = decl.end[child].to_u64()
+                        if next <= child {
+                            child += 1u64
+                        } else {
+                            child = next
+                        }
+                    }
+                }
+            }
+        }
+        if !have_layout {
+            if s.messages_by_chat.get_view(cid) is .Some(msgs) {
+                let total = msgs.len()
+                let start_i = if total > 24u64 { total - 24u64 } else { 0u64 }
+                for i in start_i..total {
+                    visible_mids.push(msgs[i].id)
+                }
+            }
+        }
+        for i in 0..visible_mids.len() {
+            let mid = visible_mids[i]
+            match s.rich.media_by_msg.get_view(mid) {
+                .Some(m) => {
+                    if !is_on_demand_media_kind(m.kind) && m.file_id > 0 && seen.insert(m.file_id) {
+                        ids.push(m.file_id)
+                    }
+                    if media_renders_thumb(m) && m.thumb_file_id > 0 && seen.insert(m.thumb_file_id) {
+                        ids.push(m.thumb_file_id)
+                    }
+                }
+                .None => {}
+            }
+            match s.rich.link_preview_by_msg.get_view(mid) {
+                .Some(lp) => {
+                    if lp.thumb_file_id > 0 && seen.insert(lp.thumb_file_id) {
+                        ids.push(lp.thumb_file_id)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if s.picker.open {
+        let picker_ids = active_picker_thumb_file_ids(s.picker)
+        for i in 0..picker_ids.len() {
+            let fid = picker_ids[i]
+            if fid > 0 && seen.insert(fid) {
+                ids.push(fid)
+            }
+        }
+    }
+    set_visible_media_files(mut s.rich, ids)
+    s.visible_media_chat_id = match s.selected_chat_id {
+        .Some(id) => id
+        .None => -1
+    }
+    s.visible_media_msg_count = match s.selected_chat_id {
+        .Some(id) => match s.messages_by_chat.get_view(id) {
+            .Some(msgs) => msgs.len()
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    s.visible_media_scroll_y = match s.selected_chat_id {
+        .Some(id) => scene.scroll_of(msg_list_scroll_id(s.platform, id))
+        .None => 0.0
+    }
+    s.visible_media_rev = s.rich.media_visibility_rev
+    s.visible_media_picker_sig = picker_visibility_sig(s.picker)
+}
+
+/// Cheap O(1) gate for viewport media protection: rescans only on chat/message/media/picker
+/// changes, every 80pt of scroll, or when a scroll spring settles. Never on idle micro-ticks.
+pub fn maybe_sync_visible_media_protection(mut s: AppState, scene: ui.Scene<AppMsg>, now_ns: u64) {
+    let cid = match s.selected_chat_id {
+        .Some(id) => id
+        .None => -1
+    }
+    let msg_count = match s.selected_chat_id {
+        .Some(id) => match s.messages_by_chat.get_view(id) {
+            .Some(msgs) => msgs.len()
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+    let scroll_y = match s.selected_chat_id {
+        .Some(id) => scene.scroll_of(msg_list_scroll_id(s.platform, id))
+        .None => 0.0
+    }
+    let busy = match s.selected_chat_id {
+        .Some(_) => scene.eph.scroll_busy(now_ns)
+        .None => false
+    }
+    let picker_sig = picker_visibility_sig(s.picker)
+    let moved = (scroll_y - s.visible_media_scroll_y).abs() >= VISIBLE_MEDIA_SCROLL_BUCKET_PT
+    let settled = s.visible_media_scroll_busy && !busy
+    let key_changed = !s.rich.visible_media_synced
+        || cid != s.visible_media_chat_id
+        || msg_count != s.visible_media_msg_count
+        || s.rich.media_visibility_rev != s.visible_media_rev
+        || picker_sig != s.visible_media_picker_sig
+        || moved
+        || settled
+    s.visible_media_scroll_busy = busy
+    if key_changed {
+        sync_visible_media_protection(mut s, scene)
+    }
 }
 
 @derive(Copy)
@@ -375,7 +553,10 @@ pub fn seed_chat_bottom_before_draw(mut s: AppState, mut scene: ui.Scene<AppMsg>
 pub fn sync_scroll_snapshot_after_draw(mut s: AppState, scene: ui.Scene<AppMsg>) {
     let cid = match s.selected_chat_id {
         .Some(id) => id
-        .None => return
+        .None => {
+            sync_visible_media_protection(mut s, scene)
+            return
+        }
     }
     let scroll_id = msg_list_scroll_id(s.platform, cid)
     if scene.scroll_range_of(scroll_id) is .Some(sr) {
@@ -385,6 +566,7 @@ pub fn sync_scroll_snapshot_after_draw(mut s: AppState, scene: ui.Scene<AppMsg>)
         s.last_scroll_most = sr.most
         s.show_scroll_to_bottom_fab = !s.stick_to_bottom && sr.most - cur > 40.0
     }
+    sync_visible_media_protection(mut s, scene)
 }
 
 /// Captures the first visible message's content-space position before a `.Rebuild` layout pass
@@ -402,6 +584,10 @@ pub fn capture_chat_scroll_anchor(mut s: AppState, scene: ui.Scene<AppMsg>, now_
         return ChatScrollAnchor {}
     }
     let scroll_id = msg_list_scroll_id(s.platform, cid)
+    // Never double-apply a scroll delta while a rubber-band or spring is still moving.
+    if scene.eph.scroll_busy(now_ns) {
+        return ChatScrollAnchor {}
+    }
     if s.stick_to_bottom {
         let target = scene.scroll_of(scroll_id)
         let shown = scene.eph.scroll_at(scroll_id, now_ns).x
@@ -514,6 +700,9 @@ pub fn anchor_scrolled_up_before_present(
     if !(scene.pending is ui.engine.FrameKind.Rebuild { cause: _ }) {
         return AnchorStepResult {}
     }
+    if scene.eph.scroll_busy(now_ns) {
+        return AnchorStepResult {}
+    }
     let anchor = capture_chat_scroll_anchor(mut s, scene, now_ns)
     if !anchor.valid {
         return AnchorStepResult {}
@@ -535,12 +724,18 @@ pub fn anchor_scrolled_up_before_present(
 pub fn sync_chat_scroll_frame(mut s: AppState, mut scene: ui.Scene<AppMsg>, now_ns: u64) -> bool {
     let cid = match s.selected_chat_id {
         .Some(id) => id
-        .None => return false
+        .None => {
+            maybe_sync_visible_media_protection(mut s, scene, now_ns)
+            return false
+        }
     }
     let scroll_id = msg_list_scroll_id(s.platform, cid)
     let sr = match scene.scroll_range_of(scroll_id) {
         .Some(r) => r
-        .None => return false
+        .None => {
+            maybe_sync_visible_media_protection(mut s, scene, now_ns)
+            return false
+        }
     }
     let target = scene.scroll_of(scroll_id)
     let shown = scene.eph.scroll_at(scroll_id, now_ns).x
@@ -743,21 +938,148 @@ pub fn sync_chat_scroll_frame(mut s: AppState, mut scene: ui.Scene<AppMsg>, now_
     s.show_scroll_to_bottom_fab = !s.stick_to_bottom && most - cur > 40.0
     s.last_scroll_y = cur
     s.last_scroll_most = most
+    maybe_sync_visible_media_protection(mut s, scene, now_ns)
     moved
+}
+
+/// Maps the hovered control to the native OS cursor shape: I-beam over text inputs, pointing
+/// hand over clickable controls, and the default arrow over plain surfaces and native menus.
+pub fn resolve_hover_cursor(scene: ui.Scene<AppMsg>, s: AppState) -> ui.PointerCursor {
+    let hovered = scene.hovered()
+    if hovered.is_none() {
+        return ui.PointerCursor.Default
+    }
+    let decl = scene.slab.v.decl
+    let .Some(ix) = decl.find(hovered) else {
+        return ui.PointerCursor.Default
+    }
+    let node = ix.to_u64()
+    if node < decl.len() && decl.kind[node] is ui.engine.Kind.Button && decl.msg[node] is .None {
+        return ui.PointerCursor.Text
+    }
+    if hover_is_plain_surface(scene, hovered, s) {
+        return ui.PointerCursor.Default
+    }
+    ui.PointerCursor.Pointer
+}
+
+priv fn hover_is_plain_surface(scene: ui.Scene<AppMsg>, hovered: ui.Id, s: AppState) -> bool {
+    let root = ui.key("root")
+    // Context menu rows, its dismissal backdrop, and the Seen-by submenu keep the native arrow.
+    let ctx_scrim = root.child("ctx_scrim")
+    if hovered == ctx_scrim.child("ctx_backdrop") {
+        return true
+    }
+    if hover_is_under(scene, hovered, ctx_scrim.child("ctx_anchor").child("ctx_menu")) {
+        return true
+    }
+    if hover_is_under(scene, hovered, ctx_scrim.child("ctx_submenu_anchor")) {
+        return true
+    }
+    // Lightbox: only the explicit close, save, and prev/next buttons show the pointing hand.
+    let lightbox = root.child("lightbox_root")
+    if hover_is_under(scene, hovered, lightbox) {
+        let nav = lightbox.child("lightbox_nav_layer")
+        let actions = lightbox.child("lightbox_top_layer").child("lightbox_top_stack").child("lightbox_top_ends").child("lightbox_actions")
+        if hover_is_under(scene, hovered, nav.child("lightbox_prev_btn"))
+            || hover_is_under(scene, hovered, nav.child("lightbox_next_btn"))
+            || hover_is_under(scene, hovered, actions.child("lightbox_save_btn"))
+            || hover_is_under(scene, hovered, actions.child("lightbox_close_btn")) {
+            return false
+        }
+        return true
+    }
+    // Picker outside-click dismissal scrim is a plain backdrop.
+    if hovered == root.child("picker_overlay_root").child("picker_scrim") {
+        return true
+    }
+    // Plain message bubble surfaces keep the arrow even though they handle right-click and
+    // double-click reply. Only clickable children inside a bubble show the pointing hand.
+    let .Some(cid) = s.selected_chat_id else {
+        return false
+    }
+    let msg_list = root.child("workspace").child("chat_pane").child("pane_stack").child("msg_list_${cid}")
+    if !hover_is_under(scene, hovered, msg_list) {
+        return false
+    }
+    if s.messages_by_chat.get_view(cid) is .Some(msgs) {
+        for i in 0..msgs.len() {
+            if hover_matches_plain_bubble(hovered, msg_list, msgs[i].id, s.platform) {
+                return true
+            }
+        }
+    }
+    if s.rich.chat_search_open && !s.rich.chat_search_query.trim().is_empty() {
+        let results = s.rich.chat_search_results
+        for i in 0..results.len() {
+            if hover_matches_plain_bubble(hovered, msg_list, results[i].id, s.platform) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn hover_matches_plain_bubble(hovered: ui.Id, msg_list: ui.Id, msg_id: i64, platform: PlatformStyle) -> bool {
+    let base = msg_list.child("mb_wrap_${msg_id}")
+    if hovered == base {
+        return true
+    }
+    let row = if platform is .MacOs {
+        base.child("tahoe_msg_${msg_id}")
+    } else {
+        base.child("msg_${msg_id}")
+    }
+    hovered == row.child("bubble") || hovered == row.child("bubble_inline")
+}
+
+priv fn hover_is_under(scene: ui.Scene<AppMsg>, id: ui.Id, ancestor: ui.Id) -> bool {
+    if id == ancestor {
+        return true
+    }
+    let decl = scene.slab.v.decl
+    let .Some(ix) = decl.find(id) else {
+        return false
+    }
+    let .Some(ax) = decl.find(ancestor) else {
+        return false
+    }
+    let target = ax.to_u64()
+    let n = decl.len()
+    let cur = ix.to_u64()
+    let steps = 0u64
+    while steps < n && cur < decl.parent.len() {
+        let p = decl.parent[cur]
+        if p == ui.NO_NODE {
+            return false
+        }
+        let pi = p.to_u64()
+        if pi == target {
+            return true
+        }
+        if pi >= cur {
+            return false
+        }
+        cur = pi
+        steps += 1u64
+    }
+    false
 }
 
 /// Renders the active screen: auth flow card or platform-native messenger.
 pub fn draw_app(s: AppState, mut v: ui.View<AppMsg>) {
     let t = design_tokens(s.platform, s.dark_mode)
-    // Deep root canvas behind the floating Tahoe surfaces so panel gaps read as dark slate (or
-    // crisp porcelain in light mode) instead of washing out to white. Native `Window.set_glass`
-    // and the folder rail's `vibrancy: true` backing still sit behind the floating glass chrome.
+    // Root canvas behind the floating Tahoe surfaces matches the official window backdrop
+    // (`window_bg`, #10181E in dark mode) so panel gaps blend with the outer workspace instead
+    // of reading darker than the window. Light mode keeps the porcelain canvas. Native
+    // `Window.set_glass` and the folder rail's `vibrancy: true` backing still sit behind the
+    // floating glass chrome.
     let root_st = if t.platform is .MacOs {
         v.style(ui.Style {
             bg: .Some(if t.dark {
-                ui.Color.from_rgb(0x0d1117u32, 1.0)
+                t.colors.window_bg
             } else {
-                ui.Color.from_rgb(0xe8ecf2u32, 1.0)
+                t.colors.canvas
             })
         })
     } else {
@@ -912,14 +1234,21 @@ priv fn draw_auth_screen(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
 
 priv fn draw_messenger(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
     if !is_lightbox_open(s) {
+        let can_paste = can_send_in_selected_chat(s)
         match t.platform {
             .MacOs => {
                 v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, AppMsg.FocusSearch)
-                v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, AppMsg.PasteFromClipboard)
+                if can_paste {
+                    v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, AppMsg.PasteFromClipboard)
+                }
             }
             _ => {
+                v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, AppMsg.FocusSearch)
                 v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, AppMsg.FocusSearch)
-                v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { ctrl: true }, AppMsg.PasteFromClipboard)
+                if can_paste {
+                    v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, AppMsg.PasteFromClipboard)
+                    v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { ctrl: true }, AppMsg.PasteFromClipboard)
+                }
             }
         }
         v.key(ui.KeyIn.Down, ui.Mods {}, AppMsg.SelectNextChat)
@@ -961,9 +1290,9 @@ priv fn draw_copy_toast_overlay(s: AppState, t: DesignTokens, mut v: ui.View<App
     let is_mac = t.platform is .MacOs
     let toast_bg = if is_mac {
         if t.dark {
-            ui.Color.srgb(30u8, 38u8, 49u8, 0.56)
+            ui.Color.srgb(30u8, 38u8, 49u8, 0.68)
         } else {
-            ui.Color.srgb(255u8, 255u8, 255u8, 0.64)
+            ui.Color.srgb(255u8, 255u8, 255u8, 0.82)
         }
     } else {
         p.surface_elevated
@@ -975,10 +1304,10 @@ priv fn draw_copy_toast_overlay(s: AppState, t: DesignTokens, mut v: ui.View<App
     } else {
         ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
     }
-    let toast_modal_busy = !(s.rich.context_menu is ContextMenuState.None) || is_lightbox_open(s)
+    let toast_modal_busy = !(s.rich.context_menu is ContextMenuState.None) || is_lightbox_open(s) || s.picker.open
     let toast_st = v.style(ui.Style {
         bg: .Some(toast_bg)
-        border_w: 0.5
+        border_w: if is_mac { if t.dark { 0.75 } else { 0.85 } } else { 0.5 }
         border: .Some(toast_border)
         corners: ui.CornerShape.Capsule
         glass: if is_mac { ui.Glass.Pill } else { ui.Glass.Flat }
@@ -997,7 +1326,7 @@ priv fn draw_copy_toast_overlay(s: AppState, t: DesignTokens, mut v: ui.View<App
         transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
     })
     let ink = if t.dark { ui.Color.from_rgb(0xf5f7fau32, 1.0) } else { p.text_primary }
-    let check_ink = ui.Color.from_rgb(0x30d158u32, 1.0)
+    let check_ink = if t.dark { ui.Color.from_rgb(0x30d158u32, 1.0) } else { p.success }
     v.col("copy_toast_layer", ui.Box {
         style: passthrough_st
         w: .Fill
@@ -1052,50 +1381,67 @@ pub fn messages_cluster_together(
 }
 
 priv fn draw_tahoe_workspace(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
-    // Outer workspace shell paints the deep dark canvas (#0D1117 / #E8ECF2) so gaps between the
-    // folder rail, chat card, and chat pane stay dark slate. The rail keeps its `vibrancy: true`
-    // backing inside its rounded rect and layers a dark charcoal glass tint above it.
+    // Outer workspace shell paints the official window backdrop (`window_bg`, #10181E in dark
+    // mode / #E8ECF2 canvas in light mode) so gaps between the folder rail, chat card, and chat
+    // pane blend with the window instead of reading darker than it. The rail keeps its
+    // `vibrancy: true` backing inside its rounded rect and layers a dark charcoal glass tint
+    // above it.
     let ws_st = v.style(ui.Style {
         bg: .Some(if t.dark {
-            ui.Color.from_rgb(0x0d1117u32, 1.0)
+            t.colors.window_bg
         } else {
-            ui.Color.from_rgb(0xe8ecf2u32, 1.0)
+            t.colors.canvas
         })
     })
 
+    // Flush workspace row: the folder rail and chat card carry their own outer margins so the
+    // chat pane starts at exact window x=390 and fills to the top, right, and bottom edges.
     v.row("workspace", ui.Box {
         style: ws_st
         w: .Fill
         h: .Fill
-        pad: ui.Insets.all(8.0)
-        gap: 8.0
+        pad: ui.Insets.all(0.0)
+        gap: 0.0
     }) { mut v =>
-        // Zone 1: Far-left 82pt floating Liquid Glass folder rail
-        let f_ids: Vec<i64> = [0]
-        let f_names: Vec<str> = ["All Chats"]
-        let f_unreads: Vec<i64> = [0]
-        for i in 0..s.rich.folders.len() {
-            let f = s.rich.folders[i].clone()
-            f_ids.push(f.id)
-            f_names.push(f.title)
-            f_unreads.push(folder_unread_count(s.chats, s.rich, f.id))
+        // Zone 1: Far-left 82pt floating Liquid Glass folder rail inset 8pt from the edges.
+        v.row("rail_slot", ui.Box {
+            w: .Fixed { pt: 90.0 }
+            h: .Fill
+            pad: ui.Insets { left: 8.0, top: 8.0, right: 0.0, bottom: 8.0 }
+        }) { mut v =>
+            let f_ids: Vec<i64> = [0]
+            let f_names: Vec<str> = ["All Chats"]
+            let f_unreads: Vec<i64> = [0]
+            for i in 0..s.rich.folders.len() {
+                let f = s.rich.folders[i].clone()
+                f_ids.push(f.id)
+                f_names.push(f.title)
+                f_unreads.push(folder_unread_count(s.chats, s.rich, f.id))
+            }
+            let active_rail_id = if s.rich.viewing_archive { -999 } else { s.rich.active_folder_id }
+            tahoe_folder_rail(
+                mut v,
+                f_ids,
+                f_names,
+                f_unreads,
+                active_rail_id,
+                t,
+                |fid| AppMsg.SelectFolder(fid),
+                AppMsg.StatusNotice("Manage folders in Telegram Settings"),
+            )
         }
-        let active_rail_id = if s.rich.viewing_archive { -999 } else { s.rich.active_folder_id }
-        tahoe_folder_rail(
-            mut v,
-            f_ids,
-            f_names,
-            f_unreads,
-            active_rail_id,
-            t,
-            |fid| AppMsg.SelectFolder(fid),
-            AppMsg.StatusNotice("Manage folders in Telegram Settings"),
-        )
 
-        // Zone 2: Middle 292pt floating rounded-18pt Chat List Card
-        draw_tahoe_chat_card(s, t, mut v)
+        // Zone 2: Middle 292pt floating rounded-18pt Chat List Card with an 8pt gap from the rail
+        // and 8pt top/bottom margins. It ends flush against the chat pane at x=390.
+        v.row("card_slot", ui.Box {
+            w: .Fixed { pt: t.sidebar_w + 8.0 }
+            h: .Fill
+            pad: ui.Insets { left: 8.0, top: 8.0, right: 0.0, bottom: 8.0 }
+        }) { mut v =>
+            draw_tahoe_chat_card(s, t, mut v)
+        }
 
-        // Zone 3: Right Chat Pane
+        // Zone 3: Right Chat Pane (flush at x=390, y=0, full height).
         draw_tahoe_chat_pane(s, t, mut v)
 
         draw_optional_info_drawer(s, t, mut v)
@@ -1104,16 +1450,21 @@ priv fn draw_tahoe_workspace(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
 
 priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
     let p = t.colors
+    let card_border = if t.dark {
+        ui.Color.from_rgb(0x2d3642u32, 1.0)
+    } else {
+        p.border
+    }
     let card_st = v.style(ui.Style {
         bg: .Some(p.sidebar)
-        border_w: HAIRLINE
-        border: .Some(p.border)
+        border_w: if t.dark { 0.5 } else { HAIRLINE }
+        border: .Some(card_border)
         corners: ui.CornerShape.Squircle
         radius: t.card_outer_radius
         clip_children: true
     })
     let theme_symbol = if s.dark_mode { "sun.max" } else { "moon.fill" }
-    let accent_blue = if t.dark { ui.Color.from_rgb(0x3898ffu32, 1.0) } else { p.accent }
+    let accent_blue = if t.dark { ui.Color.from_rgb(0x409fe6u32, 1.0) } else { p.accent }
 
     v.col("tahoe_chat_card", ui.Box {
         style: card_st
@@ -1123,8 +1474,8 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
         // Header: centered semibold "Chats" + right blue SF Symbol buttons
         v.row("card_header", ui.Box {
             w: .Fill
-            h: .Fixed { pt: 44.0 }
-            pad: ui.Insets.xy(10.0, 4.0)
+            h: .Fixed { pt: t.header_h }
+            pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 6.0 }
             align: .Center
         }) { mut v =>
             // Left spacer balancing the right action buttons so title stays optically centered
@@ -1133,7 +1484,7 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
             let heading = if s.rich.viewing_archive { "Archived" } else { "Chats" }
             let title_st = v.style(ui.Style {
                 color: .Some(p.text_primary)
-                font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center)
+                font: ui.Font.aligned(13.7, ui.FACE_SEMIBOLD, .Center)
                 text_trim: .Cap
             })
             v.text_box("card_title", heading, .Fill, .Fixed { pt: 19.0 }, title_st)
@@ -1141,7 +1492,7 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
             v.row("hdr_actions", ui.Box {
                 w: .Fixed { pt: 68.0 }
                 h: .Hug
-                gap: 4.0
+                gap: 2.0
                 justify: .End
                 align: .Center
             }) { mut v =>
@@ -1150,74 +1501,117 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
             }
         }
 
-        // Centered-icon capsule Search bar
+        // Capsule Search bar: centered when resting, left-aligned with trailing clear when active.
         v.row("search_wrap", ui.Box {
             w: .Fill
             h: .Hug
-            pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 0.0 }
+            pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }
         }) { mut v =>
             let search_bg = if t.dark {
-                ui.Color.srgb(255u8, 255u8, 255u8, 0.055)
+                ui.Color.from_rgb(0x19222du32, 1.0)
             } else {
                 ui.Color.srgb(0u8, 0u8, 0u8, 0.045)
             }
             let search_border = if t.dark {
-                ui.Color.srgb(255u8, 255u8, 255u8, 0.07)
+                ui.Color.from_rgb(0x222c39u32, 1.0)
             } else {
                 ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
             }
-            let focus_ring = ui.Color.srgb(10u8, 132u8, 255u8, 0.45)
             let search_focused = s.focused_input == FOCUSED_INPUT_SEARCH
+            let search_active = search_focused || !s.search_query.is_empty()
+            let bar_justify: ui.Justify = if search_active { .Start } else { .Center }
+            let field_w: ui.Sizing = if search_active { .Fill } else { .Hug }
             let bar_st = v.style(ui.Style {
                 bg: .Some(search_bg)
-                hover_bg: .Some(if t.dark {
-                    ui.Color.srgb(255u8, 255u8, 255u8, 0.075)
-                } else {
-                    ui.Color.srgb(0u8, 0u8, 0u8, 0.06)
-                })
-                border_w: if search_focused { 1.5 } else { 0.5 }
-                border: .Some(if search_focused { focus_ring } else { search_border })
+                hover_bg: .Some(tahoe_hover_fill(t))
+                border_w: if t.dark { 1.0 } else { 0.5 }
+                border: .Some(search_border)
                 corners: ui.CornerShape.Capsule
-                pad: ui.Insets { left: 12.0, top: 0.0, right: 10.0, bottom: 0.0 }
+                pad: ui.Insets { left: 12.0, top: 0.0, right: if search_active { 6.0 } else { 10.0 }, bottom: 0.0 }
                 transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
             })
             v.row("search_box", ui.Box {
                 style: bar_st
                 w: .Fill
-                h: .Fixed { pt: 34.0 }
-                gap: 6.0
+                h: .Fixed { pt: 30.0 }
+                gap: 8.0
                 align: .Center
-                justify: .Center
+                justify: bar_justify
             }) { mut v =>
-                let ico_st = v.style(ui.Style { color: .Some(p.text_muted) })
-                v.icon_styled("search_ico", "magnifyingglass", ui.Size { w: 13.0, h: 13.0 }, ui.IconSpec {
+                let search_ico_ink = if t.dark { ui.Color.from_rgb(0xb7c4d0u32, 1.0) } else { p.text_muted }
+                let ico_st = v.style(ui.Style { color: .Some(search_ico_ink) })
+                v.icon_styled("search_ico", "magnifyingglass", ui.Size { w: 15.5, h: 15.5 }, ui.IconSpec {
                     kind: ui.IconKind.Symbol
                     weight: 0u8
-                    pt_size: 12.5
+                    pt_size: 15.5
                     tint: ui.IconTint.StyleInk
                 }, ico_st)
+                let search_ink = if t.dark { ui.Color.from_rgb(0xb5c3d1u32, 1.0) } else { p.text_primary }
                 let search_st = v.style(ui.Style {
                     bg: .Some(ui.Color.clear())
-                    color: .Some(p.text_primary)
+                    color: .Some(search_ink)
+                    caret_ink: .Some(p.text_primary)
                     font: ui.Font.sized(13.0, ui.FACE_REGULAR)
                     pad: ui.Insets.xy(2.0, 4.0)
                 })
                 let search_spec = ui.FieldSpec {
-                    w: .Fill
+                    w: field_w
                     h: .Fixed { pt: 26.0 }
                     style: search_st
                 }
                 v.field(SEARCH_FIELD_KEY, "Search (⌘K)", s.search_query, search_spec) { move q =>
                     AppMsg.SetSearch(move q)
                 }
+                if search_active {
+                    let clear_bg = if t.dark {
+                        ui.Color.srgb(181u8, 195u8, 209u8, 0.90)
+                    } else {
+                        ui.Color.srgb(0u8, 0u8, 0u8, 0.38)
+                    }
+                    let clear_st = v.style(ui.Style {
+                        bg: .Some(clear_bg)
+                        pressed_bg: .Some(tahoe_pressed_fill(t))
+                        corners: ui.CornerShape.Circle
+                    })
+                    v.row("search_clear", ui.Box {
+                        style: clear_st
+                        w: .Fixed { pt: 18.0 }
+                        h: .Fixed { pt: 18.0 }
+                        justify: .Center
+                        align: .Center
+                    }) { mut v =>
+                        v.on_click(AppMsg.SetSearch(""))
+                        v.describe_click_label("Clear search")
+                        let clear_ink = if t.dark {
+                            ui.Color.srgb(17u8, 24u8, 32u8, 1.0)
+                        } else {
+                            ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+                        }
+                        let clear_ico_st = v.style(ui.Style { color: .Some(clear_ink) })
+                        if t.platform is .MacOs {
+                            v.icon_styled("ico", "xmark", ui.Size { w: 9.0, h: 9.0 }, ui.IconSpec {
+                                kind: ui.IconKind.Symbol
+                                weight: 2u8
+                                pt_size: 9.0
+                                tint: ui.IconTint.StyleInk
+                            }, clear_ico_st)
+                        } else {
+                            let clear_txt_st = v.style(ui.Style {
+                                color: .Some(clear_ink)
+                                font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center)
+                            })
+                            v.text("x", "×", clear_txt_st)
+                        }
+                    }
+                }
             }
         }
 
-        // Archived Chats row (full-bleed flat row with hairline rules)
+        // Archived Chats row (inset rounded bordered row)
         v.row("archived_wrap", ui.Box {
             w: .Fill
             h: .Hug
-            pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 }
+            pad: ui.Insets { left: 5.0, top: 9.0, right: 6.0, bottom: 0.0 }
         }) { mut v =>
             tahoe_archived_row(
                 mut v,
@@ -1244,7 +1638,7 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                 style: chat_list_st
                 w: .Fill
                 h: .Fill
-                pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 66.0 }
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 66.0 }
                 gap: 0.0
             }) { mut v =>
                 if chats.is_empty() {
@@ -1304,7 +1698,9 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                             chat.last_message_sending_state,
                         )
                         let is_read_last = receipt_last is ReceiptKind.Read
-                        let sender_prefix = if !chat.last_message_is_outgoing && chat.last_message_sender_id != 0 && chat.last_message_sender_id != cid {
+                        let sender_prefix = if chat.chat_kind is ChatKind.Channel {
+                            ""
+                        } else if !chat.last_message_is_outgoing && chat.last_message_sender_id != 0 && chat.last_message_sender_id != cid {
                             match s.users_by_id.lookup(chat.last_message_sender_id) {
                                 .Some(name) => if name == chat.title { "" } else { name }
                                 .None => ""
@@ -1320,7 +1716,7 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                             avatar_raw_id: chat_avatar_raw_id(s, chat)
                             selected: is_selected
                             is_pinned: chat.is_pinned || is_chat_pinned(s.rich, cid)
-                            is_muted: chat.is_muted || is_chat_muted(s.rich, cid)
+                            is_muted: is_chat_muted_effective(s, cid)
                             is_outgoing_last: show_out_last
                             is_read_last
                             receipt: receipt_last
@@ -1333,7 +1729,6 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                         v.row("cr_wrap_${cid}", ui.Box {
                             w: .Fill
                             h: .Fixed { pt: TAHOE_CHAT_ROW_STRIDE }
-                            pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: CHAT_LIST_ROW_GAP }
                         }) { mut v =>
                             tahoe_chat_row(mut v, chat, row_meta, t, AppMsg.SelectChat(cid))
                         }
@@ -1363,7 +1758,7 @@ priv fn draw_tahoe_chat_card(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                 h: .Fill
                 justify: .End
                 align: .Center
-                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 }
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 15.5 }
             }) { mut v =>
                 tahoe_bottom_nav_pill(mut v, s.rich.active_nav_tab, t) { tab =>
                     AppMsg.SelectNavTab(tab)
@@ -1382,11 +1777,9 @@ priv fn tahoe_hdr_action_btn(
     t: DesignTokens,
     move msg: AppMsg,
 ) {
-    let hover = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.08) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.06) }
     let pressed = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.14) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.10) }
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(hover)
         pressed_bg: .Some(pressed)
         corners: ui.CornerShape.Circle
         radius: 15.0
@@ -1403,10 +1796,10 @@ priv fn tahoe_hdr_action_btn(
         v.on_click(move msg)
         v.describe_click_label(label)
         let ico_st = v.style(ui.Style { color: .Some(ink) })
-        v.icon_styled("ico", symbol, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec {
+        v.icon_styled("ico", symbol, ui.Size { w: 26.0, h: 26.0 }, ui.IconSpec {
             kind: ui.IconKind.Symbol
             weight: 1u8
-            pt_size: 15.0
+            pt_size: 25.0
             tint: ui.IconTint.StyleInk
         }, ico_st)
     }
@@ -1439,22 +1832,30 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                 let is_typing = s.rich.typing_by_chat.contains(chat.id)
                 let pinned_opt = pinned_message_for(s.rich, chat.id)
                 let has_pinned = pinned_opt is .Some(_)
+                let can_send = can_send_in_chat(s, chat)
+                let chat_muted = is_chat_muted_effective(s, chat.id)
 
-                // Exact scroll clearances: 10 top + 48 header + 8 gap (+ 44 pinned + 8) (+ search bar 42 + 8).
-                let top_inset: f32 = 66.0
-                if has_pinned {
+                // Chat pane fills the window from x=390, y=0, so chrome uses exact 12pt pane insets:
+                // header top y=12, pinned top y=62, composer top y=532 / bottom margin 12.
+                // Clearance from pane top to first bubble = 62 (12 top pad + 40 header + 10 gap);
+                // a pinned banner adds 40 + 12 gap = 52.
+                let top_inset: f32 = 62.0
+                let show_pinned = has_pinned && !s.rich.chat_search_open
+                if show_pinned {
                     top_inset += 52.0
                 }
                 if s.rich.chat_search_open {
                     top_inset += 50.0
                 }
-                // Bottom: 10 margin + 38 composer + 8 gap (+ 42 reply/edit bar + 6) (+ 52 photo chip + 6).
-                let bottom_inset: f32 = 56.0
-                if !(s.rich.composer_mode is ComposerMode.Normal) {
-                    bottom_inset += 48.0
-                }
-                if s.pending_photo is .Some(_) {
-                    bottom_inset += 58.0
+                // Bottom: 12 pane pad + 40 composer/read-only bar + 10 gap (+ 42 reply/edit bar + 6) (+ 52 photo chip + 6).
+                let bottom_inset: f32 = 62.0
+                if can_send {
+                    if !(s.rich.composer_mode is ComposerMode.Normal) {
+                        bottom_inset += 48.0
+                    }
+                    if s.pending_photo is .Some(_) {
+                        bottom_inset += 58.0
+                    }
                 }
                 let msg_list_st = v.style(ui.Style {
                     overscroll: ui.Overscroll.Stretch
@@ -1511,7 +1912,11 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                 }
 
                                 let resolved_sender = resolve_sender_name(s, cur)
-                                let display_sender = if resolved_sender == chat.title { "" } else { resolved_sender.clone() }
+                                let display_sender = if chat.chat_kind is ChatKind.Channel || resolved_sender == chat.title {
+                                    ""
+                                } else {
+                                    resolved_sender.clone()
+                                }
                                 let grouped_prev = if i > 0 && !show_date && !show_unread {
                                     let prev = active_msgs[i - 1]
                                     let prev_sender = resolve_sender_name(s, prev)
@@ -1573,6 +1978,7 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                 let show_receipt = should_show_message_receipt(s, chat, cur.is_outgoing)
                                 let receipt = message_receipt_kind(s, chat, cur.id, cur.is_outgoing, cur.sending_state)
                                 let (media_card, open_media_msg) = build_media_card_spec(s, cur.id, cur.is_outgoing)
+                                let rq = reply_quote_colors(t, cur.is_outgoing, reply_seed.to_i32())
                                 let bubble_meta = TahoeBubbleMeta {
                                     grouped_with_prev: grouped_prev
                                     is_last_in_group
@@ -1587,8 +1993,8 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                     reply_to_msg_id
                                     reply_sender
                                     reply_snippet
-                                    quote_accent: sender_quote_accent(reply_seed, t.dark)
-                                    quote_bg: sender_quote_bg(reply_seed, t.dark)
+                                    quote_accent: rq.title
+                                    quote_bg: rq.bg
                                     has_media
                                     media_raw_id: message_media_raw_id(s.rich, cur.id)
                                     media_w
@@ -1601,6 +2007,9 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                     entities: message_entities(s.rich, cur.id)
                                     link_preview: message_link_preview(s.rich, cur.id)
                                     link_preview_thumb_raw_id: message_link_preview_thumb_raw_id(s.rich, cur.id)
+                                    reactions: message_reactions(s.rich, cur.id)
+                                    view_count: message_view_count(s.rich, cur.id)
+                                    footer_signature: if chat.chat_kind is ChatKind.Channel { cur.author_signature.clone() } else { "" }
                                 }
                                 let display_msg = Message {
                                     id: cur.id,
@@ -1637,8 +2046,10 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                 } else {
                                     .None
                                 }
+                                let cid_cap = chat.id
+                                let mid_cap = cur.id
                                 v.row("mb_wrap_${cur.id}", ui.Box { style: wrap_st, w: .Fill, h: .Hug }) { mut v =>
-                                    tahoe_message_bubble(
+                                    tahoe_message_bubble_with_reactions(
                                         mut v,
                                         display_msg,
                                         bubble_meta,
@@ -1649,8 +2060,15 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                         move open_media_msg,
                                         { url =>
                                             AppMsg.OpenUrl(url.clone())
-                                        }) { code =>
-                                        AppMsg.CopyMessageText(code.clone())
+                                        },
+                                        { code =>
+                                            AppMsg.CopyMessageText(code.clone())
+                                        }) { emoji =>
+                                        AppMsg.ToggleReaction {
+                                            chat_id: cid_cap,
+                                            message_id: mid_cap,
+                                            emoji: emoji.clone(),
+                                        }
                                     }
                                 }
                                 let reply_sender_name = if resolved_sender.trim().is_empty() {
@@ -1658,7 +2076,7 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                 } else {
                                     resolved_sender.clone()
                                 }
-                                let reply_snippet_text = if cur.text.trim().is_empty() { "[Media]" } else { cur.text.clone() }
+                                let reply_snippet_text = format_message_preview_or_media(cur.text, cur.media_kind)
                                 v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
                                     match ev.kind {
                                         ui.InputKind.Down { button: ui.Button.Right, .. } => {
@@ -1669,7 +2087,7 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                                 anchor_y: ev.rect.y + ev.y,
                                             })
                                         }
-                                        ui.InputKind.Down { button: ui.Button.Left, clicks } if clicks >= 2u32 => {
+                                        ui.InputKind.Down { button: ui.Button.Left, clicks } if clicks >= 2u32 && can_send => {
                                             ui.Reply.Send(AppMsg.StartReply {
                                                 message_id: cur.id,
                                                 sender: reply_sender_name.clone(),
@@ -1679,19 +2097,19 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                         _ => ui.Reply.Pass
                                     }
                                 }
-
-                                draw_message_reactions_row(s, chat.id, cur, t, mut v)
                             }
                         }
                     }
 
                     // Layer 1: Floating top Liquid Glass header + optional pinned banner + search bar
+                    // Pane-relative 12pt insets land the header pill at exact window x=402, y=12
+                    // and the pinned banner at x=402, y=62 (w=504, right edge at x=906).
                     v.col("top_chrome", ui.Box {
                         style: passthrough_st
                         w: .Fill
                         h: .Hug
-                        pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 0.0 }
-                        gap: 8.0
+                        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 0.0 }
+                        gap: 10.0
                     }) { mut v =>
                         tahoe_floating_header(
                             mut v,
@@ -1709,33 +2127,43 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                             AppMsg.ToggleInfoDrawer,
                             AppMsg.ToggleInfoDrawer,
                         )
-                        match move pinned_opt {
-                            .Some(pin) => {
-                                let pin_jump = if pin.message_id > 0 {
-                                    AppMsg.JumpToMessage(pin.message_id)
-                                } else {
-                                    AppMsg.JumpToPinned
-                                }
-                                tahoe_pinned_banner(
-                                    mut v,
-                                    pin.text,
-                                    t,
-                                    pin_jump.clone(),
-                                    pin_jump,
-                                )
-                            }
-                            .None => {}
-                        }
                         if s.rich.chat_search_open {
+                            let search_frost: f32 = if aux_frost { 0.84 } else { 0.0 }
                             chat_search_bar(
                                 mut v,
                                 s.rich.chat_search_query,
                                 s.rich.chat_search_results.len(),
                                 s.focused_input == FOCUSED_INPUT_CHAT_SEARCH,
+                                search_frost,
                                 t,
                                 |move q| AppMsg.SetChatSearchQuery(move q),
                                 AppMsg.ToggleChatSearch,
                             )
+                        } else {
+                            match move pinned_opt {
+                                .Some(pin) => {
+                                    let pin_jump = if pin.message_id > 0 {
+                                        AppMsg.JumpToMessage(pin.message_id)
+                                    } else {
+                                        AppMsg.JumpToPinned
+                                    }
+                                    let pin_thumb = if pin.message_id > 0 {
+                                        message_media_raw_id(s.rich, pin.message_id)
+                                    } else {
+                                        0u32
+                                    }
+                                    tahoe_pinned_banner(
+                                        mut v,
+                                        pin.text,
+                                        pin_thumb,
+                                        t,
+                                        aux_frost,
+                                        pin_jump.clone(),
+                                        pin_jump,
+                                    )
+                                }
+                                .None => {}
+                            }
                         }
                         if !s.status_banner.is_empty() {
                             alert_banner(mut v, s.status_banner, false, t, AppMsg.DismissStatus)
@@ -1743,12 +2171,14 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                     }
 
                     // Layer 2: Floating bottom Liquid Glass composer (+ optional reply/edit bar & scroll-to-bottom FAB)
+                    // Pane-relative 12pt insets land the composer at exact window x=402..906,
+                    // y=532..572 (1064..1144px @2x) with a 12pt (24px) bottom margin.
                     v.col("bottom_chrome", ui.Box {
                         style: passthrough_st
                         w: .Fill
                         h: .Fill
                         justify: .End
-                        pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 10.0 }
+                        pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 12.0 }
                         gap: 6.0
                     }) { mut v =>
                         if s.show_scroll_to_bottom_fab {
@@ -1762,38 +2192,49 @@ priv fn draw_tahoe_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg
                                 scroll_to_bottom_fab(mut v, t, aux_frost, AppMsg.ScrollToBottom)
                             }
                         }
-                        match s.rich.composer_mode {
-                            ComposerMode.Normal => {}
-                            ComposerMode.Replying { sender, snippet, .. } => {
-                                composer_mode_bar(mut v, "Reply to ${sender}", snippet, t, AppMsg.CancelComposerMode)
+                        if can_send {
+                            let composer_header = match s.rich.composer_mode {
+                                ComposerMode.Normal => TahoeComposerHeader {},
+                                ComposerMode.Replying { sender, snippet, .. } => TahoeComposerHeader {
+                                    active: true
+                                    title: "Reply to ${sender}"
+                                    snippet: snippet.clone()
+                                },
+                                ComposerMode.Editing { original_text, .. } => TahoeComposerHeader {
+                                    active: true
+                                    title: "Editing message"
+                                    snippet: original_text.clone()
+                                },
                             }
-                            ComposerMode.Editing { original_text, .. } => {
-                                composer_mode_bar(mut v, "Editing message", original_text, t, AppMsg.CancelComposerMode)
+                            match s.pending_photo {
+                                .Some(photo) => {
+                                    pending_photo_chip(mut v, "pending_photo_chip", photo.clone(), t, AppMsg.ClearPendingPhoto)
+                                }
+                                .None => {}
                             }
+                            v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SendMessage)
+                            tahoe_floating_composer(
+                                mut v,
+                                s.composer_text,
+                                TahoeComposerFlags {
+                                    has_attachment: s.pending_photo.is_some()
+                                    picker_open: s.picker.open
+                                    focused: s.focused_input == FOCUSED_INPUT_COMPOSER
+                                    aux_frost
+                                },
+                                composer_header,
+                                t,
+                                |move text| AppMsg.SetComposer(move text),
+                                AppMsg.PasteFromClipboard,
+                                AppMsg.AttachImage,
+                                AppMsg.TogglePicker,
+                                AppMsg.SendMessage,
+                                AppMsg.StatusNotice("Voice notes coming soon"),
+                                AppMsg.CancelComposerMode,
+                            )
+                        } else {
+                            tahoe_channel_bottom_bar(mut v, chat_muted, aux_frost, t, AppMsg.ToggleChatMute(chat.id))
                         }
-                        match s.pending_photo {
-                            .Some(photo) => {
-                                pending_photo_chip(mut v, "pending_photo_chip", photo.clone(), t, AppMsg.ClearPendingPhoto)
-                            }
-                            .None => {}
-                        }
-                        v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SendMessage)
-                        tahoe_floating_composer(
-                            mut v,
-                            s.composer_text,
-                            TahoeComposerFlags {
-                                has_attachment: s.pending_photo.is_some()
-                                picker_open: s.picker.open
-                                focused: s.focused_input == FOCUSED_INPUT_COMPOSER
-                                aux_frost
-                            },
-                            t,
-                            |move text| AppMsg.SetComposer(move text),
-                            AppMsg.AttachImage,
-                            AppMsg.TogglePicker,
-                            AppMsg.SendMessage,
-                            AppMsg.StatusNotice("Voice notes coming soon"),
-                        )
                     }
                 }
             }
@@ -1925,7 +2366,7 @@ priv fn draw_sidebar(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                             avatar_raw_id: chat_avatar_raw_id(s, chat)
                             selected: is_selected
                             is_pinned: chat.is_pinned || is_chat_pinned(s.rich, cid)
-                            is_muted: chat.is_muted || is_chat_muted(s.rich, cid)
+                            is_muted: is_chat_muted_effective(s, cid)
                             typing_label
                             anim_tick: s.anim_tick
                             reduced_motion: s.reduced_motion
@@ -1990,6 +2431,8 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                 let loading_hist = is_history_loading(s, chat.id)
                 let header_sub = chat_subtitle(s.rich, chat, msgs.len(), loading_hist)
                 let sub_is_live = s.rich.typing_by_chat.contains(chat.id) || header_sub == "online"
+                let can_send = can_send_in_chat(s, chat)
+                let chat_muted = is_chat_muted_effective(s, chat.id)
 
                 v.row("chat_header", ui.Box {
                     style: surface_st
@@ -2025,13 +2468,18 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                         } else {
                             AppMsg.JumpToPinned
                         }
+                        let pin_thumb = if pin.message_id > 0 {
+                            message_media_raw_id(s.rich, pin.message_id)
+                        } else {
+                            0u32
+                        }
                         v.row("pin_wrap", ui.Box {
                             style: surface_st
                             w: .Fill
                             h: .Hug
                             pad: ui.Insets.xy(SPACE_LG, SPACE_XS)
                         }) { mut v =>
-                            tahoe_pinned_banner(mut v, pin.text, t, pin_jump.clone(), pin_jump)
+                            tahoe_pinned_banner(mut v, pin.text, pin_thumb, t, true, pin_jump.clone(), pin_jump)
                         }
                         v.rect("pin_div", ui.Box { style: border_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
                     }
@@ -2044,6 +2492,7 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                         s.rich.chat_search_query,
                         s.rich.chat_search_results.len(),
                         s.focused_input == FOCUSED_INPUT_CHAT_SEARCH,
+                        0.0,
                         t,
                         |move q| AppMsg.SetChatSearchQuery(move q),
                         AppMsg.ToggleChatSearch,
@@ -2111,7 +2560,11 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                 unread_messages_divider(mut v, "unread_${cur.id}", t)
                             }
                             let resolved_sender = resolve_sender_name(s, cur)
-                            let display_sender = if resolved_sender == chat.title { "" } else { resolved_sender.clone() }
+                            let display_sender = if chat.chat_kind is ChatKind.Channel || resolved_sender == chat.title {
+                                ""
+                            } else {
+                                resolved_sender.clone()
+                            }
                             let grouped = if i > 0 && !show_date && !show_unread {
                                 let prev = active_msgs[i - 1]
                                 let prev_sender = resolve_sender_name(s, prev)
@@ -2177,6 +2630,9 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                 entities: message_entities(s.rich, cur.id)
                                 link_preview: message_link_preview(s.rich, cur.id)
                                 link_preview_thumb_raw_id: message_link_preview_thumb_raw_id(s.rich, cur.id)
+                                reactions: message_reactions(s.rich, cur.id)
+                                view_count: message_view_count(s.rich, cur.id)
+                                footer_signature: if chat.chat_kind is ChatKind.Channel { cur.author_signature.clone() } else { "" }
                             }
                             let display_msg = Message {
                                 id: cur.id,
@@ -2213,8 +2669,10 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                             } else {
                                 .None
                             }
+                            let cid_cap = chat.id
+                            let mid_cap = cur.id
                             v.row("mb_wrap_${cur.id}", ui.Box { style: wrap_st, w: .Fill, h: .Hug }) { mut v =>
-                                message_bubble(
+                                message_bubble_with_reactions(
                                     mut v,
                                     display_msg,
                                     bubble_meta,
@@ -2225,8 +2683,15 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                     move open_media_msg,
                                     { url =>
                                         AppMsg.OpenUrl(url.clone())
-                                    }) { code =>
-                                    AppMsg.CopyMessageText(code.clone())
+                                    },
+                                    { code =>
+                                        AppMsg.CopyMessageText(code.clone())
+                                    }) { emoji =>
+                                    AppMsg.ToggleReaction {
+                                        chat_id: cid_cap,
+                                        message_id: mid_cap,
+                                        emoji: emoji.clone(),
+                                    }
                                 }
                             }
                             let reply_sender_name = if resolved_sender.trim().is_empty() {
@@ -2234,7 +2699,7 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                             } else {
                                 resolved_sender.clone()
                             }
-                            let reply_snippet_text = if cur.text.trim().is_empty() { "[Media]" } else { cur.text.clone() }
+                            let reply_snippet_text = format_message_preview_or_media(cur.text, cur.media_kind)
                             v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
                                 match ev.kind {
                                     ui.InputKind.Down { button: ui.Button.Right, .. } => {
@@ -2245,7 +2710,7 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                             anchor_y: ev.rect.y + ev.y,
                                         })
                                     }
-                                    ui.InputKind.Down { button: ui.Button.Left, clicks } if clicks >= 2u32 => {
+                                    ui.InputKind.Down { button: ui.Button.Left, clicks } if clicks >= 2u32 && can_send => {
                                         ui.Reply.Send(AppMsg.StartReply {
                                             message_id: cur.id,
                                             sender: reply_sender_name.clone(),
@@ -2256,7 +2721,8 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                 }
                             }
 
-                            if s.rich.hovered_or_active_msg_id == cur.id {
+                            // Read-only channels hide Reply, Edit, and Delete from the hover bar.
+                            if can_send && s.rich.hovered_or_active_msg_id == cur.id {
                                 let act_justify: ui.Justify = if cur.is_outgoing { .End } else { .Start }
                                 v.row("act_wrap_${cur.id}", ui.Box {
                                     w: .Fill
@@ -2264,7 +2730,7 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                     pad: ui.Insets { left: SPACE_LG, top: 2.0, right: SPACE_LG, bottom: 2.0 }
                                     justify: act_justify
                                 }) { mut v =>
-                                    let reply_sn = if cur.text.trim().is_empty() { "[Media]" } else { cur.text.clone() }
+                                    let reply_sn = format_message_preview_or_media(cur.text, cur.media_kind)
                                     message_action_bar(
                                         mut v,
                                         "act_${cur.id}",
@@ -2296,8 +2762,6 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                                     )
                                 }
                             }
-
-                            draw_message_reactions_row(s, chat.id, cur, t, mut v)
                         }
                     }
                 }
@@ -2315,6 +2779,7 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                 }
                 }
 
+                if can_send {
                 match s.rich.composer_mode {
                     ComposerMode.Normal => {}
                     ComposerMode.Replying { sender, snippet, .. } => {
@@ -2382,9 +2847,19 @@ priv fn draw_chat_pane(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
                     v.field(COMPOSER_FIELD_KEY, "Write a message...", s.composer_text, comp_spec) { move text =>
                         AppMsg.SetComposer(move text)
                     }
+                    // Focus-owned paste runs before the field's built-in paste so the controller
+                    // can stage a clipboard image. Hosts map Ctrl to `cmd` on Windows/Linux, and
+                    // accept `ctrl` too for hosts that report the raw modifier.
+                    v.on_key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, AppMsg.PasteFromClipboard)
+                    v.on_key(ui.KeyIn.Char { ch: 86u32 }, ui.Mods { cmd: true }, AppMsg.PasteFromClipboard)
+                    v.on_key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { ctrl: true }, AppMsg.PasteFromClipboard)
+                    v.on_key(ui.KeyIn.Char { ch: 86u32 }, ui.Mods { ctrl: true }, AppMsg.PasteFromClipboard)
                     icon_toggle_button(mut v, "emoji_btn", "☺", s.picker.open, t, AppMsg.TogglePicker)
                     v.key(ui.KeyIn.Enter, ui.Mods {}, AppMsg.SendMessage)
                     primary_button(mut v, "send_btn", "Send", t, false, AppMsg.SendMessage)
+                }
+                } else {
+                    channel_bottom_bar(mut v, chat_muted, t, AppMsg.ToggleChatMute(chat.id))
                 }
             }
         }
@@ -2404,7 +2879,7 @@ priv fn draw_optional_info_drawer(s: AppState, t: DesignTokens, mut v: ui.View<A
             chat_avatar_raw_id(s, chat),
             sub,
             ChatInfoFlags {
-                is_muted: chat.is_muted || is_chat_muted(s.rich, chat.id)
+                is_muted: is_chat_muted_effective(s, chat.id)
                 is_pinned: chat.is_pinned || is_chat_pinned(s.rich, chat.id)
             },
             msgs.len(),
@@ -2417,53 +2892,134 @@ priv fn draw_optional_info_drawer(s: AppState, t: DesignTokens, mut v: ui.View<A
 }
 
 priv const CTX_MENU_EDGE_MARGIN: f32 = 8.0
-priv const CTX_MSG_MENU_W: f32 = 216.0
-priv const CTX_CHAT_MENU_W: f32 = 216.0
-priv const CTX_CHAT_MENU_H: f32 = 218.0
-priv const CTX_RX_PILL_H: f32 = 44.0
-priv const CTX_RX_PILL_PAD: f32 = 5.0
-priv const CTX_RX_PILL_TOTAL_H: f32 = CTX_RX_PILL_H + CTX_RX_PILL_PAD * 2.0
-priv const CTX_MENU_PILL_GAP: f32 = 6.0
+priv const CTX_MSG_MENU_W: f32 = 184.0
+priv const CTX_CHAT_MENU_W: f32 = 184.0
+priv const CTX_RX_PILL_H: f32 = 42.0
+priv const CTX_RX_PILL_W: f32 = 336.0
+/// The wide quick-reaction capsule overhangs the menu to the left like the official macOS
+/// popover: pill left is `102pt` left of the menu card, pill right is `50pt` past the card.
+priv const CTX_RX_PILL_SHIFT: f32 = 102.0
+priv const CTX_RX_PILL_TOTAL_H: f32 = CTX_RX_PILL_H
+priv const CTX_MENU_PILL_GAP: f32 = 10.0
+priv const CTX_SEP_SLOT_GAP: f32 = 2.0
 priv const CTX_SUBMENU_GAP: f32 = 4.0
 priv const CTX_SUBMENU_W: f32 = 212.0
-priv const CTX_SUBMENU_ROW_H: f32 = 30.0
+priv const CTX_SUBMENU_ROW_H: f32 = 32.0
 priv const CTX_AVATAR_SIZE: f32 = 16.0
 priv const CTX_AVATAR_STEP: f32 = 8.0
 priv const CTX_MAX_AVATARS: u64 = 3
 priv const CTX_SUB_AVATAR_SIZE: f32 = 20.0
 
-/// macOS system accent blue (`NSColor.controlAccentColor`): `#0A84FF` dark, `#007AFF` light.
-priv fn ctx_accent_blue(t: DesignTokens) -> ui.Color {
-    if t.dark {
-        ui.Color.from_rgb(0x0a84ffu32, 1.0)
-    } else {
-        ui.Color.from_rgb(0x007affu32, 1.0)
+/// Overlay-native macOS popover geometry: `184pt` wide, `32pt` rows, `13pt` corner radius,
+/// `1pt` inset dividers, with the shared Liquid Glass frost and specular rim enabled.
+priv fn ctx_overlay_metrics(platform: PlatformStyle) -> CtxMenuMetrics {
+    match platform {
+        .MacOs => CtxMenuMetrics {
+            width: CTX_MSG_MENU_W
+            pad: 5.0
+            row_h: 32.0
+            row_radius: 8.0
+            menu_radius: 13.0
+            label_pt: 13.0
+            icon_pt: 15.5
+            icon_box: 17.0
+            hairline: 1.0
+            frost: 0.86
+            accent_hover: true
+            glass_rim: true
+        }
+        _ => ctx_menu_metrics(platform)
     }
 }
 
-/// macOS system red used for destructive menu rows (`#FF453A`).
-priv fn ctx_delete_red() -> ui.Color {
-    ui.Color.from_rgb(0xff453au32, 1.0)
+/// Total menu card height for `items`, including the inset divider slots between groups.
+priv fn ctx_overlay_height(items: Vec<CtxMenuItem>, m: CtxMenuMetrics) -> f32 {
+    let h = m.pad * 2.0
+    for i in 0..items.len() {
+        h += m.row_h
+        if i > 0 && items[i].group != items[i - 1].group {
+            h += m.hairline + CTX_SEP_SLOT_GAP * 2.0
+        }
+    }
+    h
+}
+
+/// Right-aligned native shortcut hint for rows that have one.
+priv fn ctx_item_shortcut(item: CtxMenuItem) -> str {
+    match item.label {
+        "Reply" => "⌘R"
+        "Copy Text" => "⌘C"
+        _ => ""
+    }
+}
+
+/// Native context-menu hover accent with white ink: `#2B73E6` dark, palette accent in light mode.
+priv fn ctx_accent_blue(t: DesignTokens) -> ui.Color {
+    if t.dark {
+        ui.Color.from_rgb(0x2b73e6u32, 1.0)
+    } else {
+        t.colors.accent
+    }
+}
+
+/// Destructive menu row ink: `#FF453A` on dark menus, AA-compliant palette danger in light mode.
+priv fn ctx_delete_red(t: DesignTokens) -> ui.Color {
+    if t.dark {
+        ui.Color.from_rgb(0xff453au32, 1.0)
+    } else {
+        t.colors.danger
+    }
 }
 
 priv fn ctx_on_accent() -> ui.Color {
     ui.Color.from_rgb(0xffffffu32, 1.0)
 }
 
+/// Crisp `1px` native popover border `#34383D` in dark mode, hairline black in light mode.
 priv fn ctx_menu_border(t: DesignTokens) -> ui.Color {
     if t.dark {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+        ui.Color.from_rgb(0x34383du32, 1.0)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.14)
+    }
+}
+
+/// Thin inset menu divider `#2B3036` in dark mode, hairline black in light mode.
+priv fn ctx_hairline(t: DesignTokens) -> ui.Color {
+    if t.dark {
+        ui.Color.from_rgb(0x2b3036u32, 1.0)
     } else {
         ui.Color.srgb(0u8, 0u8, 0u8, 0.10)
     }
 }
 
-/// Native `0.5pt` menu separator hairline.
-priv fn ctx_hairline(t: DesignTokens) -> ui.Color {
+priv fn ctx_shortcut_ink(t: DesignTokens) -> ui.Color {
     if t.dark {
-        ui.Color.srgb(255u8, 255u8, 255u8, 0.13)
+        ui.Color.from_rgb(0x8b949eu32, 1.0)
     } else {
-        ui.Color.srgb(0u8, 0u8, 0u8, 0.09)
+        t.colors.text_secondary
+    }
+}
+
+priv fn ctx_pill_fill(t: DesignTokens, m: CtxMenuMetrics) -> ui.Color {
+    if m.frost > 0.0 {
+        if t.dark {
+            ui.Color.srgb(28u8, 32u8, 37u8, 0.76)
+        } else {
+            ui.Color.srgb(250u8, 251u8, 253u8, 0.84)
+        }
+    } else if t.dark {
+        ui.Color.from_rgb(0x1b1e21u32, 1.0)
+    } else {
+        ui.Color.srgb(252u8, 253u8, 255u8, 0.97)
+    }
+}
+
+priv fn ctx_expand_circle_fill(t: DesignTokens) -> ui.Color {
+    if t.dark {
+        ui.Color.from_rgb(0x2f3338u32, 1.0)
+    } else {
+        ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
     }
 }
 
@@ -2484,31 +3040,33 @@ priv fn ctx_neutral_pressed(t: DesignTokens) -> ui.Color {
     }
 }
 
-/// Slightly more opaque variant of the frosted menu fill used by the readers submenu.
+/// Translucent Liquid Glass popover fill for the Seen-by submenu; non-glass platforms keep
+/// their opaque native surface.
 priv fn ctx_submenu_fill(t: DesignTokens, m: CtxMenuMetrics) -> ui.Color {
     if m.frost > 0.0 {
         if t.dark {
-            ui.Color.srgb(30u8, 34u8, 42u8, 0.82)
+            ui.Color.srgb(26u8, 30u8, 34u8, 0.82)
         } else {
-            ui.Color.srgb(250u8, 250u8, 252u8, 0.86)
+            ui.Color.srgb(250u8, 251u8, 253u8, 0.88)
         }
     } else if t.dark {
-        ui.Color.srgb(43u8, 43u8, 43u8, 0.98)
+        ui.Color.from_rgb(0x1a1e21u32, 1.0)
     } else {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.98)
     }
 }
 
-/// Translucent Liquid Glass menu fill: frosted dark glass on macOS, opaque popover cards elsewhere.
+/// Translucent Liquid Glass popover fill for the context menu card; non-glass platforms keep
+/// their opaque native surface.
 priv fn ctx_glass_fill(t: DesignTokens, m: CtxMenuMetrics) -> ui.Color {
     if m.frost > 0.0 {
         if t.dark {
-            ui.Color.srgb(30u8, 34u8, 42u8, 0.76)
+            ui.Color.srgb(26u8, 30u8, 34u8, 0.78)
         } else {
-            ui.Color.srgb(250u8, 250u8, 252u8, 0.80)
+            ui.Color.srgb(250u8, 251u8, 253u8, 0.84)
         }
     } else if t.dark {
-        ui.Color.srgb(43u8, 43u8, 43u8, 0.98)
+        ui.Color.from_rgb(0x1a1e21u32, 1.0)
     } else {
         ui.Color.srgb(255u8, 255u8, 255u8, 0.98)
     }
@@ -2545,7 +3103,7 @@ priv fn ctx_menu_origin(anchor_x: f32, anchor_y: f32, menu_w: f32, menu_h: f32, 
 }
 
 priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>) {
-    let m = ctx_menu_metrics(s.platform)
+    let m = ctx_overlay_metrics(s.platform)
     let menu_open = !(s.rich.context_menu is ContextMenuState.None)
     let place_opt: Option<CtxMenuPlacement> = match s.rich.context_menu {
         ContextMenuState.None => Option<CtxMenuPlacement>.None
@@ -2554,8 +3112,15 @@ priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<A
             if items.is_empty() {
                 Option<CtxMenuPlacement>.None
             } else {
-                let menu_h = ctx_menu_height(items, m) + CTX_RX_PILL_TOTAL_H + CTX_MENU_PILL_GAP
-                .Some(ctx_menu_origin(anchor_x, anchor_y, CTX_MSG_MENU_W, menu_h, v.width(), v.height()))
+                let menu_h = ctx_overlay_height(items, m)
+                let box_h = CTX_RX_PILL_TOTAL_H + CTX_MENU_PILL_GAP + menu_h
+                let box = ctx_menu_origin(anchor_x, anchor_y, CTX_RX_PILL_W, box_h, v.width(), v.height())
+                Option<CtxMenuPlacement>.Some(CtxMenuPlacement {
+                    left: box.left + CTX_RX_PILL_SHIFT
+                    top: box.top
+                    anchor_x: box.anchor_x
+                    anchor_y: box.anchor_y
+                })
             }
         }
         ContextMenuState.ChatMenu { chat_id, anchor_x, anchor_y } => {
@@ -2563,11 +3128,18 @@ priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<A
             if items.is_empty() {
                 Option<CtxMenuPlacement>.None
             } else {
-                Option<CtxMenuPlacement>.Some(ctx_menu_origin(anchor_x, anchor_y, CTX_CHAT_MENU_W, CTX_CHAT_MENU_H, v.width(), v.height()))
+                let menu_h = ctx_overlay_height(items, m)
+                Option<CtxMenuPlacement>.Some(ctx_menu_origin(anchor_x, anchor_y, m.width, menu_h, v.width(), v.height()))
             }
         }
     }
     let place = place_opt ?? CtxMenuPlacement { left: 0.0, top: 0.0, anchor_x: 0.5, anchor_y: 0.5 }
+    let menu_top = match s.rich.context_menu {
+        ContextMenuState.MessageMenu { chat_id: _, message_id: _, anchor_x: _, anchor_y: _ } => {
+            place.top + CTX_RX_PILL_TOTAL_H + CTX_MENU_PILL_GAP
+        }
+        _ => place.top
+    }
     let scrim_wrap_st = v.style(ui.Style {
         overlay: true
         blocks_input: false
@@ -2594,8 +3166,7 @@ priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<A
             style: scrim_wrap_st
             w: .Fill
             h: .Fill
-            pad: ui.Insets { left: place.left, top: place.top, right: 0.0, bottom: 0.0 }
-            gap: CTX_MENU_PILL_GAP
+            pad: ui.Insets { left: place.left, top: menu_top, right: 0.0, bottom: 0.0 }
         }) { mut v =>
             match s.rich.context_menu {
                 ContextMenuState.None => {}
@@ -2603,9 +3174,7 @@ priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<A
                     let items = message_menu_items(s, chat_id, message_id)
                     if !items.is_empty() {
                         let menu_st = ctx_menu_surface(mut v, t, m, place)
-                        let rx_st = ctx_rx_pill_style(mut v, t, m)
                         let highlighted = menu_highlight_index(s.rich)
-                        ctx_reaction_pill(mut v, t, m, rx_st, chat_id, message_id)
                         v.col("ctx_menu", ui.Box {
                             style: menu_st
                             w: .Fixed { pt: m.width }
@@ -2643,6 +3212,28 @@ priv fn draw_context_menu_overlay(s: AppState, t: DesignTokens, mut v: ui.View<A
                 }
             }
         }
+        // Wide quick-reaction capsule sits above the menu card, overhanging it to the left.
+        if menu_open {
+            match s.rich.context_menu {
+                ContextMenuState.MessageMenu { chat_id, message_id, anchor_x: _, anchor_y: _ } => {
+                    let items = message_menu_items(s, chat_id, message_id)
+                    if !items.is_empty() {
+                        let rx_st = ctx_rx_pill_style(mut v, t, m)
+                        let raw_left = place.left - CTX_RX_PILL_SHIFT
+                        let pill_left = if raw_left < CTX_MENU_EDGE_MARGIN { CTX_MENU_EDGE_MARGIN } else { raw_left }
+                        v.col("ctx_rx_anchor", ui.Box {
+                            style: scrim_wrap_st
+                            w: .Fill
+                            h: .Fill
+                            pad: ui.Insets { left: pill_left, top: place.top, right: 0.0, bottom: 0.0 }
+                        }) { mut v =>
+                            ctx_reaction_pill(mut v, t, m, rx_st, chat_id, message_id)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if menu_open {
             match s.rich.context_menu {
                 ContextMenuState.MessageMenu { chat_id, message_id, anchor_x: _, anchor_y: _ } => {
@@ -2670,28 +3261,30 @@ priv fn ctx_menu_keys(mut v: ui.View<AppMsg>) {
     v.key(ui.KeyIn.Escape, ui.Mods {}, AppMsg.CloseContextMenu)
 }
 
-/// Liquid Glass menu card: translucent frosted surface, Tahoe rim, squircle corners, deep shadow.
+/// Native macOS popover card: opaque `#1A1E21` dark surface, crisp `#34383D` border, `13pt`
+/// squircle corners and a deep shadow. Light mode keeps the frosted white glass surface.
 priv fn ctx_menu_surface(
     mut v: ui.View<AppMsg>,
     t: DesignTokens,
     m: CtxMenuMetrics,
     place: CtxMenuPlacement,
 ) -> ui.StyleId {
-    let border_col = if m.glass_rim { tahoe_glass_border(t) } else { ctx_menu_border(t) }
+    let use_glass = m.glass_rim
+    let border_col = if use_glass { tahoe_glass_border(t) } else { ctx_menu_border(t) }
     let base = ui.Style {
         bg: .Some(ctx_glass_fill(t, m))
-        border_w: m.hairline
+        border_w: if use_glass { if t.dark { 0.75 } else { 0.85 } } else { m.hairline }
         border: .Some(border_col)
         corners: ui.CornerShape.Squircle
         radius: m.menu_radius
         pad: ui.Insets.all(m.pad)
         overlay: true
         blocks_input: true
-        frost: m.frost
-        glass: if m.glass_rim { ui.Glass.Surface } else { ui.Glass.Flat }
+        frost: if use_glass { m.frost } else { 0.0 }
+        glass: if use_glass { ui.Glass.Surface } else { ui.Glass.Flat }
         shadow_blur: 18.0
         shadow_dy: 12.0
-        shadow_alpha: 0.48
+        shadow_alpha: if t.dark { 0.48 } else { 0.16 }
         scale: 1.0
         anchor_x: place.anchor_x
         anchor_y: place.anchor_y
@@ -2700,7 +3293,7 @@ priv fn ctx_menu_surface(
         enter_dy: 3.0
         transition: ui.Transition.Curve(motion.Spring { duration: 0.12, bounce: 0.0 })
     }
-    if m.glass_rim {
+    if use_glass {
         v.style(ui.Style {
             glass_rim: .Some(tahoe_surface_rim(t))
             ..base
@@ -2710,28 +3303,29 @@ priv fn ctx_menu_surface(
     }
 }
 
-/// Slightly more opaque frosted surface for the Seen-by submenu so chat text behind it stays quiet.
+/// Matching `#1A1E21` popover surface for the Seen-by readers submenu.
 priv fn ctx_submenu_surface(
     mut v: ui.View<AppMsg>,
     t: DesignTokens,
     m: CtxMenuMetrics,
     place: CtxMenuPlacement,
 ) -> ui.StyleId {
-    let border_col = if m.glass_rim { tahoe_glass_border(t) } else { ctx_menu_border(t) }
+    let use_glass = m.glass_rim
+    let border_col = if use_glass { tahoe_glass_border(t) } else { ctx_menu_border(t) }
     let base = ui.Style {
         bg: .Some(ctx_submenu_fill(t, m))
-        border_w: m.hairline
+        border_w: if use_glass { if t.dark { 0.75 } else { 0.85 } } else { m.hairline }
         border: .Some(border_col)
         corners: ui.CornerShape.Squircle
         radius: m.menu_radius
         pad: ui.Insets.all(m.pad)
         overlay: true
         blocks_input: true
-        frost: m.frost
-        glass: if m.glass_rim { ui.Glass.Surface } else { ui.Glass.Flat }
+        frost: if use_glass { m.frost } else { 0.0 }
+        glass: if use_glass { ui.Glass.Surface } else { ui.Glass.Flat }
         shadow_blur: 18.0
         shadow_dy: 12.0
-        shadow_alpha: 0.48
+        shadow_alpha: if t.dark { 0.48 } else { 0.16 }
         scale: 1.0
         anchor_x: place.anchor_x
         anchor_y: place.anchor_y
@@ -2740,7 +3334,7 @@ priv fn ctx_submenu_surface(
         enter_dy: 3.0
         transition: ui.Transition.Curve(motion.Spring { duration: 0.12, bounce: 0.0 })
     }
-    if m.glass_rim {
+    if use_glass {
         v.style(ui.Style {
             glass_rim: .Some(tahoe_surface_rim(t))
             ..base
@@ -2750,29 +3344,30 @@ priv fn ctx_submenu_surface(
     }
 }
 
-/// Floating capsule that holds the quick reactions above the menu card.
+/// Floating quick-reaction capsule above the menu card: dark `#1B1E21` glass, `#34383D` rim.
 priv fn ctx_rx_pill_style(mut v: ui.View<AppMsg>, t: DesignTokens, m: CtxMenuMetrics) -> ui.StyleId {
-    let border_col = if m.glass_rim { tahoe_glass_border(t) } else { ctx_menu_border(t) }
+    let use_glass = m.glass_rim
+    let border_col = if use_glass { tahoe_glass_border(t) } else { ctx_menu_border(t) }
     let base = ui.Style {
-        bg: .Some(ctx_glass_fill(t, m))
-        border_w: m.hairline
+        bg: .Some(ctx_pill_fill(t, m))
+        border_w: if use_glass { if t.dark { 0.75 } else { 0.85 } } else { 1.0 }
         border: .Some(border_col)
         corners: ui.CornerShape.Capsule
-        pad: ui.Insets.xy(6.0, CTX_RX_PILL_PAD)
+        pad: ui.Insets.xy(6.0, 0.0)
         overlay: true
         blocks_input: true
-        frost: m.frost
-        glass: if m.glass_rim { ui.Glass.Pill } else { ui.Glass.Flat }
-        shadow_blur: 18.0
+        frost: if use_glass { m.frost } else { 0.0 }
+        glass: if use_glass { ui.Glass.Pill } else { ui.Glass.Flat }
+        shadow_blur: 16.0
         shadow_dy: 8.0
-        shadow_alpha: 0.36
+        shadow_alpha: if t.dark { 0.40 } else { 0.14 }
         scale: 1.0
         fade_enter: true
         fade_exit: false
         enter_dy: 3.0
         transition: ui.Transition.Curve(motion.Spring { duration: 0.12, bounce: 0.0 })
     }
-    if m.glass_rim {
+    if use_glass {
         v.style(ui.Style {
             glass_rim: .Some(tahoe_pill_rim(t))
             ..base
@@ -2792,22 +3387,30 @@ priv fn ctx_reaction_pill(
 ) {
     v.row("ctx_rx", ui.Box {
         style: st
-        w: .Fixed { pt: m.width }
+        w: .Fixed { pt: CTX_RX_PILL_W }
         h: .Fixed { pt: CTX_RX_PILL_H }
         gap: 2.0
-        justify: .SpaceEvenly
+        pad: ui.Insets.xy(6.0, 0.0)
+        justify: .Center
         align: .Center
     }) { mut v =>
-        ctx_rx_btn(mut v, "rx_up", "👍", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "👍" })
-        ctx_rx_btn(mut v, "rx_heart", "❤️", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "❤️" })
-        ctx_rx_btn(mut v, "rx_fire", "🔥", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "🔥" })
-        ctx_rx_btn(mut v, "rx_joy", "😂", t, AppMsg.ToggleReaction { chat_id, message_id, emoji: "😂" })
+        let reactions: Vec<str> = ["🥲", "❤️", "😆", "👍", "😌", "😮", "💩"]
+        for i in 0..reactions.len() {
+            let em = reactions[i].clone()
+            let em_for_click = em.clone()
+            ctx_rx_btn(mut v, "rx_${i}", em, t, AppMsg.ToggleReaction {
+                chat_id
+                message_id
+                emoji: move em_for_click
+            })
+        }
+        ctx_rx_expand(mut v, t)
     }
 }
 
 priv fn ctx_rx_btn(mut v: ui.View<AppMsg>, key: str, emoji: str, t: DesignTokens, move msg: AppMsg) {
     let hover = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.12) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.08) }
-    let pressed = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.18) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.12) }
+    let pressed = if t.dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.16) } else { ui.Color.srgb(0u8, 0u8, 0u8, 0.12) }
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
         hover_bg: .Some(hover)
@@ -2828,9 +3431,43 @@ priv fn ctx_rx_btn(mut v: ui.View<AppMsg>, key: str, emoji: str, t: DesignTokens
         v.on_click(move msg)
         let lbl_st = v.style(ui.Style {
             color: .Some(t.colors.text_primary)
-            font: ui.Font.aligned(17.0, ui.FACE_REGULAR, .Center)
+            font: ui.Font.aligned(24.0, ui.FACE_REGULAR, .Center)
         })
-        v.text_box("e", emoji, .Fixed { pt: 34.0 }, .Fixed { pt: 24.0 }, lbl_st)
+        v.text_box("e", emoji, .Fixed { pt: 36.0 }, .Fixed { pt: 28.0 }, lbl_st)
+    }
+}
+
+/// Circular `28pt` expand affordance at the trailing edge of the quick-reaction capsule.
+priv fn ctx_rx_expand(mut v: ui.View<AppMsg>, t: DesignTokens) {
+    let fill = ctx_expand_circle_fill(t)
+    let st = v.style(ui.Style {
+        bg: .Some(fill)
+        corners: ui.CornerShape.Circle
+        overlay: true
+    })
+    let ink = if t.dark { ui.Color.from_rgb(0xd5dce3u32, 1.0) } else { t.colors.text_primary }
+    v.row("rx_expand", ui.Box {
+        style: st
+        w: .Fixed { pt: 28.0 }
+        h: .Fixed { pt: 28.0 }
+        justify: .Center
+        align: .Center
+    }) { mut v =>
+        if t.platform is .MacOs {
+            let ico_st = v.style(ui.Style { color: .Some(ink) })
+            v.icon_styled("chev", "chevron.down", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec {
+                kind: ui.IconKind.Symbol
+                weight: 2u8
+                pt_size: 11.0
+                tint: ui.IconTint.StyleInk
+            }, ico_st)
+        } else {
+            let fb_st = v.style(ui.Style {
+                color: .Some(ink)
+                font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+            })
+            v.text_box("fb", "⌄", .Fixed { pt: 16.0 }, .Fixed { pt: 14.0 }, fb_st)
+        }
     }
 }
 
@@ -2845,7 +3482,7 @@ priv fn ctx_menu_row(
     t: DesignTokens,
     m: CtxMenuMetrics,
 ) {
-    let ink = if item.danger { ctx_delete_red() } else { t.colors.text_primary }
+    let ink = if item.danger { ctx_delete_red(t) } else { t.colors.text_primary }
     let active_ink = if m.accent_hover { ctx_on_accent() } else { ink }
     let hover_fill = if m.accent_hover { ctx_accent_blue(t) } else { ctx_neutral_hover(t) }
     let pressed_fill = if m.accent_hover { ctx_accent_blue(t) } else { ctx_neutral_pressed(t) }
@@ -2856,7 +3493,7 @@ priv fn ctx_menu_row(
         pressed_opacity: .Some(0.85)
         corners: ui.CornerShape.Squircle
         radius: m.row_radius
-        pad: ui.Insets.xy(10.0, 0.0)
+        pad: ui.Insets.xy(12.0, 0.0)
         overlay: true
         transition: ui.Transition.Curve(motion.INSTANT.enter)
     })
@@ -2871,9 +3508,11 @@ priv fn ctx_menu_row(
         text_trim: .Cap
     })
     let chev_st = v.style(ui.Style {
-        color: .Some(if highlighted { active_ink } else { t.colors.text_secondary })
+        color: .Some(if highlighted { active_ink } else { ctx_shortcut_ink(t) })
         hover_color: .Some(active_ink)
     })
+    let shortcut = ctx_item_shortcut(item)
+    let has_shortcut = !shortcut.is_empty() && !item.has_submenu
     let action = item.action.clone()
     let label = item.label.clone()
     let symbol = item.symbol.clone()
@@ -2902,12 +3541,19 @@ priv fn ctx_menu_row(
             v.spacer("gap", .Fill, .Hug)
         }
         if has_submenu {
-            v.icon_styled("chev", "chevron.right", ui.Size { w: 11.0, h: 11.0 }, ui.IconSpec {
+            v.icon_styled("chev", "chevron.right", ui.Size { w: 12.0, h: 12.0 }, ui.IconSpec {
                 kind: ui.IconKind.Symbol
                 weight: 2u8
-                pt_size: 11.0
+                pt_size: 11.5
                 tint: ui.IconTint.StyleInk
             }, chev_st)
+        } else if has_shortcut {
+            let sc_st = v.style(ui.Style {
+                color: .Some(if highlighted { active_ink } else { ctx_shortcut_ink(t) })
+                hover_color: .Some(active_ink)
+                font: ui.Font.sized(m.label_pt, ui.FACE_REGULAR)
+            })
+            v.text_box("sc", shortcut, .Hug, .Hug, sc_st)
         }
     }
     if has_submenu {
@@ -3073,10 +3719,11 @@ priv fn ctx_menu_sep(mut v: ui.View<AppMsg>, key: str, t: DesignTokens, m: CtxMe
         overlay: true
         transition: ui.Transition.Snap
     })
+    // Inset `10pt` from the card edges: `5pt` card pad plus `5pt` separator pad.
     v.row(key, ui.Box {
         w: .Fill
         h: .Hug
-        pad: ui.Insets.xy(0.0, 3.0)
+        pad: ui.Insets { left: 5.0, top: CTX_SEP_SLOT_GAP, right: 5.0, bottom: CTX_SEP_SLOT_GAP }
     }) { mut v =>
         v.rect("line", ui.Box { style: sep_st, w: .Fill, h: .Fixed { pt: m.hairline } })
     }
@@ -3126,7 +3773,6 @@ priv fn draw_load_older_pill(mut v: ui.View<AppMsg>, loading_hist: bool, t: Desi
     }
     let pill_st = v.style(ui.Style {
         bg: .Some(pill_bg)
-        hover_bg: .Some(p.surface_hover)
         pressed_bg: .Some(p.surface_pressed)
         border_w: HAIRLINE
         border: .Some(p.border)
@@ -3187,42 +3833,11 @@ priv fn draw_empty_messages(s: AppState, t: DesignTokens, mut v: ui.View<AppMsg>
     }
 }
 
-priv fn draw_message_reactions_row(
-    s: AppState,
-    chat_id: i64,
-    cur: Message,
-    t: DesignTokens,
-    mut v: ui.View<AppMsg>,
-) {
-    let rx = message_reactions(s.rich, cur.id)
-    if rx.is_empty() {
-        return
-    }
-    let rx_emojis: Vec<str> = []
-    let rx_counts: Vec<i64> = []
-    let rx_chosens: Vec<bool> = []
-    for ri in 0..rx.len() {
-        rx_emojis.push(rx[ri].emoji.clone())
-        rx_counts.push(rx[ri].count)
-        rx_chosens.push(rx[ri].chosen)
-    }
-    let mid_cap = cur.id
-    v.row("rx_wrap_${cur.id}", ui.Box {
-        w: .Fill
-        h: .Hug
-        pad: ui.Insets { left: SPACE_LG, top: 2.0, right: SPACE_LG, bottom: 2.0 }
-    }) { mut v =>
-        reaction_row(mut v, "rx_${cur.id}", rx_emojis, rx_counts, rx_chosens, cur.is_outgoing, t) { emoji =>
-            AppMsg.ToggleReaction {
-                chat_id,
-                message_id: mid_cap,
-                emoji: emoji.clone(),
-            }
-        }
-    }
-}
-
 priv fn chat_has_group_senders(s: AppState, chat: Chat, msgs: Vec<Message>) -> bool {
+    // Broadcast channels and 1:1 chats never draw a left avatar column beside messages.
+    if chat.chat_kind is ChatKind.Channel || chat.chat_kind is ChatKind.Private {
+        return false
+    }
     for i in 0..msgs.len() {
         if !msgs[i].is_outgoing {
             let sender = resolve_sender_name(s, msgs[i])

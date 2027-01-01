@@ -219,6 +219,88 @@ pub fn next_picker_thumb_downloads(mut store: PickerStore, limit: u64) -> Vec<i6
     out
 }
 
+/// Returns deduplicated file IDs of picker thumbnails currently mounted in the open popover.
+/// Capped so the picker never consumes the whole media GPU pool.
+pub fn active_picker_thumb_file_ids(store: PickerStore) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let seen: Set<i64> = Set.new()
+    match store.active_tab {
+        PickerTab.Stickers => {
+            if !store.search_query.trim().is_empty() {
+                picker_collect_sticker_thumbs(store.search_stickers, mut seen, mut out)
+            } else if store.active_sticker_pack == 0 {
+                picker_collect_sticker_thumbs(store.recent_stickers, mut seen, mut out)
+            } else if store.active_sticker_pack == -1 {
+                picker_collect_sticker_thumbs(store.favorite_stickers, mut seen, mut out)
+            } else {
+                for i in 0..store.sticker_sets.len() {
+                    if store.sticker_sets[i].id == store.active_sticker_pack {
+                        picker_collect_sticker_thumbs(store.sticker_sets[i].stickers, mut seen, mut out)
+                        break
+                    }
+                }
+            }
+            picker_collect_set_covers(store, mut seen, mut out)
+            picker_collect_sticker_thumbs(store.recent_stickers, mut seen, mut out)
+            picker_collect_sticker_thumbs(store.favorite_stickers, mut seen, mut out)
+            for i in 0..store.sticker_sets.len() {
+                if out.len() >= PICKER_PROTECTED_THUMB_CAP {
+                    return out
+                }
+                picker_collect_sticker_thumbs(store.sticker_sets[i].stickers, mut seen, mut out)
+            }
+            picker_collect_gif_thumbs(store, mut seen, mut out)
+        }
+        PickerTab.Gifs => {
+            picker_collect_gif_thumbs(store, mut seen, mut out)
+            picker_collect_sticker_thumbs(store.recent_stickers, mut seen, mut out)
+            picker_collect_set_covers(store, mut seen, mut out)
+        }
+        PickerTab.Emoji => {
+            picker_collect_sticker_thumbs(store.recent_stickers, mut seen, mut out)
+            picker_collect_set_covers(store, mut seen, mut out)
+            picker_collect_sticker_thumbs(store.favorite_stickers, mut seen, mut out)
+            picker_collect_gif_thumbs(store, mut seen, mut out)
+        }
+    }
+    out
+}
+
+priv const PICKER_PROTECTED_THUMB_CAP: u64 = 48u64
+
+priv fn picker_protect_id(fid: i64, mut seen: Set<i64>, mut out: Vec<i64>) {
+    if fid > 0 && out.len() < PICKER_PROTECTED_THUMB_CAP && seen.insert(fid) {
+        out.push(fid)
+    }
+}
+
+priv fn picker_collect_sticker_thumbs(list: Vec<PickerSticker>, mut seen: Set<i64>, mut out: Vec<i64>) {
+    for i in 0..list.len() {
+        if out.len() >= PICKER_PROTECTED_THUMB_CAP {
+            return
+        }
+        picker_protect_id(list[i].thumb_file_id, mut seen, mut out)
+    }
+}
+
+priv fn picker_collect_set_covers(store: PickerStore, mut seen: Set<i64>, mut out: Vec<i64>) {
+    for i in 0..store.sticker_sets.len() {
+        if out.len() >= PICKER_PROTECTED_THUMB_CAP {
+            return
+        }
+        picker_protect_id(store.sticker_sets[i].thumb_file_id, mut seen, mut out)
+    }
+}
+
+priv fn picker_collect_gif_thumbs(store: PickerStore, mut seen: Set<i64>, mut out: Vec<i64>) {
+    for i in 0..store.saved_gifs.len() {
+        if out.len() >= PICKER_PROTECTED_THUMB_CAP {
+            return
+        }
+        picker_protect_id(store.saved_gifs[i].thumb_file_id, mut seen, mut out)
+    }
+}
+
 pub fn emoji_catalog() -> Vec<EmojiCategory> {
     [
         EmojiCategory {

@@ -144,6 +144,9 @@ pub struct BubbleMeta {
     entities: Vec<MessageEntity> = []
     link_preview: Option<LinkPreviewData> = .None
     link_preview_thumb_raw_id: u32 = 0u32
+    reactions: Vec<ReactionBadge> = []
+    view_count: i64 = 0
+    footer_signature: str = ""
 }
 
 /// Subtle tinted capsule badge for group/channel sender labels (e.g. `owner`, `admin`, custom title, `bot`).
@@ -163,7 +166,7 @@ pub fn sender_badge_pill<Msg>(
     } else {
         if t.dark { ui.Color.from_rgb(0x52c46au32, 1.0) } else { t.colors.success }
     }
-    let bg_alpha: f32 = if t.dark { 0.16 } else { 0.12 }
+    let bg_alpha: f32 = if t.dark { 0.16 } else { 0.11 }
     let pill_st = v.style(ui.Style {
         bg: .Some(tint.with_alpha(bg_alpha))
         corners: ui.CornerShape.Rounded
@@ -199,7 +202,6 @@ pub fn chat_row<Msg>(
     let p = t.colors
     let selected = meta.selected
     let row_bg = if selected { p.surface_selected } else { ui.Color.clear() }
-    let row_hover = if selected { p.surface_selected } else { p.surface_hover }
     let row_pressed = if selected { p.surface_selected } else { p.surface_pressed }
     let title_color = if selected { p.selected_text } else { p.text_primary }
     let preview_color = if selected { p.selected_meta } else { p.text_secondary }
@@ -207,7 +209,6 @@ pub fn chat_row<Msg>(
 
     let row_st = v.style(ui.Style {
         bg: .Some(row_bg)
-        hover_bg: .Some(row_hover)
         pressed_bg: .Some(row_pressed)
         corners: t.corner_shape
         radius: t.row_radius
@@ -330,22 +331,18 @@ pub fn chat_row<Msg>(
                 }
 
                 if chat.unread_count > 0 {
-                    let muted_bg = if t.dark {
-                        ui.Color.srgb(110u8, 114u8, 122u8, 1.0)
-                    } else {
-                        ui.Color.srgb(172u8, 176u8, 184u8, 1.0)
-                    }
-                    let badge_bg = if selected && t.selected_row_accent_fill {
+                    let muted = muted_badge_colors(t, selected)
+                    let badge_bg = if meta.is_muted {
+                        muted.bg
+                    } else if selected && t.selected_row_accent_fill {
                         p.unread_selected_bg
-                    } else if meta.is_muted {
-                        muted_bg
                     } else {
                         p.unread_bg
                     }
-                    let badge_fg = if selected && t.selected_row_accent_fill {
+                    let badge_fg = if meta.is_muted {
+                        muted.fg
+                    } else if selected && t.selected_row_accent_fill {
                         p.unread_selected_text
-                    } else if meta.is_muted {
-                        ui.Color.from_rgb(0xffffffu32, 1.0)
                     } else {
                         p.unread_text
                     }
@@ -373,9 +370,17 @@ pub fn chat_row<Msg>(
     }
 }
 
+/// Secondary tap inside a message bubble body: copying code text or toggling a reaction pill.
+@derive(Copy)
+priv enum BubbleTap {
+    CopyCode
+    ToggleReaction
+}
+
 /// Left-aligned incoming or right-aligned outgoing message bubble with platform-tuned
 /// grouped corner radii, optional inline quoted reply, inline photo/media, and read receipts.
-pub fn message_bubble<Msg>(
+/// Legacy entry point without a reaction toggle callback; existing callers leave `meta.reactions` empty.
+priv fn message_bubble<Msg>(
     mut v: ui.View<Msg>,
     msg: Message,
     meta: BubbleMeta,
@@ -386,6 +391,65 @@ pub fn message_bubble<Msg>(
     move on_open_media: Option<Msg>,
     on_open_url: |str| -> Msg,
     on_copy_code: |str| -> Msg,
+) {
+    // Legacy callers never populate `meta.reactions`, so reaction toggles never fire here.
+    message_bubble_impl(
+        mut v,
+        msg,
+        meta,
+        t,
+        move on_click,
+        move on_jump_reply,
+        move on_open_photo,
+        move on_open_media,
+        on_open_url,
+        { text, _tap => on_copy_code(text) },
+    )
+}
+
+/// Message bubble with in-bubble reaction pills, view counts, and channel author signature.
+/// Reaction clicks emit `on_toggle_reaction(emoji)`.
+pub fn message_bubble_with_reactions<Msg>(
+    mut v: ui.View<Msg>,
+    msg: Message,
+    meta: BubbleMeta,
+    t: DesignTokens,
+    move on_click: Msg,
+    move on_jump_reply: Option<Msg>,
+    move on_open_photo: Option<Msg>,
+    move on_open_media: Option<Msg>,
+    on_open_url: |str| -> Msg,
+    on_copy_code: |str| -> Msg,
+    on_toggle_reaction: |str| -> Msg,
+) {
+    message_bubble_impl(
+        mut v,
+        msg,
+        meta,
+        t,
+        move on_click,
+        move on_jump_reply,
+        move on_open_photo,
+        move on_open_media,
+        on_open_url,
+        { text, tap => match tap {
+            BubbleTap.CopyCode => on_copy_code(text)
+            BubbleTap.ToggleReaction => on_toggle_reaction(text)
+        } },
+    )
+}
+
+priv fn message_bubble_impl<Msg>(
+    mut v: ui.View<Msg>,
+    msg: Message,
+    meta: BubbleMeta,
+    t: DesignTokens,
+    move on_click: Msg,
+    move on_jump_reply: Option<Msg>,
+    move on_open_photo: Option<Msg>,
+    move on_open_media: Option<Msg>,
+    on_open_url: |str| -> Msg,
+    on_secondary: |str, BubbleTap| -> Msg,
 ) {
     let p = t.colors
     let grouped_with_prev = meta.grouped_with_prev
@@ -413,6 +477,7 @@ pub fn message_bubble<Msg>(
             ui.CornerRadii.new(outer, outer, outer, inner)
         }
     }
+    let outer_radii: [f32; 4] = radii.to_array()
 
     let row_st = v.style(ui.Style {
         pad: ui.Insets { left: SPACE_LG, top: top_pad, right: SPACE_LG, bottom: 2.0 }
@@ -428,15 +493,42 @@ pub fn message_bubble<Msg>(
     }
     let has_badge = !meta.sender_badge.trim().is_empty()
     let show_sender = !msg.is_outgoing && !grouped_with_prev && (!msg.sender_name.is_empty() || has_badge)
+    let show_body_text = !msg.text.is_empty() && !(meta.has_media && is_redundant_media_label(msg.text))
+    let has_reply = !meta.reply_snippet.trim().is_empty()
     let has_newlines = msg.text.contains("\n") || msg.text.contains("\r")
     let has_links = !meta.links.is_empty() || !meta.entities.is_empty() || meta.link_preview is .Some(_) || text_may_contain_url(msg.text)
+    let has_reaction_footer = !meta.reactions.is_empty()
+    let has_views_or_signature = meta.view_count > 0 || !meta.footer_signature.trim().is_empty()
+    let has_extra_footer = has_reaction_footer || has_views_or_signature
     let use_inline_pill = !msg.text.is_empty()
         && msg.text.len() <= 28
         && !has_newlines
-        && meta.reply_snippet.trim().is_empty()
+        && !has_reply
         && !meta.has_media
         && !has_links
         && !show_sender
+        && !has_extra_footer
+
+    let framed_kind = match meta.media_card {
+        .Some(card) => card.kind.clone(),
+        .None => meta.media_kind.clone(),
+    }
+    let tight_media = meta.has_media && !is_sticker && is_framed_media_kind(framed_kind)
+    let media_at_top = !show_sender && !has_reply
+    let media_at_bottom = !show_body_text && meta.link_preview is .None && !has_extra_footer
+    let float_stamp = tight_media && media_at_bottom
+    let receipt_kind = resolve_receipt(meta.show_receipt && msg.is_outgoing, meta.receipt, meta.is_read)
+    let has_stamp = !ts.is_empty() || !(receipt_kind is .None) || has_views_or_signature
+    let media_w_pt: f32 = match meta.media_card {
+        .Some(card) => media_display_size(card.w_px, card.h_px).w,
+        .None => media_display_size(meta.media_w, meta.media_h).w,
+    }
+    let caption_max_w: f32 = if tight_media {
+        let avail = media_w_pt - 18.0
+        if avail > 40.0 { avail } else { 40.0 }
+    } else {
+        452.0
+    }
 
     v.row(key, ui.Box {
         style: row_st
@@ -459,7 +551,7 @@ pub fn message_bubble<Msg>(
                     sticker_sender_pill(mut v, "sticker_sender", msg.sender_name, sender_color, meta.sender_badge, t)
                 }
 
-                if !meta.reply_snippet.is_empty() {
+                if has_reply {
                     sticker_reply_pill(mut v, "sticker_reply", meta.reply_sender, meta.reply_snippet, p.accent, t, move on_jump_reply)
                 }
 
@@ -507,8 +599,7 @@ pub fn message_bubble<Msg>(
                     text_trim: .Cap
                 })
                 v.text("body", msg.text, body_st)
-                let receipt_kind = resolve_receipt(meta.show_receipt && msg.is_outgoing, meta.receipt, meta.is_read)
-                if !ts.is_empty() || !(receipt_kind is .None) {
+                if has_stamp {
                     let ts_font = ui.Font {
                         size_pt: t.font_meta
                         face: ui.FACE_REGULAR
@@ -533,12 +624,19 @@ pub fn message_bubble<Msg>(
             return
         }
 
+        let bubble_pad = if tight_media {
+            ui.Insets.all(MEDIA_FRAME_INSET)
+        } else {
+            ui.Insets.xy(SPACE_MD, SPACE_SM)
+        }
+        let bubble_gap: f32 = if tight_media { 0.0 } else { 4.0 }
         let bubble_st = v.style(ui.Style {
             bg: .Some(bubble_bg)
             border_w
             border: .Some(border_color)
             radii: .Some(radii)
-            pad: ui.Insets.xy(SPACE_MD, SPACE_SM)
+            corners: if tight_media { ui.CornerShape.Rounded } else { ui.CornerShape.Squircle }
+            pad: bubble_pad
         })
 
         v.col("bubble", ui.Box {
@@ -546,7 +644,7 @@ pub fn message_bubble<Msg>(
             w: .Hug
             h: .Hug
             max_w: 480.0
-            gap: 4.0
+            gap: bubble_gap
         }) { mut v =>
             v.on_click(move on_click)
 
@@ -556,7 +654,28 @@ pub fn message_bubble<Msg>(
                     color: .Some(sender_color)
                     font: ui.Font.sized(t.font_meta + 0.5, ui.FACE_SEMIBOLD)
                 })
-                if has_badge {
+                if tight_media {
+                    let header_pad_st = v.style(ui.Style {
+                        pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 2.0 }
+                    })
+                    v.row("sender_pad", ui.Box {
+                        style: header_pad_st
+                        w: .Fill
+                        h: .Hug
+                        gap: SPACE_SM
+                        justify: .SpaceBetween
+                        align: .Center
+                    }) { mut v =>
+                        if has_badge {
+                            if !msg.sender_name.is_empty() {
+                                v.text("sender", msg.sender_name, sender_st)
+                            }
+                            sender_badge_pill(mut v, "sender_badge", meta.sender_badge, t)
+                        } else {
+                            v.text("sender", msg.sender_name, sender_st)
+                        }
+                    }
+                } else if has_badge {
                     v.row("sender_row", ui.Box {
                         w: .Fill
                         h: .Hug
@@ -574,14 +693,55 @@ pub fn message_bubble<Msg>(
                 }
             }
 
-            if !meta.reply_snippet.is_empty() {
-                reply_quote_inline(mut v, "reply_q", meta.reply_sender, meta.reply_snippet, msg.is_outgoing, t, move on_jump_reply)
+            if has_reply {
+                if tight_media {
+                    let reply_pad_st = v.style(ui.Style {
+                        pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0 }
+                    })
+                    v.row("reply_pad", ui.Box {
+                        style: reply_pad_st
+                        w: .Fill
+                        h: .Hug
+                    }) { mut v =>
+                        reply_quote_inline(mut v, "reply_q", meta.reply_sender, meta.reply_snippet, msg.is_outgoing, t, move on_jump_reply)
+                    }
+                } else {
+                    reply_quote_inline(mut v, "reply_q", meta.reply_sender, meta.reply_snippet, msg.is_outgoing, t, move on_jump_reply)
+                }
             }
 
+            let stamp_handled = false
             if meta.has_media {
                 match meta.media_card {
                     .Some(card) => {
-                        media_content_card(mut v, "media", card, t, move on_open_media)
+                        let card_spec = if supports_inline_media_card_stamp(card.kind) && !show_body_text && meta.link_preview is .None && has_stamp && !has_extra_footer {
+                            stamp_handled = true
+                            MediaCardSpec {
+                                inline_stamp_time: ts.clone()
+                                inline_stamp_receipt: receipt_kind
+                                ..card.clone()
+                            }
+                        } else {
+                            card
+                        }
+                        if tight_media {
+                            media_content_card_framed(
+                                mut v,
+                                "media",
+                                card_spec,
+                                t,
+                                outer_radii,
+                                media_at_top,
+                                media_at_bottom,
+                                tight_media,
+                                float_stamp,
+                                ts,
+                                receipt_kind,
+                                move on_open_media,
+                            )
+                        } else {
+                            media_content_card(mut v, "media", card_spec, t, move on_open_media)
+                        }
                     }
                     .None => {
                         let photo_click: Option<Msg> = if is_photo_media_kind(meta.media_kind) {
@@ -589,42 +749,91 @@ pub fn message_bubble<Msg>(
                         } else {
                             .None
                         }
-                        inline_photo_box(
-                            mut v,
-                            "media",
-                            meta.media_raw_id,
-                            meta.media_w,
-                            meta.media_h,
-                            meta.media_kind,
-                            meta.media_file_name,
-                            meta.media_status,
-                            t,
-                            move photo_click,
-                        )
+                        if tight_media {
+                            inline_photo_box_framed(
+                                mut v,
+                                "media",
+                                meta.media_raw_id,
+                                meta.media_w,
+                                meta.media_h,
+                                meta.media_kind,
+                                meta.media_file_name,
+                                meta.media_status,
+                                t,
+                                outer_radii,
+                                media_at_top,
+                                media_at_bottom,
+                                float_stamp,
+                                ts,
+                                receipt_kind,
+                                move photo_click,
+                            )
+                        } else {
+                            inline_photo_box(
+                                mut v,
+                                "media",
+                                meta.media_raw_id,
+                                meta.media_w,
+                                meta.media_h,
+                                meta.media_kind,
+                                meta.media_file_name,
+                                meta.media_status,
+                                t,
+                                move photo_click,
+                            )
+                        }
                     }
                 }
             }
 
-            if !msg.text.is_empty() {
+            if show_body_text {
                 let body_font = ui.Font {
                     size_pt: t.font_body
                     face: ui.FACE_REGULAR
                     line_height: t.font_body * 1.38
                 }
-                inline_rich_message_text(
-                    mut v,
-                    "body",
-                    msg.text,
-                    meta.entities,
-                    meta.links,
-                    body_font,
-                    text_color,
-                    msg.is_outgoing,
-                    452.0,
-                    t,
-                    on_open_url,
-                    on_copy_code,
-                )
+                let caption_pad: ui.Insets = if tight_media {
+                    ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 4.0 }
+                } else {
+                    ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                }
+                if tight_media && has_stamp && meta.link_preview is .None && !has_extra_footer {
+                    stamp_handled = rich_message_with_inline_stamp(
+                        mut v,
+                        "body",
+                        msg.text,
+                        meta.entities.clone(),
+                        meta.links.clone(),
+                        body_font,
+                        text_color,
+                        msg.is_outgoing,
+                        caption_max_w,
+                        caption_pad,
+                        t,
+                        ts,
+                        receipt_kind,
+                        meta_color,
+                        on_open_url,
+                        { text => on_secondary(text, BubbleTap.CopyCode) },
+                    )
+                }
+                if !stamp_handled {
+                    inline_rich_message_text(
+                        mut v,
+                        "body",
+                        msg.text,
+                        meta.entities,
+                        meta.links,
+                        body_font,
+                        text_color,
+                        msg.is_outgoing,
+                        caption_max_w,
+                        caption_pad,
+                        t,
+                        on_open_url,
+                        { text => on_secondary(text, BubbleTap.CopyCode) },
+                    )
+                }
             }
 
             match meta.link_preview {
@@ -643,27 +852,135 @@ pub fn message_bubble<Msg>(
                 .None => {}
             }
 
-            let receipt_kind = resolve_receipt(meta.show_receipt && msg.is_outgoing, meta.receipt, meta.is_read)
-            if !ts.is_empty() || !(receipt_kind is .None) {
-                let ts_font = ui.Font {
-                    size_pt: t.font_meta
-                    face: ui.FACE_REGULAR
-                    align: .Right
-                    tabular_digits: true
+            if has_reaction_footer {
+                let footer_pad = if tight_media {
+                    ui.Insets { left: 9.0, top: 6.0, right: 9.0, bottom: 4.0 }
+                } else {
+                    ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 }
                 }
-                let ts_st = v.style(ui.Style {
-                    color: .Some(meta_color)
-                    font: ts_font
-                    text_trim: .Cap
+                let footer_max_w: f32 = if tight_media {
+                    caption_max_w
+                } else {
+                    480.0 - 22.0
+                }
+                bubble_reactions_footer(
+                    mut v,
+                    meta.reactions.clone(),
+                    msg.is_outgoing,
+                    footer_max_w,
+                    footer_pad,
+                    ts.clone(),
+                    receipt_kind,
+                    meta.view_count,
+                    meta.footer_signature.clone(),
+                    meta_color,
+                    t.font_meta,
+                    t,
+                    { emoji => on_secondary(emoji, BubbleTap.ToggleReaction) },
+                )
+            } else if !(tight_media && media_at_bottom) && has_stamp && !stamp_handled {
+                let time_row_st = v.style(ui.Style {
+                    pad: if tight_media {
+                        ui.Insets { left: 9.0, top: 0.0, right: 9.0, bottom: 4.0 }
+                    } else {
+                        ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                    }
                 })
-                v.row("time_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, justify: .End, align: .Center }) { mut v =>
-                    if !ts.is_empty() {
-                        v.text("time", ts, ts_st)
-                    }
-                    if !(receipt_kind is .None) {
-                        draw_receipt_icon(mut v, "receipt", receipt_kind, meta_color, t.font_meta, t)
+                v.row("time_row", ui.Box {
+                    style: time_row_st
+                    w: .Fill
+                    h: .Hug
+                    gap: 4.0
+                    justify: .End
+                    align: .Center
+                }) { mut v =>
+                    if has_views_or_signature {
+                        rich_message_stamp_with_views_pt(
+                            mut v,
+                            ts,
+                            receipt_kind,
+                            meta.view_count,
+                            meta.footer_signature,
+                            meta_color,
+                            t,
+                            t.font_meta,
+                        )
+                    } else {
+                        let ts_font = ui.Font {
+                            size_pt: t.font_meta
+                            face: ui.FACE_REGULAR
+                            align: .Right
+                            tabular_digits: true
+                        }
+                        let ts_st = v.style(ui.Style {
+                            color: .Some(meta_color)
+                            font: ts_font
+                            text_trim: .Cap
+                        })
+                        if !ts.is_empty() {
+                            v.text("time", ts, ts_st)
+                        }
+                        if !(receipt_kind is .None) {
+                            draw_receipt_icon(mut v, "receipt", receipt_kind, meta_color, t.font_meta, t)
+                        }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Docked full-width `Mute` / `Unmute` bar for read-only channels on Windows and Linux.
+/// A hairline top divider sits above a flat `p.surface` bar with a centered toggle button.
+pub fn channel_bottom_bar<Msg>(
+    mut v: ui.View<Msg>,
+    is_muted: bool,
+    t: DesignTokens,
+    move on_toggle_mute: Msg,
+) {
+    let p = t.colors
+    let bar_st = v.style(ui.Style { bg: .Some(p.surface) })
+    let divider_st = v.style(ui.Style { bg: .Some(p.border) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(p.surface_elevated)
+        hover_bg: .Some(p.surface_hover)
+        pressed_bg: .Some(p.surface_pressed)
+        border_w: HAIRLINE
+        border: .Some(p.border)
+        corners: t.corner_shape
+        radius: t.control_radius
+        pad: ui.Insets.xy(SPACE_XL, 0.0)
+        transition: ui.Transition.Curve(motion.Spring { duration: 0.14, bounce: 0.0 })
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(p.text_primary)
+        font: ui.Font.sized(t.font_body, ui.FACE_SEMIBOLD)
+        text_trim: .Cap
+    })
+    v.col("channel_bottom_bar", ui.Box {
+        style: bar_st
+        w: .Fill
+        h: .Hug
+        min_h: 54.0
+    }) { mut v =>
+        v.rect("channel_bar_div", ui.Box { style: divider_st, w: .Fill, h: .Fixed { pt: HAIRLINE } })
+        v.row("channel_bar_body", ui.Box {
+            w: .Fill
+            h: .Hug
+            min_h: 53.0
+            justify: .Center
+            align: .Center
+        }) { mut v =>
+            v.row("channel_mute_btn", ui.Box {
+                style: btn_st
+                w: .Hug
+                h: .Fixed { pt: 34.0 }
+                justify: .Center
+                align: .Center
+            }) { mut v =>
+                v.on_click(move on_toggle_mute)
+                v.describe_click_label(if is_muted { "Unmute channel" } else { "Mute channel" })
+                v.text("label", if is_muted { "Unmute" } else { "Mute" }, lbl_st)
             }
         }
     }
@@ -725,7 +1042,6 @@ pub fn primary_button<Msg>(
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(p.accent)
-        hover_bg: .Some(p.accent_hover)
         pressed_bg: .Some(p.accent_pressed)
         color: .Some(p.text_on_accent)
         font: ui.Font.aligned(t.font_body, ui.FACE_SEMIBOLD, .Center)
@@ -750,7 +1066,6 @@ pub fn ghost_button<Msg>(
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(p.surface_hover)
         pressed_bg: .Some(p.surface_pressed)
         color: .Some(p.text_primary)
         font: ui.Font.aligned(t.font_meta + 1.0, ui.FACE_MEDIUM, .Center)
@@ -781,7 +1096,6 @@ pub fn icon_toggle_button<Msg>(
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(bg)
-        hover_bg: .Some(p.surface_hover)
         pressed_bg: .Some(p.surface_pressed)
         border_w
         border: .Some(border_color)
@@ -809,7 +1123,6 @@ pub fn sf_symbol_button<Msg>(
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(ui.Color.clear())
-        hover_bg: .Some(p.surface_hover)
         pressed_bg: .Some(p.surface_pressed)
         corners: t.corner_shape
         radius: t.control_radius
@@ -847,7 +1160,6 @@ pub fn sf_send_button<Msg>(
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         bg: .Some(p.accent)
-        hover_bg: .Some(p.accent_hover)
         pressed_bg: .Some(p.accent_pressed)
         corners: ui.CornerShape.Circle
         focus_for: id

@@ -60,6 +60,7 @@ pub struct Chat {
     is_archived: bool = false
     chat_kind: ChatKind = ChatKind.Private
     group_id: i64 = 0
+    can_send_basic_messages: bool = true
 }
 
 @derive(Eq)
@@ -82,6 +83,7 @@ pub struct Message {
     author_signature: str = ""
     sending_state: SendingState = SendingState.Sent
     media_kind: str = ""
+    sender_chat_id: i64 = 0
 }
 
 @derive(Eq)
@@ -172,6 +174,7 @@ pub struct ReactionChip {
     emoji: str = ""
     count: i64 = 0
     is_chosen: bool = false
+    is_paid: bool = false
 }
 
 @derive(Copy, Eq)
@@ -235,6 +238,19 @@ pub struct LinkPreviewData {
     thumb_local_path: str = ""
     thumb_w: i64 = 0
     thumb_h: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct SupergroupRights {
+    can_post: bool = false
+    can_edit: bool = false
+    can_delete: bool = false
+    can_pin: bool = false
+    is_admin_or_creator: bool = false
+    is_member: bool = true
+    is_restricted: bool = false
+    restricted_can_send: bool = true
+    is_banned: bool = false
 }
 
 @derive(Eq)
@@ -358,6 +374,19 @@ pub enum RichTdEvent {
         chat_id: i64
         message_id: i64
         viewers: Vec<MessageViewer>
+    }
+    ChatPermissionsUpdated {
+        chat_id: i64
+        can_send_basic_messages: bool
+    }
+    SupergroupRightsUpdated {
+        group_id: i64
+        rights: SupergroupRights
+    }
+    MessageViewCountUpdated {
+        chat_id: i64
+        message_id: i64
+        view_count: i64
     }
     None
 }
@@ -546,6 +575,57 @@ pub fn is_on_demand_media_kind(kind: str) -> bool {
         || kind == "video_note"
         || kind == "voice_note"
         || kind == "audio"
+}
+
+/// Formats a message for compact previews such as the sidebar `last_message` and reply quotes.
+/// Media captions are stored without a synthetic label, so previews add the media label back.
+pub fn format_message_preview(text: str, media_kind: str) -> str {
+    let kind = ascii_upper(media_kind.trim())
+    if kind.is_empty() {
+        return text.clone()
+    }
+    if kind == "STICKER" {
+        if text.trim().is_empty() {
+            return "Sticker"
+        }
+        return text.clone()
+    }
+    let label = if kind == "PHOTO" {
+        "Photo"
+    } else if kind == "VIDEO" {
+        "Video"
+    } else if kind == "VIDEO_NOTE" {
+        "Video message"
+    } else if kind == "VOICE_NOTE" {
+        "Voice message"
+    } else if kind == "DOCUMENT" {
+        "Document"
+    } else if kind == "AUDIO" {
+        "Audio"
+    } else if kind == "ANIMATION" || kind == "GIF" {
+        "GIF"
+    } else {
+        ""
+    }
+    if label.is_empty() {
+        return text.clone()
+    }
+    let caption = text.trim()
+    if caption.is_empty() {
+        label
+    } else {
+        "$label $caption"
+    }
+}
+
+/// Formats a message preview and falls back to `"[Media]"` when the message has no text or caption.
+pub fn format_message_preview_or_media(text: str, media_kind: str) -> str {
+    let preview = format_message_preview(text, media_kind)
+    if preview.trim().is_empty() {
+        "[Media]"
+    } else {
+        preview
+    }
 }
 
 /// Formats a duration in seconds as `"0:42"`, `"3:07"`, or `"1:05:12"`.

@@ -108,6 +108,14 @@ pub struct RichChatStore {
     media_downloads_requested: Set<i64> = Set.new()
     media_images: Map<i64, u32> = Map.new()
     media_image_order: Vec<i64> = []
+    visible_media_files: Set<i64> = Set.new()
+    protected_media_files: Set<i64> = Set.new()
+    /// True once the UI has reported its viewport media set (even when that set is empty).
+    visible_media_synced: bool = false
+    /// Set by `set_visible_media_files` only when the protected set actually changed.
+    visible_media_changed: bool = false
+    /// Bumped whenever media/link-preview metadata changes so viewport protection can rescan.
+    media_visibility_rev: u64 = 0u64
     failed_media_files: Set<i64> = Set.new()
     chat_search_open: bool = false
     chat_search_query: str = ""
@@ -125,6 +133,9 @@ pub struct RichChatStore {
     supergroup_member_counts: Map<i64, i64> = Map.new()
     basic_group_member_counts: Map<i64, i64> = Map.new()
     chat_online_counts: Map<i64, i64> = Map.new()
+    supergroup_rights: Map<i64, SupergroupRights> = Map.new()
+    supergroup_requested: Set<i64> = Set.new()
+    view_count_by_msg: Map<i64, i64> = Map.new()
 }
 
 pub fn new_rich_store() -> RichChatStore {
@@ -469,6 +480,11 @@ pub fn migrate_message_rich_data(mut store: RichChatStore, chat_id: i64, old_msg
             store.reactions_by_msg.insert(new_msg_id, move rx)
         }
     }
+    if (store.view_count_by_msg.remove(old_msg_id) is .Some(vc)) {
+        if (!store.view_count_by_msg.contains(new_msg_id)) {
+            store.view_count_by_msg.insert(new_msg_id, vc)
+        }
+    }
     if (store.reply_target_by_msg.remove(old_msg_id) is .Some(rt)) {
         if (!store.reply_target_by_msg.contains(new_msg_id)) {
             store.reply_target_by_msg.insert(new_msg_id, rt)
@@ -638,6 +654,32 @@ pub fn set_group_member_count(mut store: RichChatStore, is_supergroup: bool, gro
     }
 }
 
+pub fn set_supergroup_rights(mut store: RichChatStore, group_id: i64, rights: SupergroupRights) {
+    if (group_id <= 0) {
+        return
+    }
+    store.supergroup_rights.insert(group_id, rights)
+}
+
+pub fn supergroup_rights_for(store: RichChatStore, group_id: i64) -> Option<SupergroupRights> {
+    store.supergroup_rights.lookup(group_id)
+}
+
+pub fn set_message_view_count(mut store: RichChatStore, msg_id: i64, view_count: i64) {
+    if (msg_id == 0) {
+        return
+    }
+    if (view_count > 0) {
+        store.view_count_by_msg.insert(msg_id, view_count)
+    } else {
+        let _ = store.view_count_by_msg.remove(msg_id)
+    }
+}
+
+pub fn message_view_count(store: RichChatStore, msg_id: i64) -> i64 {
+    store.view_count_by_msg.lookup(msg_id) ?? 0
+}
+
 pub fn set_chat_online_count(mut store: RichChatStore, chat_id: i64, online_count: i64) {
     if (chat_id == 0) {
         return
@@ -676,6 +718,10 @@ pub fn format_group_subtitle(chat: Chat, store: RichChatStore) -> str {
 
 pub fn resolve_sender_badge(store: RichChatStore, chat: Chat, msg: Message) -> str {
     if (msg.is_outgoing) {
+        return ""
+    }
+    // Channel `author_signature` renders in the bottom metadata stamp, never as a top admin badge.
+    if (chat.chat_kind is ChatKind.Channel) {
         return ""
     }
     let msg_tag = msg.sender_tag.trim()
@@ -785,7 +831,8 @@ pub fn find_reply_preview_indexed(
 }
 
 priv fn format_reply_preview_for_target(store: RichChatStore, msg: Message, target_id: i64) -> Option<str> {
-    let trimmed = msg.text.trim()
+    let preview = format_message_preview(msg.text, msg.media_kind)
+    let trimmed = preview.trim()
     if (!trimmed.is_empty()) {
         return .Some(trimmed)
     }
@@ -860,6 +907,7 @@ pub fn set_message_link_preview(mut store: RichChatStore, msg_id: i64, move prev
         thumb_w: preview.thumb_w,
         thumb_h: preview.thumb_h,
     })
+    store.media_visibility_rev += 1u64
 }
 
 pub fn message_link_preview(store: RichChatStore, msg_id: i64) -> Option<LinkPreviewData> {
@@ -921,17 +969,20 @@ pub fn register_message_media(mut store: RichChatStore, msg_id: i64, move media:
         }
     }
     let next_thumb_path = media.thumb_local_path.clone()
+    let thumb_rendered = media_renders_thumb(media)
     if (media.thumb_file_id > 0) {
-        if (!next_thumb_path.is_empty()) {
-            store.media_file_paths.insert(media.thumb_file_id, next_thumb_path.clone())
-        } else {
-            match store.media_file_paths.lookup(media.thumb_file_id) {
-                .Some(known) => {
-                    if (!known.is_empty()) {
-                        next_thumb_path = move known
+        if (thumb_rendered) {
+            if (!next_thumb_path.is_empty()) {
+                store.media_file_paths.insert(media.thumb_file_id, next_thumb_path.clone())
+            } else {
+                match store.media_file_paths.lookup(media.thumb_file_id) {
+                    .Some(known) => {
+                        if (!known.is_empty()) {
+                            next_thumb_path = move known
+                        }
                     }
+                    .None => {}
                 }
-                .None => {}
             }
         }
     }
@@ -952,6 +1003,7 @@ pub fn register_message_media(mut store: RichChatStore, msg_id: i64, move media:
         title: media.title,
     }
     store.media_by_msg.insert(msg_id, move stored)
+    store.media_visibility_rev += 1u64
 }
 
 pub fn mark_media_file_ready(mut store: RichChatStore, file_id: i64, local_path: str) {
@@ -1073,6 +1125,32 @@ pub fn pending_media_uploads(store: RichChatStore, limit: u64) -> Vec<AvatarUplo
     if (limit == 0) {
         return out
     }
+    // Once the UI reports its viewport media set, only scan that small visible set instead of
+    // every historical file across the whole session. An empty synced viewport uploads nothing.
+    if (store.visible_media_synced) {
+        let items = store.visible_media_files.items_view()
+        for i in 0..items.len() {
+            if (out.len() >= limit) {
+                break
+            }
+            let fid = items[i]
+            if (fid <= 0 || store.media_images.contains(fid) || store.failed_media_files.contains(fid)) {
+                continue
+            }
+            if (is_skipped_media_file(store, fid)) {
+                continue
+            }
+            match store.media_file_paths.lookup(fid) {
+                .Some(path) => {
+                    if (!path.is_empty()) {
+                        out.push(AvatarUploadJob { file_id: fid, path })
+                    }
+                }
+                .None => {}
+            }
+        }
+        return out
+    }
     let keys = store.media_file_paths.keys_view()
     for i in 0..keys.len() {
         if (out.len() >= limit) {
@@ -1082,7 +1160,7 @@ pub fn pending_media_uploads(store: RichChatStore, limit: u64) -> Vec<AvatarUplo
         if (fid <= 0 || store.media_images.contains(fid) || store.failed_media_files.contains(fid)) {
             continue
         }
-        if (is_non_image_only_file(store, fid)) {
+        if (is_skipped_media_file(store, fid)) {
             continue
         }
         match store.media_file_paths.lookup(fid) {
@@ -1131,30 +1209,139 @@ pub fn register_uploaded_media(mut store: RichChatStore, file_id: i64, raw_id: u
     store.media_images.insert(file_id, raw_id)
 }
 
-pub fn evict_oldest_media_image(mut store: RichChatStore) -> Option<u32> {
-    let found: Option<u32> = .None
-    let keep_from: u64 = 0
-    for i in 0..store.media_image_order.len() {
-        let fid = store.media_image_order[i]
-        keep_from = i + 1
-        match store.media_images.remove(fid) {
-            .Some(raw) => {
-                if (raw != 0u32) {
-                    found = .Some(raw)
-                    break
+/// Reconciles TDLib-reported inline media dimensions with the decoded texture dimensions.
+/// Missing dimensions always sync; existing dimensions sync only when the aspect ratio differs
+/// by more than 1%, so matching metadata never triggers a layout shift.
+pub fn sync_media_dimensions_for_file(mut store: RichChatStore, file_id: i64, w: u32, h: u32) {
+    if (file_id <= 0 || w == 0 || h == 0) {
+        return
+    }
+    let new_w = w.to_i64()
+    let new_h = h.to_i64()
+    let keys = store.media_by_msg.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let mid = keys[i]
+        let should_update = match store.media_by_msg.get_view(mid) {
+            .Some(m) => {
+                if (m.file_id != file_id) {
+                    false
+                } else if (m.width <= 0 || m.height <= 0) {
+                    true
+                } else {
+                    let left = m.width * new_h
+                    let right = m.height * new_w
+                    let diff = if left > right { left - right } else { right - left }
+                    diff * 100 > right
                 }
             }
-            .None => {}
+            .None => false
+        }
+        if should_update {
+            match store.media_by_msg.lookup(mid) {
+                .Some(cur) => {
+                    store.media_by_msg.insert(mid, InlineMedia {
+                        width: new_w
+                        height: new_h
+                        ..cur
+                    })
+                    store.media_visibility_rev += 1u64
+                }
+                .None => {}
+            }
         }
     }
-    if (keep_from > 0) {
-        let remaining: Vec<i64> = []
-        for i in keep_from..store.media_image_order.len() {
-            remaining.push(store.media_image_order[i])
+}
+
+/// Marks the media files in the chat viewport as protected and moves them to the newest end of the GPU LRU order.
+/// Returns immediately without touching `media_image_order` when the visible set is unchanged.
+pub fn set_visible_media_files(mut store: RichChatStore, ids: Vec<i64>) {
+    let visible: Set<i64> = Set.new()
+    let protected: Set<i64> = Set.new()
+    for i in 0..ids.len() {
+        let fid = ids[i]
+        if (fid > 0) {
+            let _ = visible.insert(fid)
+            let _ = protected.insert(fid)
         }
-        store.media_image_order = move remaining
     }
-    found
+    store.visible_media_changed = false
+    if (store.visible_media_synced && same_id_set(store.visible_media_files, visible)) {
+        return
+    }
+    store.visible_media_synced = true
+    store.visible_media_changed = true
+    store.visible_media_files = move visible
+    store.protected_media_files = move protected
+    let reordered: Vec<i64> = []
+    let seen: Set<i64> = Set.new()
+    for i in 0..store.media_image_order.len() {
+        let fid = store.media_image_order[i]
+        if (!store.protected_media_files.contains(fid) && store.media_images.contains(fid) && seen.insert(fid)) {
+            reordered.push(fid)
+        }
+    }
+    for i in 0..store.media_image_order.len() {
+        let fid = store.media_image_order[i]
+        if (store.protected_media_files.contains(fid) && store.media_images.contains(fid) && seen.insert(fid)) {
+            reordered.push(fid)
+        }
+    }
+    store.media_image_order = move reordered
+}
+
+priv fn same_id_set(a: Set<i64>, b: Set<i64>) -> bool {
+    if (a.len() != b.len()) {
+        return false
+    }
+    let items = a.items_view()
+    for i in 0..items.len() {
+        if (!b.contains(items[i])) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn evict_oldest_media_image(mut store: RichChatStore) -> Option<u32> {
+    match evict_oldest_media_image_entry(mut store) {
+        .Some(entry) => {
+            let (_, raw) = entry
+            .Some(raw)
+        }
+        .None => .None
+    }
+}
+
+/// Evicts the oldest unprotected media entry and returns its `(file_id, raw_image_id)`.
+pub fn evict_oldest_media_image_entry(mut store: RichChatStore) -> Option<(i64, u32)> {
+    let found_fid: i64 = 0
+    let found_raw: u32 = 0u32
+    let remaining: Vec<i64> = []
+    for i in 0..store.media_image_order.len() {
+        let fid = store.media_image_order[i]
+        if (!store.media_images.contains(fid)) {
+            continue
+        }
+        if (found_raw == 0u32 && !store.protected_media_files.contains(fid)) {
+            match store.media_images.remove(fid) {
+                .Some(raw) => {
+                    if (raw != 0u32) {
+                        found_fid = fid
+                        found_raw = raw
+                    }
+                }
+                .None => {}
+            }
+            continue
+        }
+        remaining.push(fid)
+    }
+    store.media_image_order = move remaining
+    if (found_raw != 0u32) {
+        .Some((found_fid, found_raw))
+    } else {
+        .None
+    }
 }
 
 pub fn media_status_hint(store: RichChatStore, msg_id: i64) -> str {
@@ -1237,33 +1424,50 @@ priv fn media_fallback_label(media: view InlineMedia) -> str {
         }
         return "[Document]"
     }
+    if (media.kind == "animation" || media.kind == "gif") {
+        return "[GIF]"
+    }
     if (!media.file_name.is_empty()) {
         return media.file_name.clone()
     }
     "[Media]"
 }
 
-priv fn is_non_image_only_file(store: RichChatStore, file_id: i64) -> bool {
-    let saw_non_image = false
+/// True only when the UI actually renders `media.thumb_file_id` as a texture.
+/// Static stickers render `file_id` alone, so their unused thumbnail is never uploaded or protected.
+pub fn media_renders_thumb(media: view InlineMedia) -> bool {
+    if (media.thumb_file_id <= 0) {
+        return false
+    }
+    if (is_on_demand_media_kind(media.kind)) {
+        return true
+    }
+    media.file_id <= 0 || media.file_id == media.thumb_file_id
+}
+
+/// True when `file_id` is only referenced as an unused thumbnail or an on-demand main file
+/// (video/document/audio), so the GPU media pool should never upload it.
+priv fn is_skipped_media_file(store: RichChatStore, file_id: i64) -> bool {
+    let saw_skipped = false
     let keys = store.media_by_msg.keys_view()
     for i in 0..keys.len() {
         match store.media_by_msg.get_view(keys[i]) {
             .Some(m) => {
-                if (m.thumb_file_id == file_id) {
+                if (m.thumb_file_id == file_id && media_renders_thumb(m)) {
                     return false
                 }
                 if (m.file_id == file_id) {
                     if (!is_on_demand_media_kind(m.kind)) {
                         return false
                     }
-                    saw_non_image = true
+                    saw_skipped = true
+                }
+                if (m.thumb_file_id == file_id && !media_renders_thumb(m)) {
+                    saw_skipped = true
                 }
             }
             .None => {}
         }
-    }
-    if (!saw_non_image) {
-        return false
     }
     let lp_keys = store.link_preview_by_msg.keys_view()
     for i in 0..lp_keys.len() {
@@ -1276,5 +1480,5 @@ priv fn is_non_image_only_file(store: RichChatStore, file_id: i64) -> bool {
             .None => {}
         }
     }
-    true
+    saw_skipped
 }

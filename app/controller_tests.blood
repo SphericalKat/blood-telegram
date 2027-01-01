@@ -210,3 +210,710 @@ test "non-macOS focus helpers name live fields and typing reaches them" {
         assert probe.st.rich.chat_search_query == "c"
     }
 }
+
+test "plain-text clipboard fallback appends to the composer" {
+    let s = sample_messenger_state(true)
+    assert !paste_clipboard_text(mut s, "")
+    assert s.composer_text == ""
+    assert paste_clipboard_text(mut s, "hello")
+    assert s.composer_text == "hello"
+    assert paste_clipboard_text(mut s, " world")
+    assert s.composer_text == "hello world"
+}
+
+test "macOS focused composer Cmd+V emits PasteFromClipboard" {
+    provide { TdJson } {
+        let s = sample_messenger_state(true)
+        let probe = FocusProbe { st: move s, sounds: new_sound_player() }
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+
+        let composer_id = composer_field_id(.MacOs)
+        focus_dispatch(mut scene, mut probe, AppMsg.StartReply { message_id: 3, sender: "You", snippet: "hi" })
+        assert scene.focused() == composer_id
+        assert !probe.st.pending_paste_image
+
+        focus_input(mut scene, mut probe, ui.Input.Key {
+            key: ui.KeyIn.Char { ch: 118u32 }
+            mods: ui.Mods { cmd: true }
+        })
+        assert probe.st.pending_paste_image
+    }
+}
+
+test "Windows focused composer Ctrl+V emits PasteFromClipboard" {
+    provide { TdJson } {
+        let s = sample_messenger_state(true)
+        s.platform = .Windows
+        let probe = FocusProbe { st: move s, sounds: new_sound_player() }
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+
+        let composer_id = composer_field_id(.Windows)
+        focus_dispatch(mut scene, mut probe, AppMsg.StartReply { message_id: 3, sender: "You", snippet: "hi" })
+        assert scene.focused() == composer_id
+        assert !probe.st.pending_paste_image
+
+        // Windows and Linux hosts map Ctrl to the `cmd` modifier bit (ui.engine.mac_mods).
+        focus_input(mut scene, mut probe, ui.Input.Key {
+            key: ui.KeyIn.Char { ch: 118u32 }
+            mods: ui.Mods { cmd: true }
+        })
+        assert probe.st.pending_paste_image
+
+        probe.st.pending_paste_image = false
+        focus_input(mut scene, mut probe, ui.Input.Key {
+            key: ui.KeyIn.Char { ch: 118u32 }
+            mods: ui.Mods { ctrl: true }
+        })
+        assert probe.st.pending_paste_image
+    }
+}
+
+priv fn fb_has_raw(fb: ui.engine.FrameBuffers, raw: u32) -> bool {
+    for i in 0..fb.images.len() {
+        if fb.images[i].image == raw {
+            return true
+        }
+    }
+    false
+}
+
+priv fn same_i64_list(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "open chat with 100 idle ticks and interleaved offscreen TDLib updates never rebuilds or flickers" {
+    provide { TdJson } {
+        let s = sample_messenger_state(true)
+        s.platform = .MacOs
+        s.tz_offset_secs = 0
+        for i in 0..60 {
+            let cid = (300 + i).to_i64()
+            apply_event(mut s, TdEvent.ChatLoaded(Chat {
+                id: cid
+                title: "Offscreen $cid"
+                last_message: "old $cid"
+                unread_count: 0
+                order: (i + 1).to_i64()
+                last_date: 1735300000 + cid * 10
+            }))
+        }
+        register_message_media(mut s.rich, 1, InlineMedia {
+            file_id: 9001
+            local_path: "/tmp/9001.jpg"
+            width: 300
+            height: 200
+            kind: "photo"
+        })
+        set_message_link_preview(mut s.rich, 2, LinkPreviewData {
+            url: "https://example.com"
+            title: "Example"
+            thumb_file_id: 9002
+            thumb_local_path: "/tmp/9002.jpg"
+            thumb_w: 100
+            thumb_h: 80
+        })
+        register_message_media(mut s.rich, 3, InlineMedia {
+            file_id: 9003
+            thumb_file_id: 9004
+            kind: "sticker"
+            width: 128
+            height: 128
+        })
+        register_message_media(mut s.rich, 4, InlineMedia {
+            file_id: 9005
+            thumb_file_id: 9006
+            kind: "video"
+            width: 640
+            height: 360
+        })
+        register_uploaded_media(mut s.rich, 9001, 55u32)
+        register_uploaded_media(mut s.rich, 9002, 56u32)
+        register_uploaded_media(mut s.rich, 9003, 57u32)
+        register_uploaded_media(mut s.rich, 9006, 58u32)
+        s.images_dirty = false
+
+        let scene = ui.Scene.open<AppMsg>(8192, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let now_ns: u64 = 16_666_667u64
+        scene.now_ns = now_ns
+        let _ = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+        sync_visible_media_protection(mut s, scene)
+
+        let scroll_id = msg_list_scroll_id(.MacOs, 101)
+        let y0 = scene.scroll_of(scroll_id)
+        let most0 = match scene.scroll_range_of(scroll_id) {
+            .Some(r) => r.most
+            .None => 0.0
+        }
+        let stick0 = s.stick_to_bottom
+        let fab0 = s.show_scroll_to_bottom_fab
+        let wrap_id = scroll_id.child("mb_wrap_3")
+        let rect0 = match scene.rect_of(wrap_id) {
+            .Some(r) => r
+            .None => ui.Rect.zero()
+        }
+        let order0 = s.rich.media_image_order.clone()
+        let frosted0 = count_frosted_overlay_quads(win.core.fb)
+        assert fb_has_raw(win.core.fb, 55u32)
+        assert fb_has_raw(win.core.fb, 56u32)
+        assert fb_has_raw(win.core.fb, 57u32)
+        assert fb_has_raw(win.core.fb, 58u32)
+        let images0: Vec<u32> = []
+        for i in 0..win.core.fb.images.len() {
+            images0.push(win.core.fb.images[i].image)
+        }
+
+        let sounds = new_sound_player()
+        let bg_last = "{\"@type\":\"updateChatLastMessage\",\"chat_id\":305,\"last_message\":{\"id\":501,\"chat_id\":305,\"date\":1735409000,\"is_outgoing\":false,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":777},\"content\":{\"@type\":\"messageText\",\"text\":{\"@type\":\"formattedText\",\"text\":\"offscreen last\"}}}}"
+        let bg_pos = "{\"@type\":\"updateChatPosition\",\"chat_id\":305,\"position\":{\"@type\":\"chatPosition\",\"list\":{\"@type\":\"chatListMain\"},\"order\":7,\"is_pinned\":false}}"
+        let bg_inbox = "{\"@type\":\"updateChatReadInbox\",\"chat_id\":305,\"last_read_inbox_message_id\":400,\"unread_count\":0}"
+        let bg_status = "{\"@type\":\"updateUserStatus\",\"user_id\":999,\"status\":{\"@type\":\"userStatusOnline\",\"expires\":0}}"
+        let bg_file = "{\"@type\":\"updateFile\",\"file\":{\"id\":8888,\"local\":{\"path\":\"/tmp/8888.jpg\",\"is_downloading_completed\":true,\"is_downloading_active\":false}}}"
+        let bg_rx = "{\"@type\":\"updateMessageInteractionInfo\",\"chat_id\":305,\"message_id\":501,\"interaction_info\":{\"reactions\":{\"@type\":\"messageReactions\",\"reactions\":[{\"@type\":\"messageReaction\",\"type\":{\"@type\":\"reactionTypeEmoji\",\"emoji\":\"👍\"},\"total_count\":2,\"is_chosen\":false}]}}}"
+        let bg_user = "{\"@type\":\"updateUser\",\"user\":{\"id\":999,\"first_name\":\"Off\",\"last_name\":\"Screen\"}}"
+        let bg_action = "{\"@type\":\"updateChatAction\",\"chat_id\":305,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":777},\"action\":{\"@type\":\"chatActionTyping\"}}"
+        let bg_edit = "{\"@type\":\"updateMessageContent\",\"chat_id\":305,\"message_id\":501,\"new_content\":{\"@type\":\"messageText\",\"text\":{\"@type\":\"formattedText\",\"text\":\"edited offscreen\"}}}"
+        let bg_del = "{\"@type\":\"updateDeleteMessages\",\"chat_id\":305,\"message_ids\":[501],\"is_permanent\":true,\"from_cache\":false}"
+        let bg_new = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":900,\"chat_id\":305,\"is_outgoing\":false,\"date\":1735409100,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":777},\"content\":{\"@type\":\"messageText\",\"text\":{\"@type\":\"formattedText\",\"text\":\"offscreen hello\"}}}}"
+
+        for tick in 0..100 {
+            now_ns += 16_666_667u64
+            scene.now_ns = now_ns
+            let raw = match tick % 10 {
+                0 => bg_last.clone()
+                1 => bg_pos.clone()
+                2 => bg_inbox.clone()
+                3 => bg_status.clone()
+                4 => bg_file.clone()
+                5 => bg_rx.clone()
+                6 => bg_user.clone()
+                7 => bg_action.clone()
+                8 => bg_edit.clone()
+                _ => if (tick % 20) == 9 { bg_del.clone() } else { bg_new.clone() }
+            }
+            let changed = process_td_raw_event(mut s, move raw, now_ns, mut sounds)
+            assert !changed
+            let kind = scene.step_outline_with(s, mut win, ui.OutlineText {}, draw_app)
+            assert kind is .Idle
+            assert scene.scroll_of(scroll_id) == y0
+            let most_now = match scene.scroll_range_of(scroll_id) {
+                .Some(r) => r.most
+                .None => 0.0
+            }
+            assert most_now == most0
+            assert s.stick_to_bottom == stick0
+            assert s.show_scroll_to_bottom_fab == fab0
+            let rect_now = match scene.rect_of(wrap_id) {
+                .Some(r) => r
+                .None => ui.Rect.zero()
+            }
+            assert rect_now.x == rect0.x && rect_now.y == rect0.y
+            assert rect_now.w == rect0.w && rect_now.h == rect0.h
+            assert count_frosted_overlay_quads(win.core.fb) == frosted0
+            assert win.core.fb.images.len() == images0.len()
+            for j in 0..images0.len() {
+                assert win.core.fb.images[j].image == images0[j]
+            }
+            assert same_i64_list(s.rich.media_image_order, order0)
+            assert !s.images_dirty
+        }
+
+        // State still updated accurately for the offscreen chat/user.
+        match find_chat_by_id(s, 305) {
+            .Some(c) => {
+                assert c.last_message == "offscreen hello"
+                assert c.last_read_inbox_id == 400
+            }
+            .None => assert false
+        }
+        match s.users_by_id.lookup(999) {
+            .Some(name) => assert name == "Off Screen"
+            .None => assert false
+        }
+        assert s.file_paths.contains(8888)
+        assert message_reactions(s.rich, 501).len() == 1u64
+        assert s.rich.typing_by_chat.contains(305)
+
+        // Visible-chat updates do still invalidate the UI.
+        let vis_last = "{\"@type\":\"updateChatLastMessage\",\"chat_id\":101,\"last_message\":{\"id\":99,\"chat_id\":101,\"date\":1735409999,\"is_outgoing\":false,\"sender_id\":{\"@type\":\"messageSenderUser\",\"user_id\":101},\"content\":{\"@type\":\"messageText\",\"text\":{\"@type\":\"formattedText\",\"text\":\"visible preview\"}}}}"
+        assert process_td_raw_event(mut s, move vis_last, now_ns, mut sounds)
+        let vis_file = "{\"@type\":\"updateFile\",\"file\":{\"id\":9001,\"local\":{\"path\":\"/tmp/9001-new.jpg\",\"is_downloading_completed\":true,\"is_downloading_active\":false}}}"
+        assert process_td_raw_event(mut s, move vis_file, now_ns, mut sounds)
+        assert s.images_dirty
+        let vis_status = "{\"@type\":\"updateUserStatus\",\"user_id\":101,\"status\":{\"@type\":\"userStatusOnline\",\"expires\":0}}"
+        assert process_td_raw_event(mut s, move vis_status, now_ns, mut sounds)
+    }
+}
+
+test "pool exhaustion pauses uploads without a 0-wait retry and evictions release only after a rebuild" {
+    provide { TdJson, ui.WindowHost } {
+        let s = new_app_state()
+        s.platform = .MacOs
+        s.dark_mode = true
+        s.tz_offset_secs = 0
+        apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+        apply_event(mut s, TdEvent.ChatLoaded(Chat {
+            id: 990
+            title: "Pool Chat"
+            last_message: "m"
+            unread_count: 0
+            order: 1
+        }))
+        let msgs: Vec<Message> = [
+            Message { id: 1, chat_id: 990, sender_name: "A", is_outgoing: false, text: "", date: 1 },
+        ]
+        apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 990, messages: move msgs })
+        register_message_media(mut s.rich, 1, InlineMedia {
+            file_id: 9001
+            local_path: "/tmp/9001.jpg"
+            width: 300
+            height: 200
+            kind: "photo"
+        })
+        select_chat(mut s, 990)
+
+        // Fill all 120 media slots with protected files.
+        let ids: Vec<i64> = []
+        for i in 0..120 {
+            let fid = (2000 + i).to_i64()
+            register_uploaded_media(mut s.rich, fid, (i + 1).to_u32())
+            ids.push(fid)
+        }
+        set_visible_media_files(mut s.rich, ids)
+        let r = ui.app.Runner.open<ui.app.Main, AppMsg>()
+        assert !ensure_media_gpu_headroom(mut s, mut r)
+        assert s.rich.media_images.len() == 120u64
+        assert s.pending_release_raw_ids.is_empty()
+
+        s.pending_image_uploads_remain = false
+        s.images_dirty = false
+        note_image_scan_outcome(mut s, false, true)
+        assert !s.pending_image_uploads_remain
+        assert !s.images_dirty
+        assert s.media_upload_paused
+
+        // A real visible-set change re-arms uploads; steady-state rescans do not.
+        set_visible_media_files(mut s.rich, [])
+        consume_visible_media_change(mut s)
+        assert !s.media_upload_paused
+        assert s.images_dirty
+        set_visible_media_files(mut s.rich, [])
+        consume_visible_media_change(mut s)
+        assert s.media_upload_paused == false
+
+        // Eviction succeeds now, removes the entry, and defers GPU release until a Rebuild commits.
+        assert ensure_media_gpu_headroom(mut s, mut r)
+        assert s.rich.media_images.len() == 119u64
+        assert s.pending_release_raw_ids.len() == 1u64
+        assert s.media_evicted_since_draw
+
+        // Headless frame: the retained frame still references raw 55 until a Rebuild replaces it.
+        let s2 = new_app_state()
+        s2.platform = .MacOs
+        s2.dark_mode = true
+        s2.tz_offset_secs = 0
+        apply_event(mut s2, TdEvent.AuthStateChanged(AuthState.Ready))
+        apply_event(mut s2, TdEvent.ChatLoaded(Chat {
+            id: 991
+            title: "Photo Chat"
+            last_message: "photo"
+            unread_count: 0
+            order: 1
+        }))
+        let msgs2: Vec<Message> = [
+            Message { id: 1, chat_id: 991, sender_name: "A", is_outgoing: false, text: "", date: 1 },
+        ]
+        apply_event(mut s2, TdEvent.HistoryLoaded { chat_id: 991, messages: move msgs2 })
+        register_message_media(mut s2.rich, 1, InlineMedia {
+            file_id: 9100
+            local_path: "/tmp/9100.jpg"
+            width: 300
+            height: 200
+            kind: "photo"
+        })
+        register_uploaded_media(mut s2.rich, 9100, 55u32)
+        select_chat(mut s2, 991)
+        let scene = ui.Scene.open<AppMsg>(4096, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(s2, mut win, ui.OutlineText {}, draw_app)
+        assert fb_has_raw(win.core.fb, 55u32)
+
+        let evicted = evict_oldest_media_image_entry(mut s2.rich)
+        assert evicted is .Some(_)
+        queue_released_image(mut s2, mut r, 55u32)
+        // Retained frame still references 55, and release has not happened yet.
+        assert s2.pending_release_raw_ids.len() == 1u64
+        assert fb_has_raw(win.core.fb, 55u32)
+        assert s2.media_evicted_since_draw
+
+        // Rebuild drops the reference; only then is the deferred release flushed.
+        scene.invalidate()
+        let _ = scene.step_outline_with(s2, mut win, ui.OutlineText {}, draw_app)
+        assert !fb_has_raw(win.core.fb, 55u32)
+        flush_released_images(mut s2, mut r)
+        assert s2.pending_release_raw_ids.is_empty()
+    }
+}
+
+test "clicking an undownloaded PDF card reports a UI change when updateFile completes" {
+    provide { TdJson } {
+        let s = new_app_state()
+        s.platform = .MacOs
+        apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+        apply_event(mut s, TdEvent.ChatLoaded(Chat {
+            id: 820
+            title: "Docs"
+            last_message: "spec.pdf"
+            unread_count: 0
+            order: 10
+        }))
+        let msgs: Vec<Message> = [
+            Message { id: 1, chat_id: 820, sender_name: "Alice", is_outgoing: false, text: "spec.pdf", date: 1 },
+        ]
+        apply_event(mut s, TdEvent.HistoryLoaded { chat_id: 820, messages: move msgs })
+        register_message_media(mut s.rich, 1, InlineMedia {
+            file_id: 5202
+            kind: "document"
+            file_name: "spec.pdf"
+            mime_type: "application/pdf"
+            size_bytes: 2_516_582
+        })
+        select_chat(mut s, 820)
+
+        // Simulate the user clicking the PDF card: the controller queues the on-demand download.
+        let sounds = new_sound_player()
+        let cmds: ui.Cmds<AppMsg> = ui.Cmds.new()
+        on_app(mut s, AppMsg.OpenMediaFile(1), mut cmds, mut sounds)
+        assert s.downloading_media_file_ids.contains(5202)
+        assert s.pending_open_media_file_id == 5202
+        assert s.pending_open_media_path == ""
+
+        // TDLib completes the download via a raw updateFile event.
+        let raw = "{\"@type\":\"updateFile\",\"file\":{\"id\":5202,\"local\":{\"path\":\"/tmp/spec.pdf\",\"is_downloading_completed\":true,\"is_downloading_active\":false}}}"
+        let now_ns: u64 = 16_666_667u64
+        let ui_changed = process_td_raw_event(mut s, move raw, now_ns, mut sounds)
+        assert ui_changed
+        assert !s.downloading_media_file_ids.contains(5202)
+        assert s.pending_open_media_file_id == 0
+        assert s.pending_open_media_path == "/tmp/spec.pdf"
+        assert s.rich.media_file_paths.contains(5202)
+        match s.rich.media_by_msg.get_view(1) {
+            .Some(m) => assert m.local_path == "/tmp/spec.pdf"
+            .None => assert false
+        }
+    }
+}
+
+priv const CTRL_CHANNEL_ID: i64 = -1009000
+priv const CTRL_CHANNEL_GROUP_ID: i64 = 9000
+priv const CTRL_DM_ID: i64 = 202
+
+/// Writable private chat plus a muted broadcast channel. Starts on the private chat so the
+/// sidebar order is `[Maya Patel, Hacker News]` for `SelectNextChat` / `SelectPrevChat`.
+priv fn channel_controller_state(admin: bool) -> AppState {
+    let s = new_app_state()
+    s.platform = .MacOs
+    s.dark_mode = true
+    s.tz_offset_secs = 0
+    s.my_user_id = 1
+    s.now_unix = 1735400300
+    apply_event(mut s, TdEvent.AuthStateChanged(AuthState.Ready))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: CTRL_DM_ID
+        title: "Maya Patel"
+        last_message: "Can you review the theme contrast numbers?"
+        unread_count: 1
+        order: 200
+        last_date: 1735400200
+    }))
+    apply_event(mut s, TdEvent.ChatLoaded(Chat {
+        id: CTRL_CHANNEL_ID
+        title: "Hacker News"
+        last_message: "Claude Desktop sent plaintext chat titles to a third-party tracker."
+        unread_count: 0
+        order: 100
+        last_date: 1735400100
+        last_message_id: 11
+        last_message_is_outgoing: false
+        last_message_sender_id: 11
+        is_muted: true
+        chat_kind: ChatKind.Channel
+        group_id: CTRL_CHANNEL_GROUP_ID
+    }))
+    set_group_member_count(mut s.rich, true, CTRL_CHANNEL_GROUP_ID, 31830)
+    if admin {
+        set_supergroup_rights(mut s.rich, CTRL_CHANNEL_GROUP_ID, SupergroupRights {
+            can_post: true
+            can_edit: true
+            can_delete: true
+            can_pin: true
+            is_admin_or_creator: true
+        })
+    }
+    let dm_msgs: Vec<Message> = [
+        Message {
+            id: 1
+            chat_id: CTRL_DM_ID
+            sender_name: "Maya Patel"
+            is_outgoing: false
+            text: "Can you review the theme contrast numbers?"
+            date: 1735400200
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: CTRL_DM_ID, messages: move dm_msgs })
+    let ch_msgs: Vec<Message> = [
+        Message {
+            id: 11
+            chat_id: CTRL_CHANNEL_ID
+            sender_name: "Chat -1009000"
+            is_outgoing: false
+            text: "Grok 5 (🔥 Score: 166+ in 36 minutes)"
+            date: 1735400100
+            sender_chat_id: CTRL_CHANNEL_ID
+            author_signature: "Editorial"
+        },
+    ]
+    apply_event(mut s, TdEvent.HistoryLoaded { chat_id: CTRL_CHANNEL_ID, messages: move ch_msgs })
+    select_chat(mut s, CTRL_DM_ID)
+    s
+}
+
+test "selecting a read-only channel focuses no composer and clears staged picker and photo" {
+    provide { TdJson } {
+        let s = channel_controller_state(false)
+        let probe = FocusProbe { st: move s, sounds: new_sound_player() }
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+        assert can_send_in_selected_chat(probe.st)
+        assert scene.control(composer_field_id(.MacOs)) is .Some(_)
+
+        // Re-selecting the writable chat focuses its composer.
+        focus_dispatch(mut scene, mut probe, AppMsg.SelectChat(CTRL_DM_ID))
+        assert scene.focused() == composer_field_id(.MacOs)
+
+        // Stage a pending reply, an open picker, and an attached photo on the writable chat.
+        probe.st.rich.composer_mode = ComposerMode.Replying { message_id: 1, sender: "Maya Patel", snippet: "hello" }
+        probe.st.picker.open = true
+        set_pending_photo(mut probe.st, PendingPhotoAttachment {
+            path: "/tmp/draft.png"
+            file_name: "draft.png"
+            width: 64
+            height: 64
+        })
+        assert probe.st.pending_photo is .Some(_)
+
+        // Next chat is the read-only channel: staged state clears and focus stays off the missing composer.
+        focus_dispatch(mut scene, mut probe, AppMsg.SelectNextChat)
+        assert probe.st.selected_chat_id == .Some(CTRL_CHANNEL_ID)
+        assert !can_send_in_selected_chat(probe.st)
+        assert probe.st.rich.composer_mode is ComposerMode.Normal
+        assert !probe.st.picker.open
+        assert probe.st.pending_photo is .None
+        scene.invalidate()
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+        assert !(scene.control(composer_field_id(.MacOs)) is .Some(_))
+        assert scene.focused() != composer_field_id(.MacOs)
+
+        // Previous chat is the writable chat again: its composer remounts and takes focus
+        // once the next frame lays the field out.
+        focus_dispatch(mut scene, mut probe, AppMsg.SelectPrevChat)
+        assert probe.st.selected_chat_id == .Some(CTRL_DM_ID)
+        assert can_send_in_selected_chat(probe.st)
+        scene.invalidate()
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+        assert scene.control(composer_field_id(.MacOs)) is .Some(_)
+        assert scene.focused() == composer_field_id(.MacOs)
+    }
+}
+
+test "compose and write actions are no-ops on a read-only channel" {
+    provide { TdJson } {
+        let s = channel_controller_state(false)
+        let probe = FocusProbe { st: move s, sounds: new_sound_player() }
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+        focus_dispatch(mut scene, mut probe, AppMsg.SelectChat(CTRL_CHANNEL_ID))
+        assert probe.st.selected_chat_id == .Some(CTRL_CHANNEL_ID)
+        assert !can_send_in_selected_chat(probe.st)
+
+        probe.st.composer_text = "draft that must survive"
+        probe.st.rich.hovered_or_active_msg_id = 11
+
+        focus_dispatch(mut scene, mut probe, AppMsg.SendMessage)
+        assert probe.st.composer_text == "draft that must survive"
+
+        focus_dispatch(mut scene, mut probe, AppMsg.SetComposer("typed into a read-only channel"))
+        assert probe.st.composer_text == "draft that must survive"
+
+        focus_dispatch(mut scene, mut probe, AppMsg.StartReply { message_id: 11, sender: "Hacker News", snippet: "Grok 5" })
+        assert probe.st.rich.composer_mode is ComposerMode.Normal
+        assert probe.st.rich.hovered_or_active_msg_id == 11
+        assert probe.st.composer_text == "draft that must survive"
+
+        focus_dispatch(mut scene, mut probe, AppMsg.StartEdit { message_id: 11, original_text: "Grok 5" })
+        assert probe.st.rich.composer_mode is ComposerMode.Normal
+        assert probe.st.composer_text == "draft that must survive"
+
+        assert !probe.st.pending_paste_image
+        focus_dispatch(mut scene, mut probe, AppMsg.PasteFromClipboard)
+        assert !probe.st.pending_paste_image
+
+        assert !probe.st.pending_pick_image
+        focus_dispatch(mut scene, mut probe, AppMsg.AttachImage)
+        assert !probe.st.pending_pick_image
+
+        assert !probe.st.picker.open
+        focus_dispatch(mut scene, mut probe, AppMsg.TogglePicker)
+        assert !probe.st.picker.open
+
+        let recent0 = probe.st.picker.recent_emojis[0].clone()
+        focus_dispatch(mut scene, mut probe, AppMsg.Picker(PickerAction.SelectEmoji("🚀")))
+        assert probe.st.composer_text == "draft that must survive"
+        assert probe.st.picker.recent_emojis[0] == recent0
+
+        // Picker sends also do nothing while the chat is read-only.
+        probe.st.picker.open = true
+        probe.st.stick_to_bottom = false
+        focus_dispatch(mut scene, mut probe, AppMsg.Picker(PickerAction.SendSticker(PickerSticker {
+            file_id: 42
+            width: 128
+            height: 128
+        })))
+        assert probe.st.picker.open
+        assert !probe.st.stick_to_bottom
+        focus_dispatch(mut scene, mut probe, AppMsg.Picker(PickerAction.SendGif(PickerGif {
+            file_id: 43
+            width: 320
+            height: 240
+        })))
+        assert probe.st.picker.open
+        assert !probe.st.stick_to_bottom
+        probe.st.picker.open = false
+    }
+}
+
+test "admin channel with can_post allows composing, replying, and sending" {
+    provide { TdJson } {
+        let s = channel_controller_state(true)
+        let probe = FocusProbe { st: move s, sounds: new_sound_player() }
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+        focus_dispatch(mut scene, mut probe, AppMsg.SelectChat(CTRL_CHANNEL_ID))
+        assert can_send_in_selected_chat(probe.st)
+        assert scene.control(composer_field_id(.MacOs)) is .Some(_)
+        assert scene.focused() == composer_field_id(.MacOs)
+
+        focus_dispatch(mut scene, mut probe, AppMsg.SetComposer("Shipping today"))
+        assert probe.st.composer_text == "Shipping today"
+
+        focus_dispatch(mut scene, mut probe, AppMsg.StartReply { message_id: 11, sender: "Hacker News", snippet: "Grok 5" })
+        assert probe.st.rich.composer_mode is ComposerMode.Replying { .. }
+        focus_dispatch(mut scene, mut probe, AppMsg.CancelComposerMode)
+        assert probe.st.rich.composer_mode is ComposerMode.Normal
+
+        probe.st.stick_to_bottom = false
+        focus_dispatch(mut scene, mut probe, AppMsg.SendMessage)
+        assert probe.st.composer_text == ""
+        assert probe.st.stick_to_bottom
+    }
+}
+
+test "ToggleChatMute flips the effective mute state for a muted channel" {
+    provide { TdJson } {
+        let s = channel_controller_state(false)
+        let probe = FocusProbe { st: move s, sounds: new_sound_player() }
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+
+        assert is_chat_muted_effective(probe.st, CTRL_CHANNEL_ID)
+        match find_chat_by_id(probe.st, CTRL_CHANNEL_ID) {
+            .Some(c) => assert c.is_muted
+            .None => assert false
+        }
+
+        // Unmute: both the rich store and the sidebar Chat copy report unmuted.
+        focus_dispatch(mut scene, mut probe, AppMsg.ToggleChatMute(CTRL_CHANNEL_ID))
+        assert !is_chat_muted_effective(probe.st, CTRL_CHANNEL_ID)
+        assert !is_chat_muted(probe.st.rich, CTRL_CHANNEL_ID)
+        match find_chat_by_id(probe.st, CTRL_CHANNEL_ID) {
+            .Some(c) => assert !c.is_muted
+            .None => assert false
+        }
+
+        // Mute again: the same toggle re-mutes cleanly.
+        focus_dispatch(mut scene, mut probe, AppMsg.ToggleChatMute(CTRL_CHANNEL_ID))
+        assert is_chat_muted_effective(probe.st, CTRL_CHANNEL_ID)
+        assert is_chat_muted(probe.st.rich, CTRL_CHANNEL_ID)
+        match find_chat_by_id(probe.st, CTRL_CHANNEL_ID) {
+            .Some(c) => assert c.is_muted
+            .None => assert false
+        }
+    }
+}
+
+test "opening a channel requests its supergroup status once unless rights are known" {
+    provide { TdJson } {
+        let s = channel_controller_state(false)
+        let probe = FocusProbe { st: move s, sounds: new_sound_player() }
+        let scene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let win = ui.Window.headless(.Dark)
+        let _ = scene.step_outline_with(probe, mut win, ui.OutlineText {}, focus_probe_draw)
+
+        assert !probe.st.rich.supergroup_requested.contains(CTRL_CHANNEL_GROUP_ID)
+        focus_dispatch(mut scene, mut probe, AppMsg.SelectChat(CTRL_CHANNEL_ID))
+        assert probe.st.rich.supergroup_requested.contains(CTRL_CHANNEL_GROUP_ID)
+        // A second open of the same channel does not request status again.
+        focus_dispatch(mut scene, mut probe, AppMsg.SelectChat(CTRL_CHANNEL_ID))
+        assert probe.st.rich.supergroup_requested.contains(CTRL_CHANNEL_GROUP_ID)
+
+        // Known posting rights skip the request entirely.
+        let admin = channel_controller_state(true)
+        let aprobe = FocusProbe { st: move admin, sounds: new_sound_player() }
+        let ascene = ui.Scene.open<AppMsg>(16384, 1280.0, 820.0)
+        let _ = ascene.step_outline_with(aprobe, mut win, ui.OutlineText {}, focus_probe_draw)
+        focus_dispatch(mut ascene, mut aprobe, AppMsg.SelectChat(CTRL_CHANNEL_ID))
+        assert !aprobe.st.rich.supergroup_requested.contains(CTRL_CHANNEL_GROUP_ID)
+        assert can_send_in_selected_chat(aprobe.st)
+    }
+}
+
+test "incoming unmuted channel post queues a notification without a raw Chat id subtitle" {
+    provide { TdJson } {
+        let s = channel_controller_state(false)
+        let sounds = new_sound_player()
+        sounds.enabled = true
+        let raw_muted = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":7001,\"chat_id\":-1009000,\"is_outgoing\":false,\"date\":1735400200,\"sender_id\":{\"@type\":\"messageSenderChat\",\"chat_id\":-1009000},\"author_signature\":\"Editorial\",\"content\":{\"@type\":\"messageText\",\"text\":{\"@type\":\"formattedText\",\"text\":\"Fresh channel post\"}}}}"
+        let _ = process_td_raw_event(mut s, move raw_muted, 0u64, mut sounds)
+        // Muted channel posts never queue a notification.
+        assert sounds.pending.is_empty()
+
+        set_chat_muted_state(mut s, CTRL_CHANNEL_ID, false)
+        let raw_unmuted = "{\"@type\":\"updateNewMessage\",\"message\":{\"id\":7002,\"chat_id\":-1009000,\"is_outgoing\":false,\"date\":1735400300,\"sender_id\":{\"@type\":\"messageSenderChat\",\"chat_id\":-1009000},\"author_signature\":\"Editorial\",\"content\":{\"@type\":\"messageText\",\"text\":{\"@type\":\"formattedText\",\"text\":\"Another channel post\"}}}}"
+        let _ = process_td_raw_event(mut s, move raw_unmuted, 0u64, mut sounds)
+        assert sounds.pending.len() == 1u64
+        match sounds.pending[0] {
+            PendingSound.Incoming { is_muted, title, subtitle, .. } => {
+                assert !is_muted
+                assert title == "Hacker News"
+                assert subtitle == ""
+            }
+            _ => assert false
+        }
+    }
+}

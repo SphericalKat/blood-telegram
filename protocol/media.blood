@@ -145,6 +145,16 @@ pub fn req_get_pinned_message(chat_id: i64) -> str {
     encode_rich_json(b)
 }
 
+pub fn req_get_supergroup(supergroup_id: i64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"@type\":\"getSupergroup\",\"@extra\":\"sgroup:")
+    b.push_i64(supergroup_id)
+    b.push_str("\",\"supergroup_id\":")
+    b.push_i64(supergroup_id)
+    b.push_str("}")
+    encode_rich_json(b)
+}
+
 pub fn req_get_supergroup_admins(chat_id: i64, supergroup_id: i64) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"@type\":\"getSupergroupMembers\",\"@extra\":\"admins:")
@@ -350,7 +360,7 @@ priv fn parse_rich_event_inner(raw_json: str) -> RichTdEvent fails { std.json.Ba
                                 chat_id = m.chat_id
                             }
                             message_id = m.id
-                            text = m.text
+                            text = format_message_preview(m.text, m.media_kind)
                         }
                     }
                 }
@@ -398,13 +408,26 @@ priv fn parse_rich_event_inner(raw_json: str) -> RichTdEvent fails { std.json.Ba
         let message_id = cur.i64_or("message_id", 0)?
         let edit_date = cur.i64_or("edit_date", 0)?
         RichTdEvent.MessageEditDateUpdated { chat_id, message_id, edit_date }
+    } else if (kind == "updateChatPermissions") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let can_send_basic_messages = match cur.opt_field("permissions")? {
+            .Some(perm_cur) => {
+                if (perm_cur.kind()? == .Object) {
+                    perm_cur.bool_or("can_send_basic_messages", true)?
+                } else {
+                    true
+                }
+            }
+            .None => true
+        }
+        RichTdEvent.ChatPermissionsUpdated { chat_id, can_send_basic_messages }
     } else if (kind == "updateSupergroup") {
         match cur.opt_field("supergroup")? {
             .Some(sg_cur) => {
                 if (sg_cur.kind()? == .Object) {
                     let group_id = sg_cur.i64_or("id", 0)?
                     let member_count = sg_cur.i64_or("member_count", 0)?
-                    if (group_id > 0) {
+                    if (group_id > 0 && member_count > 0) {
                         RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id, member_count }
                     } else {
                         RichTdEvent.None
@@ -414,6 +437,14 @@ priv fn parse_rich_event_inner(raw_json: str) -> RichTdEvent fails { std.json.Ba
                 }
             }
             .None => RichTdEvent.None
+        }
+    } else if (kind == "supergroup") {
+        let group_id = cur.i64_or("id", 0)?
+        let member_count = cur.i64_or("member_count", 0)?
+        if (group_id > 0 && member_count > 0) {
+            RichTdEvent.ChatMemberCountUpdated { is_supergroup: true, group_id, member_count }
+        } else {
+            RichTdEvent.None
         }
     } else if (kind == "updateBasicGroup") {
         match cur.opt_field("basic_group")? {
@@ -544,6 +575,24 @@ priv fn parse_message_media_and_reply_inner(raw_json: str) -> Vec<RichTdEvent> f
             }
             .None => {}
         }
+    } else if (kind == "updateMessageInteractionInfo") {
+        let chat_id = cur.i64_or("chat_id", 0)?
+        let message_id = cur.i64_or("message_id", 0)?
+        let view_count = parse_interaction_view_count(cur)?
+        if (view_count > 0 && chat_id != 0 && message_id > 0) {
+            events.push(RichTdEvent.MessageViewCountUpdated { chat_id, message_id, view_count })
+        }
+    } else if (kind == "message") {
+        if (cur.kind()? == .Object) {
+            collect_message_rich_events(cur, mut events)?
+        }
+    } else if (kind == "updateSupergroup") {
+        match cur.opt_field("supergroup")? {
+            .Some(sg_cur) => collect_supergroup_rights(sg_cur, mut events)?
+            .None => {}
+        }
+    } else if (kind == "supergroup") {
+        collect_supergroup_rights(cur, mut events)?
     } else if (kind == "updateUser") {
         match cur.opt_field("user")? {
             .Some(user_cur) => collect_user_bot_flag(user_cur, mut events)?
@@ -553,6 +602,108 @@ priv fn parse_message_media_and_reply_inner(raw_json: str) -> Vec<RichTdEvent> f
         collect_user_bot_flag(cur, mut events)?
     }
     events
+}
+
+priv fn collect_supergroup_rights(sg_cur: std.json.Cursor, mut events: Vec<RichTdEvent>) fails { std.json.Bad } {
+    if (sg_cur.kind()? != .Object) {
+        return
+    }
+    let group_id = sg_cur.i64_or("id", 0)?
+    if (group_id <= 0) {
+        return
+    }
+    match sg_cur.opt_field("status")? {
+        .Some(st_cur) => {
+            if (st_cur.kind()? == .Object) {
+                let rights = parse_supergroup_rights(st_cur)?
+                events.push(RichTdEvent.SupergroupRightsUpdated { group_id, rights })
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn parse_supergroup_rights(st_cur: std.json.Cursor) -> SupergroupRights fails { std.json.Bad } {
+    let st = st_cur.str_or("@type", "")?
+    if (st == "chatMemberStatusCreator") {
+        let is_member = st_cur.bool_or("is_member", true)?
+        SupergroupRights {
+            can_post: is_member,
+            can_edit: is_member,
+            can_delete: is_member,
+            can_pin: is_member,
+            is_admin_or_creator: is_member,
+            is_member,
+        }
+    } else if (st == "chatMemberStatusAdministrator") {
+        let can_post = false
+        let can_edit = false
+        let can_delete = false
+        let can_pin = false
+        match st_cur.opt_field("rights")? {
+            .Some(rights_cur) => {
+                if (rights_cur.kind()? == .Object) {
+                    can_post = rights_cur.bool_or("can_post_messages", false)?
+                    can_edit = rights_cur.bool_or("can_edit_messages", false)?
+                    can_delete = rights_cur.bool_or("can_delete_messages", false)?
+                    can_pin = rights_cur.bool_or("can_pin_messages", false)?
+                }
+            }
+            .None => {}
+        }
+        SupergroupRights {
+            can_post,
+            can_edit,
+            can_delete,
+            can_pin,
+            is_admin_or_creator: true,
+            is_member: true,
+        }
+    } else if (st == "chatMemberStatusMember") {
+        SupergroupRights {
+            is_member: true,
+        }
+    } else if (st == "chatMemberStatusRestricted") {
+        let is_member = st_cur.bool_or("is_member", true)?
+        let restricted_can_send = true
+        match st_cur.opt_field("permissions")? {
+            .Some(perm_cur) => {
+                if (perm_cur.kind()? == .Object) {
+                    restricted_can_send = perm_cur.bool_or("can_send_basic_messages", true)?
+                }
+            }
+            .None => {}
+        }
+        SupergroupRights {
+            is_member,
+            is_restricted: true,
+            restricted_can_send,
+        }
+    } else if (st == "chatMemberStatusLeft") {
+        SupergroupRights {
+            is_member: false,
+        }
+    } else if (st == "chatMemberStatusBanned") {
+        SupergroupRights {
+            is_member: false,
+            is_banned: true,
+        }
+    } else {
+        SupergroupRights {}
+    }
+}
+
+priv fn parse_interaction_view_count(cur: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match cur.opt_field("interaction_info")? {
+        .Some(info_cur) => {
+            if (info_cur.kind()? == .Object) {
+                info_cur.i64_or("view_count", 0)?
+            } else {
+                0
+            }
+        }
+        .None => 0
+    }
 }
 
 priv fn parse_rich_user_photo(user_cur: std.json.Cursor) -> RichTdEvent fails { std.json.Bad } {
@@ -620,6 +771,10 @@ priv fn collect_message_rich_events(msg_cur: std.json.Cursor, mut out: Vec<RichT
     let reactions = parse_interaction_reactions(msg_cur)?
     if (!reactions.is_empty()) {
         out.push(RichTdEvent.MessageReactionsUpdated { chat_id, message_id, reactions })
+    }
+    let view_count = parse_interaction_view_count(msg_cur)?
+    if (view_count > 0 && chat_id != 0 && message_id > 0) {
+        out.push(RichTdEvent.MessageViewCountUpdated { chat_id, message_id, view_count })
     }
 }
 
@@ -727,20 +882,26 @@ priv fn parse_reaction_chips(rx_cur: std.json.Cursor) -> Vec<ReactionChip> fails
                             if (item_cur.kind()? != .Object) {
                                 continue
                             }
-                            let emoji = match item_cur.opt_field("type")? {
+                            let emoji = ""
+                            let is_paid = false
+                            match item_cur.opt_field("type")? {
                                 .Some(type_cur) => {
-                                    if (type_cur.kind()? == .Object && type_cur.str_or("@type", "")? == "reactionTypeEmoji") {
-                                        type_cur.str_or("emoji", "")?
-                                    } else {
-                                        ""
+                                    if (type_cur.kind()? == .Object) {
+                                        let rt = type_cur.str_or("@type", "")?
+                                        if (rt == "reactionTypeEmoji") {
+                                            emoji = type_cur.str_or("emoji", "")?
+                                        } else if (rt == "reactionTypePaid") {
+                                            emoji = "⭐"
+                                            is_paid = true
+                                        }
                                     }
                                 }
-                                .None => ""
+                                .None => {}
                             }
                             if (!emoji.is_empty()) {
                                 let count = item_cur.i64_or("total_count", 0)?
                                 let is_chosen = item_cur.bool_or("is_chosen", false)?
-                                chips.push(ReactionChip { emoji, count, is_chosen })
+                                chips.push(ReactionChip { emoji, count, is_chosen, is_paid })
                             }
                         }
                         .None => break
@@ -793,10 +954,18 @@ priv fn parse_photo_attachment(content_cur: std.json.Cursor) -> MediaAttachment 
         }
         .None => return MediaAttachment {}
     }
-    select_best_photo_size(photo_cur, "photo")?
+    select_best_photo_size(photo_cur, "photo", 1280)?
 }
 
-priv fn select_best_photo_size(photo_cur: std.json.Cursor, kind: str) -> MediaAttachment fails { std.json.Bad } {
+priv fn photo_size_is_cropped_type(sz_type: str) -> bool {
+    sz_type == "a" || sz_type == "b" || sz_type == "c" || sz_type == "d"
+}
+
+priv fn photo_size_is_outline_type(sz_type: str) -> bool {
+    sz_type == "i" || sz_type == "j"
+}
+
+priv fn select_best_photo_size(photo_cur: std.json.Cursor, kind: str, max_box_dim: i64) -> MediaAttachment fails { std.json.Bad } {
     let sizes_cur = match photo_cur.opt_field("sizes")? {
         .Some(s) => {
             if (s.kind()? == .Array) {
@@ -807,10 +976,14 @@ priv fn select_best_photo_size(photo_cur: std.json.Cursor, kind: str) -> MediaAt
         }
         .None => return MediaAttachment {}
     }
-    let best_le = MediaAttachment {}
-    let best_le_area: i64 = -1
-    let best_any = MediaAttachment {}
-    let best_any_area: i64 = -1
+    let best_box_le = MediaAttachment {}
+    let best_box_le_area: i64 = -1
+    let best_box_any = MediaAttachment {}
+    let best_box_any_area: i64 = -1
+    let best_cropped = MediaAttachment {}
+    let best_cropped_area: i64 = -1
+    let best_outline = MediaAttachment {}
+    let best_outline_area: i64 = -1
     let iter = sizes_cur
     loop {
         match iter.next_elem()? {
@@ -820,27 +993,44 @@ priv fn select_best_photo_size(photo_cur: std.json.Cursor, kind: str) -> MediaAt
                 }
                 let width = sz_cur.i64_or("width", 0)?
                 let height = sz_cur.i64_or("height", 0)?
+                let sz_type = sz_cur.str_or("type", "")?
                 let (file_id, local_path) = parse_rich_file_field(sz_cur, "photo")?
                 if (file_id <= 0) {
                     continue
                 }
                 let area = width * height
-                if (area > best_any_area) {
-                    best_any_area = area
-                    best_any = MediaAttachment { file_id, local_path: local_path.clone(), width, height, kind: kind.clone(), file_name: "" }
-                }
-                if (width <= 640 && height <= 640 && area > best_le_area) {
-                    best_le_area = area
-                    best_le = MediaAttachment { file_id, local_path, width, height, kind: kind.clone(), file_name: "" }
+                if photo_size_is_outline_type(sz_type) {
+                    if (area > best_outline_area) {
+                        best_outline_area = area
+                        best_outline = MediaAttachment { file_id, local_path, width, height, kind: kind.clone(), file_name: "" }
+                    }
+                } else if photo_size_is_cropped_type(sz_type) {
+                    if (area > best_cropped_area) {
+                        best_cropped_area = area
+                        best_cropped = MediaAttachment { file_id, local_path, width, height, kind: kind.clone(), file_name: "" }
+                    }
+                } else {
+                    if (area > best_box_any_area) {
+                        best_box_any_area = area
+                        best_box_any = MediaAttachment { file_id, local_path: local_path.clone(), width, height, kind: kind.clone(), file_name: "" }
+                    }
+                    if (width <= max_box_dim && height <= max_box_dim && area > best_box_le_area) {
+                        best_box_le_area = area
+                        best_box_le = MediaAttachment { file_id, local_path, width, height, kind: kind.clone(), file_name: "" }
+                    }
                 }
             }
             .None => break
         }
     }
-    if (best_le_area >= 0) {
-        best_le
-    } else if (best_any_area >= 0) {
-        best_any
+    if (best_box_le_area >= 0) {
+        best_box_le
+    } else if (best_box_any_area >= 0) {
+        best_box_any
+    } else if (best_cropped_area >= 0) {
+        best_cropped
+    } else if (best_outline_area >= 0) {
+        best_outline
     } else {
         MediaAttachment {}
     }
@@ -1190,7 +1380,7 @@ priv fn parse_photo_obj_thumb(parent_cur: std.json.Cursor, field: str) -> (i64, 
     match parent_cur.opt_field(field)? {
         .Some(p_cur) => {
             if (p_cur.kind()? == .Object) {
-                let m = select_best_photo_size(p_cur, "photo")?
+                let m = select_best_photo_size(p_cur, "photo", 640)?
                 if (m.file_id > 0) {
                     return (m.file_id, m.local_path, m.width, m.height)
                 }
@@ -1317,12 +1507,41 @@ priv fn parse_sticker_attachment(content_cur: std.json.Cursor) -> MediaAttachmen
     let (main_id, main_path) = parse_rich_file_field(s_cur, "sticker")?
     let (thumb_id, thumb_path, thumb_w, thumb_h) = parse_rich_thumbnail(s_cur)?
     let is_animated = format_type == "stickerFormatTgs" || format_type == "stickerFormatWebm"
+    let width = if (s_width > 0) { s_width } else { thumb_w }
+    let height = if (s_height > 0) { s_height } else { thumb_h }
     if (is_animated && thumb_id > 0) {
-        MediaAttachment { file_id: thumb_id, local_path: thumb_path, width: thumb_w, height: thumb_h, kind: "sticker", file_name: "" }
+        MediaAttachment {
+            file_id: thumb_id,
+            local_path: thumb_path.clone(),
+            width,
+            height,
+            kind: "sticker",
+            file_name: "",
+            thumb_file_id: thumb_id,
+            thumb_local_path: thumb_path,
+        }
     } else if (main_id > 0) {
-        MediaAttachment { file_id: main_id, local_path: main_path, width: s_width, height: s_height, kind: "sticker", file_name: "" }
+        MediaAttachment {
+            file_id: main_id,
+            local_path: main_path,
+            width,
+            height,
+            kind: "sticker",
+            file_name: "",
+            thumb_file_id: thumb_id,
+            thumb_local_path: thumb_path,
+        }
     } else if (thumb_id > 0) {
-        MediaAttachment { file_id: thumb_id, local_path: thumb_path, width: thumb_w, height: thumb_h, kind: "sticker", file_name: "" }
+        MediaAttachment {
+            file_id: thumb_id,
+            local_path: thumb_path.clone(),
+            width,
+            height,
+            kind: "sticker",
+            file_name: "",
+            thumb_file_id: thumb_id,
+            thumb_local_path: thumb_path,
+        }
     } else {
         MediaAttachment {}
     }
@@ -1764,6 +1983,7 @@ priv fn parse_rich_message(c: std.json.Cursor) -> Message fails { std.json.Bad }
     }
     let media_kind = parse_content_media_kind(c)?
     let sender_user_id = parse_rich_sender_user_id(c)?
+    let sender_chat_id = parse_rich_sender_chat_id(c)?
     let sender_name = parse_rich_sender_name(c, is_outgoing)?
     Message {
         id,
@@ -1777,6 +1997,7 @@ priv fn parse_rich_message(c: std.json.Cursor) -> Message fails { std.json.Bad }
         sender_tag,
         author_signature,
         media_kind,
+        sender_chat_id,
     }
 }
 
@@ -1802,6 +2023,8 @@ pub fn parse_content_media_kind(c: std.json.Cursor) -> str fails { std.json.Bad 
                 "voice_note"
             } else if (ct == "messageAudio") {
                 "audio"
+            } else if (ct == "messageAnimation") {
+                "animation"
             } else {
                 ""
             }
@@ -1823,6 +2046,19 @@ priv fn parse_rich_sender_user_id(c: std.json.Cursor) -> i64 fails { std.json.Ba
     }
 }
 
+priv fn parse_rich_sender_chat_id(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    match c.opt_field("sender_id")? {
+        .Some(s_cur) => {
+            if (s_cur.kind()? == .Object && s_cur.str_or("@type", "")? == "messageSenderChat") {
+                s_cur.i64_or("chat_id", 0)?
+            } else {
+                0
+            }
+        }
+        .None => 0
+    }
+}
+
 priv fn parse_rich_sender_name(c: std.json.Cursor, is_outgoing: bool) -> str fails { std.json.Bad } {
     if (is_outgoing) {
         return "You"
@@ -1836,10 +2072,8 @@ priv fn parse_rich_sender_name(c: std.json.Cursor, is_outgoing: bool) -> str fai
             if (st == "messageSenderUser") {
                 let uid = s_cur.i64_or("user_id", 0)?
                 "User $uid"
-            } else if (st == "messageSenderChat") {
-                let cid = s_cur.i64_or("chat_id", 0)?
-                "Chat $cid"
             } else {
+                // Chat sender IDs are carried in `Message.sender_chat_id` and resolved to titles in state.
                 ""
             }
         }
@@ -1852,19 +2086,19 @@ priv fn parse_rich_content_text(content_cur: std.json.Cursor) -> str fails { std
     if (ct == "messageText") {
         parse_rich_formatted_text(content_cur, "text")?
     } else if (ct == "messagePhoto") {
-        parse_rich_caption(content_cur, "Photo")?
+        parse_rich_media_caption(content_cur)?
     } else if (ct == "messageVideo") {
-        parse_rich_caption(content_cur, "Video")?
+        parse_rich_media_caption(content_cur)?
     } else if (ct == "messageVoiceNote") {
-        parse_rich_caption(content_cur, "Voice message")?
+        parse_rich_media_caption(content_cur)?
     } else if (ct == "messageVideoNote") {
-        "Video message"
+        ""
     } else if (ct == "messageDocument") {
-        parse_rich_caption(content_cur, "Document")?
+        parse_rich_media_caption(content_cur)?
     } else if (ct == "messageAnimation") {
-        parse_rich_caption(content_cur, "GIF")?
+        parse_rich_media_caption(content_cur)?
     } else if (ct == "messageAudio") {
-        parse_rich_caption(content_cur, "Audio")?
+        parse_rich_media_caption(content_cur)?
     } else if (ct == "messageCall") {
         "Call"
     } else if (ct == "messageLocation") {
@@ -1896,13 +2130,8 @@ priv fn parse_rich_content_text(content_cur: std.json.Cursor) -> str fails { std
     }
 }
 
-priv fn parse_rich_caption(content_cur: std.json.Cursor, label: str) -> str fails { std.json.Bad } {
-    let caption = parse_rich_formatted_text(content_cur, "caption")?.trim()
-    if (!caption.is_empty()) {
-        "$label $caption"
-    } else {
-        label.clone()
-    }
+priv fn parse_rich_media_caption(content_cur: std.json.Cursor) -> str fails { std.json.Bad } {
+    parse_rich_formatted_text(content_cur, "caption")?.trim()
 }
 
 priv fn parse_rich_formatted_text(content_cur: std.json.Cursor, field: str) -> str fails { std.json.Bad } {
